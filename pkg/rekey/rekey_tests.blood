@@ -1,0 +1,335 @@
+// Ported from ../concord-go/pkg/community/rekey_test.go and
+// rekey_read_test.go. Adaptations: Go's keyOf(Keyer) becomes
+// nostr.KeySigner over deterministic seed keys; NewAccess/RollAccess
+// and the Vac citation await the Phase 5 community fold, so access
+// identity/root are fixed byte values here.
+namespace concord.rekey
+
+priv fn secret_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn signer_of(first: u8) -> nostr.KeySigner {
+    nostr.KeySigner.new(move secret_key(first))
+}
+
+priv fn filled(b: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = b }
+    out
+}
+
+priv fn seq_from(start: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = start + i.to_u8() }
+    out
+}
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "wrapped blob json" {
+    let locator_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let raw = "{\"locator\":\"${locator_hex}\",\"wrapped\":\"AQID+/==\"}"
+    let mut_locator: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { mut_locator[i] = i.to_u8() }
+    let want = WrappedBlob { locator: mut_locator, wrapped: "AQID+/==".clone() }
+    assert marshal_wrapped_blob(want) == raw
+    let got = parse_wrapped_blob(raw)?
+    assert got == want
+}
+
+test "wrapped blob json rejects invalid locator" {
+    let bad_locators = [
+        "\"\"",
+        "\"${repeated("a", 63u64)}\"",
+        "\"${repeated("a", 65u64)}\"",
+        "\"${repeated("A", 64u64)}\"",
+        "\"${repeated("g", 64u64)}\"",
+        "[${repeated("0,", 31u64)}0]",
+        "null",
+        "123",
+        "{}",
+    ]
+    for locator in bad_locators {
+        let doc = "{\"locator\":${locator},\"wrapped\":\"AAAA\"}"
+        let rejected: bool = try { parse_wrapped_blob(doc)?; false } catch { _ => true }
+        assert rejected
+    }
+    for raw in ["{\"wrapped\":\"AAAA\"}", "null", "[]"] {
+        let rejected: bool = try { parse_wrapped_blob(raw)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "channel blob round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let rotator = signer_of(1u8)
+        let recipient = signer_of(2u8)
+        let rotator_pub = rotator.public_key()
+        let ch_id = filled(0x5cu8)
+        let new_key = seq_from(1u8)
+        let blob = ChannelBlob { scope_id: ch_id, epoch: 3u64, new_key: new_key }
+        let plain = blob.encode()
+        assert plain.len() == BlobChannelSize
+        let wrapped = wrap_blob(plain, rotator, recipient.public_key())?
+        let rumor = nostr.Event.new()
+        rumor.kind = KindRekey
+        rumor.pubkey = rotator_pub
+        rumor.created_at = nostr.Timestamp { secs: 10i64 }
+        rumor.content = marshal_wrapped_blobs([wrapped])
+        rumor.id = rumor.get_id()
+
+        let got = open_blob(rumor, recipient, rotator_pub, ch_id, 3u64, [0u8; 32])?
+        assert got == plain
+        // A wrong epoch/scope must not accept the blob.
+        let rejected: bool = try { open_blob(rumor, recipient, rotator_pub, ch_id, 4u64, [0u8; 32])?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "rekey blob sealed plaintext is base64" {
+    // Pins the CORD-06 §1 wire convention reference clients
+    // implement: the NIP-44 plaintext is the standard base64 of the
+    // raw blob bytes, not the bytes cast to a string.
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let rotator_sk = secret_key(1u8)
+        let recipient_sk = secret_key(2u8)
+        let rotator = nostr.KeySigner.new(move rotator_sk)
+        let recipient = nostr.KeySigner.new(move recipient_sk)
+        let rotator_pub = rotator.public_key()
+        let ch_id = filled(0x5cu8)
+        let new_key: [u8; 32] = [0u8; 32]
+        new_key[0u64] = 9u8
+        new_key[1u64] = 1u8
+        new_key[2u64] = 2u8
+        let blob = ChannelBlob { scope_id: ch_id, epoch: 3u64, new_key: new_key }
+        let plain = blob.encode()
+
+        let wrapped = wrap_blob(plain, rotator, recipient.public_key())?
+        let conv = nostr.nip44.generate_conversation_key(rotator_pub, secret_key(2u8))?
+        let sealed = nostr.nip44.decrypt(wrapped.wrapped, conv)?
+        let decoded: Vec<u8> = try { std.enc.base64_decode_vec(sealed, std.enc.Base64.Standard)? } catch {
+            _ => [],
+        }
+        assert decoded == plain
+
+        // The old, non-interoperable form (raw bytes as the
+        // plaintext) must be refused rather than silently accepted.
+        let raw_text = str_of(plain.clone())
+        let raw_ct = nostr.nip44.encrypt(raw_text, conv, .None)?
+        let bad = WrappedBlob { locator: wrapped.locator, wrapped: raw_ct }
+        let rumor = nostr.Event.new()
+        rumor.kind = KindRekey
+        rumor.pubkey = rotator_pub
+        rumor.content = marshal_wrapped_blobs([bad])
+        let rejected: bool = try { open_blob(rumor, recipient, rotator_pub, ch_id, 3u64, [0u8; 32])?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "base blobs" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let rotator = signer_of(1u8)
+        let member = signer_of(2u8)
+        let staff = signer_of(3u8)
+        let rotator_pub = rotator.public_key()
+        let community_id = filled(0x77u8)
+        let new_root = seq_from(3u8)
+        let new_control = seq_from(7u8)
+        // The new control signer keypair derives from the minted
+        // control_root.
+        let root_slice: [u8] = new_control
+        let cid_slice: [u8] = community_id
+        let signer_key = concord.ckdf.new_group_key(LABEL_CONTROL_SIGNER, root_slice, cid_slice, .Some(5u64))?
+        let new_pk = signer_key.public_key
+
+        let member_plain = BaseMemberBlob { scope_id: BaseScopeID, epoch: 5u64, new_root: new_root, new_control_pk: new_pk }.encode()
+        assert member_plain.len() == BlobBaseMemberSize
+        let staff_plain = BaseStaffBlob { scope_id: BaseScopeID, epoch: 5u64, new_root: new_root, new_control_pk: new_pk, new_control_root: new_control }.encode()
+        assert staff_plain.len() == BlobBaseStaffSize
+
+        let wm = wrap_blob(member_plain, rotator, member.public_key())?
+        let ws = wrap_blob(staff_plain, rotator, staff.public_key())?
+        let rumor = nostr.Event.new()
+        rumor.kind = KindRekey
+        rumor.pubkey = rotator_pub
+        rumor.content = marshal_wrapped_blobs([wm, ws])
+        rumor.id = rumor.get_id()
+
+        let got_m = open_blob(rumor, member, rotator_pub, BaseScopeID, 5u64, community_id)?
+        assert got_m.len() == BlobBaseMemberSize
+        let got_s = open_blob(rumor, staff, rotator_pub, BaseScopeID, 5u64, community_id)?
+        assert slice32(got_s, 104u64) == new_control
+
+        // A 72-byte base blob is the legacy form: readable, no
+        // control fields.
+        let legacy_full = BaseMemberBlob { scope_id: BaseScopeID, epoch: 4u64, new_root: new_root, new_control_pk: new_pk }.encode()
+        let legacy: Vec<u8> = []
+        for i in 0..BlobLegacyBaseSize { legacy.push(legacy_full[i]) }
+        let wl = wrap_blob(legacy, rotator, member.public_key())?
+        let rumor_l = nostr.Event.new()
+        rumor_l.kind = KindRekey
+        rumor_l.pubkey = rotator_pub
+        rumor_l.content = marshal_wrapped_blobs([wl])
+        rumor_l.id = rumor_l.get_id()
+        let got_l = open_blob(rumor_l, member, rotator_pub, BaseScopeID, 4u64, community_id)?
+        assert got_l.len() == BlobLegacyBaseSize
+    }
+}
+
+test "rekey addresses and commitment" {
+    provide { nostr.Shim } {
+        let root = filled(0x42u8)
+        let ch_id = filled(0x9au8)
+        let community_id = filled(0x43u8)
+        let addr0 = channel_rekey_address(root, ch_id, 0u64)?
+        let addr1 = channel_rekey_address(root, ch_id, 1u64)?
+        assert addr0 != addr1
+        let base = base_rekey_address(root, community_id, 0u64)?
+        assert base != addr0
+        // Commitment is deterministic and binds both epoch and key.
+        let k1: [u8; 32] = [0u8; 32]
+        k1[0u64] = 1u8
+        let k2: [u8; 32] = [0u8; 32]
+        k2[0u64] = 2u8
+        assert epoch_key_commitment(2u64, k1) != epoch_key_commitment(3u64, k2)
+
+        // Read views match their addresses.
+        let base_keys = base_rekey_read_view(root, community_id, 1u64)?
+        assert base_keys.public_key == base
+        let ch_keys = channel_rekey_read_view(root, ch_id, 1u64)?
+        assert ch_keys.public_key == addr0
+    }
+}
+
+test "rekey rumor build" {
+    provide { nostr.Shim } {
+        let rotator_pub = secret_key(1u8).public_key()
+        let scope = filled(0x5cu8)
+        let prev_key = seq_from(2u8)
+        let blobs: Vec<WrappedBlob> = []
+        let i = 0u64
+        while i < 5u64 {
+            let loc: [u8; 32] = [0u8; 32]
+            loc[0u64] = i.to_u8()
+            blobs.push(WrappedBlob { locator: loc, wrapped: "AAAA".clone() })
+            i += 1u64
+        }
+        let r = RekeyRumor {
+            rotator: rotator_pub,
+            scope_id: scope,
+            new_epoch: 3u64,
+            prev_epoch: 2u64,
+            prev_key: prev_key,
+            blobs: blobs,
+            chunk_size: 2i64,
+            sever: false,
+        }
+        let chunks = r.build(nostr.Timestamp { secs: 100i64 })?
+        assert chunks.len() == 3u64
+        // All chunks share continuity fields; chunk indexes count 1..n.
+        let ci = 0u64
+        for c in chunks.clone() {
+            assert c.kind == KindRekey && c.pubkey == rotator_pub
+            assert c.tags.items[1].items[1u64] == "3"
+            assert c.tags.items[2].items[1u64] == "2"
+            assert c.tags.items[4].items[1u64] == concord.wire.tag_number(ci + 1u64)
+            assert c.tags.items[4].items[2u64] == "3"
+            ci += 1u64
+        }
+        // Non-contiguous epochs are refused.
+        let bad = r.clone()
+        bad.prev_epoch = 1u64
+        let rejected_gap: bool = try { bad.build(nostr.Timestamp { secs: 100i64 })?; false } catch { _ => true }
+        assert rejected_gap
+        // A negative timestamp is refused.
+        let rejected_ts: bool = try { r.build(nostr.Timestamp { secs: -1i64 })?; false } catch { _ => true }
+        assert rejected_ts
+        // The all-zero rotator is refused.
+        let zero = r.clone()
+        zero.rotator = nostr.ZeroPK
+        let rejected_zero: bool = try { zero.build(nostr.Timestamp { secs: 100i64 })?; false } catch { _ => true }
+        assert rejected_zero
+        // The per-chunk cap is enforced.
+        let capped = r.clone()
+        capped.chunk_size = 121i64
+        let rejected_cap: bool = try { capped.build(nostr.Timestamp { secs: 100i64 })?; false } catch { _ => true }
+        assert rejected_cap
+
+        let full = r.clone()
+        full.chunk_size = 0i64
+        full.blobs = []
+        let fi = 0u64
+        while fi < MaxRekeyChunk + 1u64 {
+            let loc: [u8; 32] = [0u8; 32]
+            loc[0u64] = fi.to_u8()
+            full.blobs.push(WrappedBlob { locator: loc, wrapped: "AAAA".clone() })
+            fi += 1u64
+        }
+        let events = full.build(nostr.Timestamp { secs: 100i64 })?
+        assert events.len() == 2u64
+        let decoded = parse_wrapped_blobs(events[0].content)?
+        assert decoded.len() == MaxRekeyChunk
+
+        // Authority: BAN for the base, MANAGE_CHANNELS for a channel scope.
+        assert r.required_permission() == PermManageChannels
+        let base_r = r.clone()
+        base_r.scope_id = BaseScopeID
+        assert base_r.required_permission() == PermBan
+    }
+}
+
+test "rekey rumor parse and sever" {
+    provide { nostr.Shim } {
+        let rotator_pub = secret_key(1u8).public_key()
+        let root = filled(0x42u8)
+        let community_id = filled(0x43u8)
+        let loc9: [u8; 32] = [0u8; 32]
+        loc9[0u64] = 9u8
+        let r = RekeyRumor {
+            rotator: rotator_pub,
+            scope_id: BaseScopeID,
+            new_epoch: 1u64,
+            prev_epoch: 0u64,
+            prev_key: root,
+            blobs: [WrappedBlob { locator: loc9, wrapped: "abc".clone() }],
+            chunk_size: 0i64,
+            sever: true,
+        }
+        let rumors = r.build(nostr.Timestamp { secs: 100i64 })?
+        let (header, blobs) = parse_rekey_rumor(rumors[0].clone())?
+        assert header.scope_id == BaseScopeID
+        assert header.new_epoch == 1u64 && header.prev_epoch == 0u64
+        assert header.prev_commit == epoch_key_commitment(0u64, root)
+        assert header.sever
+        assert blobs.len() == 1u64 && blobs[0].locator == loc9
+
+        // Any sever value other than "1" is malformed.
+        let bad_sever = rumors[0].clone()
+        bad_sever.tags.items.push(nostr.Tag { items: ["sever".clone(), "2".clone()] })
+        bad_sever.id = bad_sever.get_id()
+        let rejected: bool = try { parse_rekey_rumor(bad_sever)?; false } catch { _ => true }
+        assert rejected
+
+        // Blob parse round-trips.
+        let ck: [u8; 32] = [0u8; 32]
+        ck[0u64] = 2u8
+        let channel_blob = ChannelBlob { scope_id: filled(1u8), epoch: 5u64, new_key: ck }
+        assert parse_channel_blob(channel_blob.encode())? == channel_blob
+        let member_blob = BaseMemberBlob { scope_id: BaseScopeID, epoch: 6u64, new_root: filled(3u8), new_control_pk: secret_key(2u8).public_key() }
+        assert parse_base_member_blob(member_blob.encode())? == member_blob
+        let cr: [u8; 32] = [0u8; 32]
+        cr[0u64] = 4u8
+        let staff_blob = BaseStaffBlob { scope_id: BaseScopeID, epoch: 6u64, new_root: filled(3u8), new_control_pk: secret_key(2u8).public_key(), new_control_root: cr }
+        assert parse_base_staff_blob(staff_blob.encode())? == staff_blob
+
+        let _ = community_id
+    }
+}
+

@@ -1,0 +1,110 @@
+// Ported from ../concord-go/pkg/voice/state_test.go.
+namespace concord.voice
+
+priv fn presence_of(author: nostr.PubKey, verb: str, identity: str, broker: str, at: i64) -> Presence {
+    Presence {
+        channel: [0u8; 32],
+        epoch: 0u64,
+        author: author,
+        verb: verb.clone(),
+        identity: identity.clone(),
+        broker: broker.clone(),
+        transport: "".clone(),
+        endpoint: "".clone(),
+        relay: "".clone(),
+        at: concord.wire.Millis { v: at },
+        rumor_id: nostr.ZeroID,
+    }
+}
+
+priv fn pubkey_first(b: u8) -> nostr.PubKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = b
+    nostr.PubKey { bytes: bytes }
+}
+
+test "tracker latest wins per author" {
+    let a = pubkey_first(0x41u8)
+    let tracker = Tracker.new()
+    tracker.observe(presence_of(a, VerbJoined, "id1", "https://a.example", 1000i64))
+    tracker.observe(presence_of(a, VerbLeft, "", "", 2000i64))
+    assert tracker.live(concord.wire.Millis { v: 2000i64 }).len() == 0u64
+
+    // An out-of-order older event must not resurrect the author.
+    tracker.observe(presence_of(a, VerbJoined, "id1", "https://a.example", 1500i64))
+    let got = tracker.for_author(a) ?? presence_of(a, "", "", "", 0i64)
+    assert got.verb == VerbLeft
+}
+
+test "tracker staleness" {
+    let a = pubkey_first(0x42u8)
+    let tracker = Tracker.new()
+    // Arrival time, not the author's claim, drives staleness.
+    tracker.observe_at(presence_of(a, VerbJoined, "id", "https://a.example", 1000000i64), concord.wire.Millis { v: 1000000i64 })
+    let stale_ms = StaleAfter / 1000000i64
+    assert tracker.live(concord.wire.Millis { v: 1000000i64 + stale_ms }).len() == 1u64
+    assert tracker.live(concord.wire.Millis { v: 1000000i64 + stale_ms + 1i64 }).len() == 0u64
+}
+
+test "tracker future bound" {
+    let a = pubkey_first(0x43u8)
+    let stale_ms = 60000i64
+
+    // Small clock skew counts.
+    let tracker = Tracker.new()
+    tracker.observe(presence_of(a, VerbJoined, "id", "https://a.example", 1000000i64 + stale_ms - 1i64))
+    assert tracker.live(concord.wire.Millis { v: 1000000i64 }).len() == 1u64
+
+    // A far-future joined must not pin the identity as claimed.
+    let far = Tracker.new()
+    far.observe(presence_of(a, VerbJoined, "id", "https://a.example", 1000000i64 + stale_ms + 1i64))
+    assert far.live(concord.wire.Millis { v: 1000000i64 }).len() == 0u64
+}
+
+test "tracker identity conflict" {
+    let a = pubkey_first(0x44u8)
+    let b = pubkey_first(0x45u8)
+    let c = pubkey_first(0x46u8)
+    let tracker = Tracker.new()
+    tracker.observe(presence_of(a, VerbJoined, "dup", "https://a.example", 1000i64))
+    tracker.observe(presence_of(b, VerbJoined, "dup", "https://a.example", 1001i64))
+    tracker.observe(presence_of(c, VerbJoined, "solo", "https://a.example", 1002i64))
+
+    let parts = tracker.participants(concord.wire.Millis { v: 1002i64 })
+    assert parts.len() == 3u64
+    for p in parts.clone() {
+        if p.identity == "dup" {
+            assert !p.verified
+        } else if p.identity == "solo" {
+            assert p.verified
+        }
+    }
+    assert tracker.brokers(concord.wire.Millis { v: 1002i64 }) == ["https://a.example"]
+}
+
+test "tracker equal ms rumor tiebreak" {
+    let a = pubkey_first(0x47u8)
+    let low_bytes: [u8; 32] = [0u8; 32]
+    low_bytes[0u64] = 1u8
+    let low = nostr.ID { bytes: low_bytes }
+    let high_bytes: [u8; 32] = [0u8; 32]
+    high_bytes[0u64] = 0xffu8
+    let high = nostr.ID { bytes: high_bytes }
+
+    // Lower rumor id wins at equal ms, regardless of arrival order.
+    let tracker = Tracker.new()
+    let first = presence_of(a, VerbJoined, "hi", "https://a.example", 5000i64)
+    first.rumor_id = high
+    tracker.observe(first)
+    let second = presence_of(a, VerbJoined, "lo", "https://a.example", 5000i64)
+    second.rumor_id = low
+    tracker.observe(second)
+    let got = tracker.for_author(a) ?? presence_of(a, "", "", "", 0i64)
+    assert got.identity == "lo"
+
+    let third = presence_of(a, VerbJoined, "hi2", "https://a.example", 5000i64)
+    third.rumor_id = high
+    tracker.observe(third)
+    let got2 = tracker.for_author(a) ?? presence_of(a, "", "", "", 0i64)
+    assert got2.identity == "lo"
+}

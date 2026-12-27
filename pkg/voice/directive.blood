@@ -1,0 +1,156 @@
+// Directives. Ported from ../concord-go/pkg/voice/directive.go.
+namespace concord.voice
+
+/// CORD-07 §7's ephemeral voice directive rumor, carried on the
+/// Channel's Chat Plane like presence.
+pub const KindDirective: nostr.Kind = nostr.Kind { v: 23314u16 }
+
+/// Directive verbs (§7).
+pub const VerbMute: str = "mute"
+pub const VerbUnmute: str = "unmute"
+pub const VerbDeafen: str = "deafen"
+pub const VerbUndeafen: str = "undeafen"
+pub const VerbMove: str = "move"
+pub const VerbDisconnect: str = "disconnect"
+
+/// One parsed moderator order. A receiver judges it on arrival
+/// against the Roster as it stands, without waiting on its vac
+/// (§7).
+@derive(Eq)
+pub struct Directive {
+    pub channel: [u8; 32],
+    pub epoch: u64,
+    pub author: nostr.PubKey,
+    pub target: nostr.PubKey,
+    pub verb: str,
+    /// Destination channel, move only.
+    pub to: Option<[u8; 32]>,
+    pub at: concord.wire.Millis,
+    pub rumor_id: nostr.ID,
+}
+
+priv fn parse_hex32(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64u64 { return .None }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = decoded[i] }
+    .Some(out)
+}
+
+/// Validates a 23314 rumor. A duplicate p/do/to tag, a move without
+/// to, or an unknown verb is dropped (§7) (Go: ParseDirective).
+pub fn parse_directive(rumor: nostr.Event) -> Directive fails { Error } {
+    if rumor.kind != KindDirective { fail .Directive }
+    let d = Directive {
+        channel: [0u8; 32],
+        epoch: 0u64,
+        author: rumor.pubkey,
+        target: nostr.ZeroPK,
+        verb: rumor.content.clone(),
+        to: .None,
+        at: concord.wire.Millis { v: 0i64 },
+        rumor_id: rumor.id,
+    }
+    let seen_channel = false
+    let seen_epoch = false
+    let seen_ms = false
+    let seen_p = false
+    let seen_do = false
+    let seen_to = false
+    for tag in rumor.tags.items {
+        if tag.items.len() < 2u64 { fail .Directive }
+        match tag.items[0].clone() {
+            "channel" => {
+                if seen_channel { fail .Directive }
+                let .Some(id) = parse_hex32(tag.items[1].clone()) else { fail .Directive }
+                d.channel = id
+                seen_channel = true
+            }
+            "epoch" => {
+                if seen_epoch { fail .Directive }
+                let n: u64 = try { concord.wire.parse_tag_number(tag.items[1].clone())? } catch {
+                    _ => fail .Directive,
+                }
+                d.epoch = n
+                seen_epoch = true
+            }
+            "p" => {
+                if seen_p { fail .Directive }
+                let .Some(id) = parse_hex32(tag.items[1].clone()) else { fail .Directive }
+                d.target = nostr.PubKey { bytes: id }
+                seen_p = true
+            }
+            "do" => {
+                if seen_do { fail .Directive }
+                d.verb = tag.items[1].clone()
+                seen_do = true
+            }
+            "to" => {
+                if seen_to { fail .Directive }
+                let .Some(id) = parse_hex32(tag.items[1].clone()) else { fail .Directive }
+                d.to = .Some(id)
+                seen_to = true
+            }
+            "ms" => {
+                if seen_ms { fail .Directive }
+                seen_ms = true
+            }
+            _ => {}
+        }
+    }
+    if !seen_channel || !seen_epoch || !seen_p || !seen_do || !seen_ms {
+        fail .Directive
+    }
+    if d.verb == VerbMute || d.verb == VerbUnmute || d.verb == VerbDeafen || d.verb == VerbUndeafen || d.verb == VerbDisconnect {
+        if seen_to { fail .Directive }
+    } else if d.verb == VerbMove {
+        if !seen_to { fail .Directive }
+    } else {
+        fail .Directive
+    }
+    let at: concord.wire.Millis = try { concord.wire.parse_ms(rumor)? } catch {
+        _ => fail .Directive,
+    }
+    d.at = at
+    d
+}
+
+/// Returns the permission bit a verb pair gates (§7)
+/// (Go: Directive.Bit).
+pub fn Directive.bit(d: Directive) -> u64 {
+    if d.verb == VerbMute || d.verb == VerbUnmute {
+        8388608u64
+    } else if d.verb == VerbDeafen || d.verb == VerbUndeafen {
+        16777216u64
+    } else if d.verb == VerbMove || d.verb == VerbDisconnect {
+        33554432u64
+    } else {
+        0u64
+    }
+}
+
+/// Builds a 23314 rumor with the canonical tag shape
+/// (Go: DirectiveRumor).
+pub fn directive_rumor(author: nostr.PubKey, channel: [u8; 32], epoch: u64, target: nostr.PubKey, verb: str, to: Option<[u8; 32]>, at: concord.wire.Millis) -> nostr.Event {
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["channel".clone(), hex_of(channel)] },
+        nostr.Tag { items: ["epoch".clone(), concord.wire.tag_number(epoch)] },
+        nostr.Tag { items: ["p".clone(), target.hex()] },
+        nostr.Tag { items: ["do".clone(), verb.clone()] },
+    ]
+    if to is .Some(dest) {
+        tags.push(nostr.Tag { items: ["to".clone(), hex_of(dest)] })
+    }
+    tags.push(concord.wire.ms(at))
+    let evt = nostr.Event.new()
+    evt.kind = KindDirective
+    evt.pubkey = author
+    evt.content = "".clone()
+    evt.tags = nostr.Tags { items: tags }
+    evt.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    evt.id = evt.get_id()
+    evt
+}

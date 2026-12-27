@@ -1,0 +1,78 @@
+// Ported from ../concord-go/pkg/voice/rendezvous_test.go.
+namespace concord.voice
+
+priv fn room_bytes() -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = 0x22u8 }
+    out
+}
+
+test "origin canonicalization" {
+    assert origin("https://Broker.Example")? == "https://broker.example"
+    assert origin("https://broker.example/")? == "https://broker.example"
+    assert origin("https://broker.example/some/path")? == "https://broker.example"
+    assert origin("https://broker.example:443")? == "https://broker.example"
+    assert origin("http://broker.example:80")? == "http://broker.example"
+    assert origin("https://broker.example:8443")? == "https://broker.example:8443"
+    assert origin("HTTPS://BROKER.EXAMPLE")? == "https://broker.example"
+    assert origin("https://[2001:db8::1]:443")? == "https://[2001:db8::1]"
+    assert origin("  https://broker.example  ")? == "https://broker.example"
+
+    let ftp_rejected: bool = try { origin("ftp://broker.example")?; false } catch { Error.Origin => true, _ => ? }
+    assert ftp_rejected
+    let empty_rejected: bool = try { origin("")?; false } catch { Error.Origin => true, _ => ? }
+    assert empty_rejected
+    let bare_scheme_rejected: bool = try { origin("https://")?; false } catch { Error.Origin => true, _ => ? }
+    assert bare_scheme_rejected
+}
+
+test "tie break golden" {
+    // sha256(room || origin): a.example=1966…, b.example=334f…,
+    // c.example=2f3b…
+    let got = tie_break(room_bytes(), ["https://c.example", "https://b.example", "https://a.example:443"])?
+    assert got == "https://a.example"
+}
+
+test "tie break order independent" {
+    let first = tie_break(room_bytes(), ["https://c.example", "https://b.example"])?
+    let second = tie_break(room_bytes(), ["https://b.example", "https://c.example"])?
+    assert first == second
+}
+
+test "decide convergence" {
+    let room = room_bytes()
+
+    let empty = decide(room, "https://mine.example", [])?
+    assert empty.target == "https://mine.example" && !empty.migrate
+
+    // A single other participant wins over my own origin regardless
+    // of my preference: join their broker.
+    let joined = decide(room, "https://zzz.example", ["https://a.example"])?
+    assert joined.target == "https://a.example" && joined.migrate
+
+    // Tie-break over the present origins: an occupied room wins,
+    // own preference never overrides it.
+    let tie = decide(room, "https://c.example", ["https://b.example", "https://a.example"])?
+    assert tie.target == "https://a.example" && tie.migrate
+
+    // No migration when my own origin is the present winner.
+    let keep = decide(room, "https://a.example", ["https://a.example", "https://c.example"])?
+    assert keep.target == "https://a.example" && !keep.migrate
+
+    // Own preference is ignored while the room is occupied: the
+    // present origins decide, even when own would hash smaller.
+    let occupied = decide(room, "https://a.example", ["https://b.example", "https://c.example"])?
+    assert occupied.target == "https://c.example" && occupied.migrate
+
+    // An invalid hint is ignored (canonical_set drops it).
+    let hinted = decide(room, "https://a.example", ["not a url"])?
+    assert hinted.target == "https://a.example" && !hinted.migrate
+}
+
+test "tie break stable hex" {
+    // Guard against accidentally hashing the hex string instead of
+    // raw bytes.
+    let h = room_hash(room_bytes(), "https://a.example")
+    let bytes: [u8] = h
+    assert std.enc.hex_str(bytes) == "19660e0ad1dec7f3fbc507eca16fdc4dc13d7f3ef63d8a81ed68e011e456ef56"
+}

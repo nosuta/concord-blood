@@ -1,0 +1,211 @@
+// Presence. Ported from ../concord-go/pkg/voice/presence.go.
+namespace concord.voice
+
+/// The CORD-07 §4 voice presence rumor kind, carried on the Chat
+/// Plane in an ephemeral wrap (21059).
+pub const KindPresence: nostr.Kind = nostr.Kind { v: 23313u16 }
+
+/// Presence verbs. Past-tense on purpose: they describe a call,
+/// never membership (CORD-02 §5's Guestbook owns that).
+pub const VerbJoined: str = "joined"
+
+pub const VerbLeft: str = "left"
+
+/// CORD-07 §8's peer-to-peer transport name.
+pub const TransportIroh: str = "iroh"
+
+/// How often a joined participant re-announces, in nanoseconds
+/// (Go: Heartbeat = 30 * time.Second).
+pub const Heartbeat: i64 = 30000000000i64
+
+/// When a joined announcement stops counting as present, in
+/// nanoseconds (Go: StaleAfter = 90 * time.Second).
+pub const StaleAfter: i64 = 90000000000i64
+
+priv const MAX_IDENTITY_LEN: u64 = 128u64
+priv const MAX_BROKER_LEN: u64 = 512u64
+
+/// One parsed CORD-07 §4 presence announcement. Identity and Broker
+/// are set for a joined verb and empty for left.
+@derive(Eq)
+pub struct Presence {
+    pub channel: [u8; 32],
+    pub epoch: u64,
+    pub author: nostr.PubKey,
+    pub verb: str,
+    pub identity: str,
+    pub broker: str,
+    /// Empty for the brokered call, or a transport name for a
+    /// peer-to-peer one (CORD-07 §4/§8: transport: "iroh" with
+    /// Endpoint and Relay in place of identity/broker). A client
+    /// MUST NOT drop presence for a transport it does not speak.
+    pub transport: str,
+    pub endpoint: str,
+    pub relay: str,
+    pub at: concord.wire.Millis,
+    /// The inner rumor id, the equal-ms tiebreak (CORD-02 §4).
+    pub rumor_id: nostr.ID,
+}
+
+/// Reports whether the announcement claims an active call
+/// (Go: Presence.Joined).
+pub fn Presence.joined(p: Presence) -> bool { p.verb == VerbJoined }
+
+/// Reports whether this presence names a transport this client does
+/// not speak (Go: Presence.OtherTransport).
+pub fn Presence.other_transport(p: Presence) -> bool { p.transport.len() > 0u64 }
+
+priv fn hex64(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64u64 { return .None }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = decoded[i] }
+    .Some(out)
+}
+
+priv fn hex_of(v: [u8; 32]) -> str {
+    let bytes: [u8] = v
+    std.enc.hex_str(bytes)
+}
+
+/// Builds the relay-ready (unsigned) presence rumor. For a joined
+/// verb `broker` is canonicalized to its RFC 6454 origin; for left,
+/// identity and broker must be empty. The caller seals and wraps it
+/// as an ephemeral Chat Plane event (Go: PresenceRumor).
+pub fn presence_rumor(author: nostr.PubKey, channel_id: [u8; 32], epoch: u64, verb: str, identity: str, broker: str, at: concord.wire.Millis) -> nostr.Event fails { Error } {
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["channel".clone(), hex_of(channel_id)] },
+        nostr.Tag { items: ["epoch".clone(), concord.wire.tag_number(epoch)] },
+    ]
+    if verb == VerbJoined {
+        let origin_value = origin(broker)?
+        if identity.len() == 0u64 || identity.len() > MAX_IDENTITY_LEN {
+            fail .Identity
+        }
+        tags.push(nostr.Tag { items: ["identity".clone(), identity.clone()] })
+        tags.push(nostr.Tag { items: ["broker".clone(), origin_value] })
+    } else if verb == VerbLeft {
+        if identity.len() > 0u64 || broker.len() > 0u64 { fail .Presence }
+    } else {
+        fail .PresenceVerb
+    }
+    tags.push(concord.wire.ms(at))
+    let evt = nostr.Event.new()
+    evt.kind = KindPresence
+    evt.pubkey = author
+    evt.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    evt.content = verb.clone()
+    evt.tags = nostr.Tags { items: tags }
+    evt.id = evt.get_id()
+    evt
+}
+
+/// Validates and decodes a presence rumor. Enforces the
+/// joined-vs-left tag split and canonicalizes the broker origin, so
+/// a malformed announcement is dropped rather than rendered
+/// (Go: ParsePresence).
+pub fn parse_presence(rumor: nostr.Event) -> Presence fails { Error } {
+    if rumor.kind != KindPresence { fail .Presence }
+    if rumor.content != VerbJoined && rumor.content != VerbLeft {
+        fail .PresenceVerb
+    }
+    let p = Presence {
+        channel: [0u8; 32],
+        epoch: 0u64,
+        author: rumor.pubkey,
+        verb: rumor.content.clone(),
+        identity: "".clone(),
+        broker: "".clone(),
+        transport: "".clone(),
+        endpoint: "".clone(),
+        relay: "".clone(),
+        at: concord.wire.Millis { v: 0i64 },
+        rumor_id: rumor.id,
+    }
+    let seen_channel = false
+    let seen_epoch = false
+    let seen_ms = false
+    let seen_transport = false
+    let seen_endpoint = false
+    let seen_relay = false
+    for tag in rumor.tags.items {
+        if tag.items.len() < 2u64 { fail .Presence }
+        match tag.items[0].clone() {
+            "channel" => {
+                if seen_channel { fail .Presence }
+                let .Some(id) = hex64(tag.items[1].clone()) else { fail .Presence }
+                p.channel = id
+                seen_channel = true
+            }
+            "epoch" => {
+                if seen_epoch { fail .Presence }
+                let n: u64 = try { concord.wire.parse_tag_number(tag.items[1].clone())? } catch {
+                    _ => fail .Presence,
+                }
+                p.epoch = n
+                seen_epoch = true
+            }
+            "identity" => {
+                if p.identity.len() > 0u64 { fail .Presence }
+                p.identity = tag.items[1].clone()
+            }
+            "broker" => {
+                if p.broker.len() > 0u64 { fail .Presence }
+                p.broker = tag.items[1].clone()
+            }
+            "transport" => {
+                if seen_transport { fail .Presence }
+                p.transport = tag.items[1].clone()
+                seen_transport = true
+            }
+            "endpoint" => {
+                if seen_endpoint || tag.items[1].len() != 64u64 { fail .Presence }
+                let decoded: Vec<u8> = try { nostr.hex_decode(tag.items[1].clone())? } catch {
+                    _ => fail .Presence,
+                }
+                if decoded.len() != 32u64 { fail .Presence }
+                p.endpoint = tag.items[1].clone()
+                seen_endpoint = true
+            }
+            "relay" => {
+                if seen_relay || tag.items[1].len() > MAX_BROKER_LEN { fail .Presence }
+                p.relay = tag.items[1].clone()
+                seen_relay = true
+            }
+            "ms" => {
+                if seen_ms { fail .Presence }
+                seen_ms = true
+            }
+            _ => {}
+        }
+    }
+    if !seen_channel || !seen_epoch || !seen_ms { fail .Presence }
+    let at: concord.wire.Millis = try { concord.wire.parse_ms(rumor)? } catch {
+        _ => fail .Presence,
+    }
+    p.at = at
+    if p.verb == VerbJoined {
+        if p.transport.len() > 0u64 {
+            // Peer-to-peer call: names an endpoint (and usually a
+            // relay) instead of the broker identity. Unknown
+            // transports are accepted as-is.
+            if p.transport == TransportIroh && p.endpoint.len() == 0u64 {
+                fail .Presence
+            }
+        } else {
+            if p.identity.len() == 0u64 || p.identity.len() > MAX_IDENTITY_LEN || p.broker.len() == 0u64 || p.broker.len() > MAX_BROKER_LEN {
+                fail .Presence
+            }
+            let origin_value: str = try { origin(p.broker.clone())? } catch {
+                _ => fail .Presence,
+            }
+            p.broker = origin_value
+        }
+    } else if p.identity.len() > 0u64 || p.broker.len() > 0u64 || p.transport.len() > 0u64 || p.endpoint.len() > 0u64 || p.relay.len() > 0u64 {
+        fail .Presence
+    }
+    p
+}

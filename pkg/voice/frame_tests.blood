@@ -1,0 +1,121 @@
+// Ported from ../concord-go/pkg/voice/frame_test.go.
+namespace concord.voice
+
+priv fn material_seq() -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = i.to_u8() }
+    out
+}
+
+priv fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+test "frame key vector" {
+    // Pins FrameKey to the fixed media-layer KDF vector also used by
+    // the bot's LiveKit cryptor (HKDF-SHA256, salt
+    // "LKFrameEncryptionKey", 128 zero info bytes, L=16).
+    let want: [u8; 16] = [
+        0x6du8, 0x0du8, 0xd7u8, 0xb3u8, 0xd6u8, 0xf4u8, 0xefu8, 0xdeu8,
+        0x47u8, 0xabu8, 0x9au8, 0x9eu8, 0x15u8, 0xabu8, 0xdeu8, 0x76u8,
+    ]
+    assert frame_key(material_seq()) == want
+}
+
+test "frame round trip" {
+    provide { std.sys.Random.Live } {
+        let key = frame_key(material_seq())
+        let sealer = new_frame_sealer(key)?
+        let big: Vec<u8> = []
+        for _ in 0..1200u64 { big.push(0xabu8) }
+        let messages: Vec<Vec<u8>> = [[], str_bytes("opus frame"), big]
+        for msg in messages {
+            let frame = sealer.seal(msg)?
+            assert frame.len() == msg.len() + FrameOverhead
+            let got = open_frame(key, frame)?
+            assert bytes_eq(got, msg)
+        }
+    }
+}
+
+test "frame iv never repeats" {
+    provide { std.sys.Random.Live } {
+        let key: [u8; 16] = [0u8; 16]
+        let sealer = new_frame_sealer(key)?
+        let seen: Vec<Vec<u8>> = []
+        let i = 0u64
+        while i < 256u64 {
+            let frame = sealer.seal(str_bytes("x"))?
+            let iv: Vec<u8> = []
+            for j in 0..12u64 { iv.push(frame[j]) }
+            for existing in seen.clone() {
+                assert !bytes_eq(existing, iv.clone())
+            }
+            seen.push(iv)
+            i += 1u64
+        }
+    }
+}
+
+test "frame sealer prefix is random" {
+    provide { std.sys.Random.Live } {
+        let key: [u8; 16] = [0u8; 16]
+        let a = new_frame_sealer(key)?
+        let b = new_frame_sealer(key)?
+        assert a.prefix != b.prefix
+    }
+}
+
+test "frame rejections" {
+    provide { std.sys.Random.Live } {
+        let key: [u8; 16] = [0u8; 16]
+        key[0u64] = 1u8
+        let wrong_key: [u8; 16] = [0u8; 16]
+        wrong_key[0u64] = 2u8
+        let sealer = new_frame_sealer(key)?
+        let frame = sealer.seal(str_bytes("hello"))?
+
+        let wrong_rejected: bool = try { open_frame(wrong_key, frame)?; false } catch { Error.Frame => true, _ => ? }
+        assert wrong_rejected
+
+        let tampered = frame.clone()
+        let last = tampered.len() - 1u64
+        tampered[last] = tampered[last] ^ 0xffu8
+        let tampered_rejected: bool = try { open_frame(key, tampered)?; false } catch { Error.Frame => true, _ => ? }
+        assert tampered_rejected
+
+        let short: Vec<u8> = []
+        let i = 0u64
+        while i < FrameOverhead - 1u64 {
+            short.push(frame[i])
+            i += 1u64
+        }
+        let short_rejected: bool = try { open_frame(key, short)?; false } catch { Error.Frame => true, _ => ? }
+        assert short_rejected
+    }
+}
+
+test "sender sealer matches sender key" {
+    provide { std.sys.Random.Live } {
+        let media: [u8; 32] = [0u8; 32]
+        media[0u64] = 0x42u8
+        let sealer = sender_sealer(media, "identity-abc")?
+        let frame = sealer.seal(str_bytes("payload"))?
+        let key = sender_key(media, "identity-abc")?
+        let got = open_frame(frame_key(key), frame)?
+        assert bytes_eq(got, str_bytes("payload"))
+    }
+}

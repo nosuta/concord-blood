@@ -1,0 +1,730 @@
+// SQLite store. Ported from
+// ../concord-go/pkg/store/sqlitestore/sqlitestore.go.
+//
+// The durable Store layer, backed by sql.sqlite (bsqlite) provided
+// by the caller: `provide { sql.sqlite.Open(path, .{}) }` (or
+// Memory in tests) with this Sqlite layer nested inside. Events are
+// stored in the compact binary encoding of concord.store.codec
+// (legacy canonical-JSON rows still decode); cursor and blob
+// tables back differential sync and engine state. Go's
+// single-connection sql.DB becomes the sql.Db service's writer
+// serialization.
+namespace concord.store
+
+pub const SchemaVersion: i64 = 3i64
+
+priv const SCHEMA_TABLES: [str; 3] = [
+    "CREATE TABLE IF NOT EXISTS events (community BLOB NOT NULL, address BLOB NOT NULL, id BLOB NOT NULL, kind INTEGER NOT NULL, pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, event BLOB NOT NULL, rumor BLOB, rumor_id BLOB, expires_at INTEGER, PRIMARY KEY (address, id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS cursors (community BLOB NOT NULL, address BLOB NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY (community, address)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS blobs (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID",
+]
+
+priv const SCHEMA_INDEXES: [str; 3] = [
+    "CREATE INDEX IF NOT EXISTS events_by_created ON events(address, created_at)",
+    "CREATE INDEX IF NOT EXISTS events_by_community ON events(community, created_at)",
+    "CREATE INDEX IF NOT EXISTS events_by_rumor ON events(address, rumor_id)",
+]
+
+@derive(sql.Row)
+priv struct EventRow {
+    pub event: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    pub id: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct OpenedRow {
+    pub qidx: i64,
+    pub event: Vec<u8>,
+    pub rumor: Option<Vec<u8>>,
+}
+
+@derive(sql.Row)
+priv struct BlobRow {
+    pub value: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct KeyValueRow {
+    pub key: str,
+    pub value: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct TableInfoRow {
+    pub cid: i64,
+    pub name: str,
+    @sql.Row(column: "type")
+    pub col_type: str,
+    pub notnull: i64,
+    pub dflt_value: Option<str>,
+    pub pk: i64,
+}
+
+@derive(sql.Row)
+priv struct LegacyRow {
+    pub id: Vec<u8>,
+    pub event: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct BackfillRow {
+    pub community: Vec<u8>,
+    pub address: Vec<u8>,
+    pub id: Vec<u8>,
+    pub rumor: Vec<u8>,
+}
+
+/// Builds a parameterized sql.Query from a SQL string with '?'
+/// holes (the sql package's test-helper pattern).
+priv fn tq(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
+        }
+    }
+    b.finish()
+}
+
+priv fn check_open_atomic(closed: std.sync.Atomic<bool>) -> () fails { Error } {
+    if closed.load(std.sync.Ordering.Relaxed) { fail .Closed }
+}
+
+priv fn io_fail() -> Error {
+    Error.Io
+}
+
+/// Runs a sql call, mapping sql.Error to Error.Io.
+priv fn expires_at_of(evt: nostr.Event) -> i64 {
+    let found: Option<nostr.Timestamp> = try { concord.ephemeral.expiration(evt)? } catch {
+        _ => .None,
+    }
+    match found {
+        .Some(at) => at.secs,
+        .None => 0i64,
+    }
+}
+
+priv fn decode_stored(raw: [u8]) -> nostr.Event fails { Error } {
+    try { concord.store.codec.decode(raw)? } catch {
+        _ => fail .Corrupt,
+    }
+}
+
+priv fn bytes32_of(v: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+/// Applies the schema, refusing databases written by a newer
+/// version (Go: migrate). Runs automatically when the Sqlite layer
+/// is provided.
+pub fn migrate() -> () needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let version: i64 = try { sql.sqlite.Sqlite.pragma_i64("user_version")? } catch {
+        _ => fail .Io,
+    }
+    if version > SchemaVersion { fail .Io }
+    for statement in SCHEMA_TABLES {
+        try { sql.exec_script(statement)? } catch {
+            _ => fail .Io,
+        }
+    }
+    let added_rumor_id = ensure_events_columns()?
+    if added_rumor_id {
+        backfill_rumor_ids()?
+    }
+    for statement in SCHEMA_INDEXES {
+        try { sql.exec_script(statement)? } catch {
+            _ => fail .Io,
+        }
+    }
+    let _updated: i64 = try { sql.exec("PRAGMA user_version = 3", [])? } catch {
+        _ => fail .Io,
+    }
+}
+
+priv fn ensure_events_columns() -> bool needs { sql.Db } fails { Error } {
+    let rows: Vec<TableInfoRow> = try { sql.query_as<TableInfoRow>("PRAGMA table_info(events)", [])? } catch {
+        _ => fail .Io,
+    }
+    let has_rumor = false
+    let has_expires = false
+    let has_rumor_id = false
+    for row in rows {
+        if row.name == "rumor" { has_rumor = true }
+        if row.name == "expires_at" { has_expires = true }
+        if row.name == "rumor_id" { has_rumor_id = true }
+    }
+    if !has_rumor {
+        try { sql.exec_script("ALTER TABLE events ADD COLUMN rumor BLOB")? } catch {
+            _ => fail .Io,
+        }
+    }
+    if !has_expires {
+        try { sql.exec_script("ALTER TABLE events ADD COLUMN expires_at INTEGER")? } catch {
+            _ => fail .Io,
+        }
+    }
+    if !has_rumor_id {
+        try { sql.exec_script("ALTER TABLE events ADD COLUMN rumor_id BLOB")? } catch {
+            _ => fail .Io,
+        }
+        return true
+    }
+    false
+}
+
+priv const BACKFILL_BATCH: u64 = 500u64
+
+priv fn backfill_rumor_ids() -> () needs { sql.Db } fails { Error } {
+    while true {
+        let rows: Vec<BackfillRow> = try {
+            sql.query_as<BackfillRow>(
+                "SELECT community, address, id, rumor FROM events WHERE rumor IS NOT NULL AND rumor_id IS NULL LIMIT ?",
+                [sql.int(BACKFILL_BATCH.to_i64())],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+        if rows.len() == 0u64 { return () }
+        let batch_len = rows.len()
+        let updates: Vec<([u8; 32], [u8; 32], [u8; 32], [u8; 32])> = []
+        for row in rows.clone() {
+            // A corrupt cached rumor is not worth failing the open;
+            // mark it with a zero id so the batch makes progress.
+            let rumor_id: [u8; 32] = try { decode_stored(row.rumor.clone())?.id.bytes } catch {
+                _ => [0u8; 32],
+            }
+            updates.push((bytes32_of(row.community.clone()), bytes32_of(row.address.clone()), bytes32_of(row.id.clone()), rumor_id))
+        }
+        try {
+            sql.tx(|mut tx: sql.Tx| -> () {
+                for (community, address, id, rumor_id) in updates.clone() {
+                    let _ = tx.exec(tq(
+                        "UPDATE events SET rumor_id = ? WHERE community = ? AND address = ? AND id = ?",
+                        [sql.bytes(rumor_id), sql.bytes(community), sql.bytes(address), sql.bytes(id)],
+                    ))?
+                }
+            })?
+        } catch {
+            _ => fail .Io,
+        }
+        if batch_len < BACKFILL_BATCH { return () }
+    }
+}
+
+priv fn build_filter(scope: Scope, q: Query) -> (str, Vec<sql.Val>) {
+    let where_parts: Vec<str> = ["community = ?".clone(), "address = ?".clone()]
+    let params: Vec<sql.Val> = []
+    let community: [u8] = scope.community
+    let address: [u8] = scope.address.bytes
+    params.push(sql.bytes(community))
+    params.push(sql.bytes(address))
+    if q.kinds.len() > 0u64 {
+        let placeholders = "("
+        let first = true
+        for kind in q.kinds.clone() {
+            if first {
+                first = false
+            } else {
+                placeholders.push(",")
+            }
+            placeholders.push("?")
+            params.push(sql.int(kind.v.to_i64()))
+        }
+        placeholders.push(")")
+        where_parts.push("kind IN ${placeholders}")
+    }
+    if q.ids.len() > 0u64 {
+        let placeholders = "("
+        let first = true
+        for id in q.ids.clone() {
+            if first {
+                first = false
+            } else {
+                placeholders.push(",")
+            }
+            placeholders.push("?")
+            let id_bytes: [u8] = id.bytes
+            params.push(sql.bytes(id_bytes))
+        }
+        placeholders.push(")")
+        where_parts.push("id IN ${placeholders}")
+    }
+    if q.since.secs != 0i64 {
+        where_parts.push("created_at >= ?")
+        params.push(sql.int(q.since.secs))
+    }
+    if q.until.secs != 0i64 {
+        where_parts.push("created_at <= ?")
+        params.push(sql.int(q.until.secs))
+    }
+    let joined = ""
+    let first = true
+    for part in where_parts.clone() {
+        if first {
+            first = false
+        } else {
+            joined.push(" AND ")
+        }
+        joined.push(part)
+    }
+    (joined, params)
+}
+
+priv fn order_clause(q: Query) -> str {
+    if q.descending {
+        " ORDER BY created_at DESC, id DESC".clone()
+    } else {
+        " ORDER BY created_at ASC, id ASC".clone()
+    }
+}
+
+priv fn put_params(ev: Event) -> Vec<sql.Val> {
+    let id = event_id(ev.event.clone())
+    let community: [u8] = ev.scope.community
+    let address: [u8] = ev.scope.address.bytes
+    let id_bytes: [u8] = id.bytes
+    let pubkey: [u8] = ev.event.pubkey.bytes
+    [
+        sql.bytes(community),
+        sql.bytes(address),
+        sql.bytes(id_bytes),
+        sql.int(ev.event.kind.v.to_i64()),
+        sql.bytes(pubkey),
+        sql.int(ev.event.created_at.secs),
+        sql.bytes(concord.store.codec.encode(ev.event.clone())),
+        sql.int(expires_at_of(ev.event.clone())),
+    ]
+}
+
+priv fn put_inner(events: Vec<Event>, replace: bool) -> u64 needs { sql.Db } fails { Error } {
+    if events.len() == 0u64 { return 0u64 }
+    let statement = if replace {
+        "INSERT INTO events (community, address, id, kind, pubkey, created_at, event, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(address, id) DO UPDATE SET community = excluded.community, kind = excluded.kind, pubkey = excluded.pubkey, created_at = excluded.created_at, event = excluded.event, expires_at = excluded.expires_at".clone()
+    } else {
+        "INSERT OR IGNORE INTO events (community, address, id, kind, pubkey, created_at, event, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)".clone()
+    }
+    try {
+        sql.tx(|mut tx: sql.Tx| -> u64 {
+            let added: u64 = 0u64
+            for ev in events.clone() {
+                let changes = tx.exec(tq(statement, put_params(ev)))?
+                if !replace {
+                    added += changes.to_u64()
+                }
+            }
+            added
+        })?
+    } catch {
+        _ => fail .Io,
+    }
+}
+
+/// The durable SQLite-backed Store layer (Go: sqlitestore.Store).
+/// Provide sql.sqlite.Open (or Memory in tests) around it:
+/// `provide { sql.sqlite.Open(path, .{}) } { provide { Sqlite } { migrate()?; ... } }`.
+/// Layer bodies cannot run setup calls, so migrate() is explicit
+/// (Go's Open migrates inline).
+pub layer Sqlite: Store, Pruner, RumorLookup, BlobAt needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let closed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn put(events: Vec<Event>) -> () fails { Error } {
+        check_open_atomic(closed)?
+        let _added = put_inner(events, true)?
+    }
+    fn put_new(events: Vec<Event>) -> u64 fails { Error } {
+        check_open_atomic(closed)?
+        put_inner(events, false)?
+    }
+    fn has(scope: Scope, id: nostr.ID) -> bool fails { Error } {
+        check_open_atomic(closed)?
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let id_bytes: [u8] = id.bytes
+        let found: Option<i64> = try {
+            sql.scalar_opt<i64>(
+                "SELECT 1 FROM events WHERE community = ? AND address = ? AND id = ? LIMIT 1",
+                [sql.bytes(community), sql.bytes(address), sql.bytes(id_bytes)],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+        found is .Some(_)
+    }
+    fn get(scope: Scope, id: nostr.ID) -> Option<nostr.Event> fails { Error } {
+        check_open_atomic(closed)?
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let id_bytes: [u8] = id.bytes
+        let row: Option<EventRow> = try {
+            sql.query_opt<EventRow>(
+                "SELECT event FROM events WHERE community = ? AND address = ? AND id = ? LIMIT 1",
+                [sql.bytes(community), sql.bytes(address), sql.bytes(id_bytes)],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+        match row {
+            .Some(r) => .Some(decode_stored(r.event)?),
+            .None => .None,
+        }
+    }
+    fn delete(scope: Scope, id: nostr.ID) -> () fails { Error } {
+        check_open_atomic(closed)?
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let id_bytes: [u8] = id.bytes
+        let _deleted: i64 = try {
+            sql.exec(
+                "DELETE FROM events WHERE community = ? AND address = ? AND id = ?",
+                [sql.bytes(community), sql.bytes(address), sql.bytes(id_bytes)],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+    }
+    fn query(scope: Scope, q: Query) -> Vec<nostr.Event> fails { Error } {
+        check_open_atomic(closed)?
+        let (filter, params) = build_filter(scope.clone(), q.clone())
+        let sql_text = "SELECT event FROM events WHERE ${filter}${order_clause(q.clone())}"
+        if q.limit > 0u64 {
+            sql_text.push(" LIMIT ?")
+            params.push(sql.int(q.limit.to_i64()))
+        }
+        let rows: Vec<EventRow> = try { sql.query_as<EventRow>(sql_text, params)? } catch {
+            _ => fail .Io,
+        }
+        let out: Vec<nostr.Event> = []
+        for row in rows {
+            out.push(decode_stored(row.event)?)
+        }
+        out
+    }
+    fn ids(scope: Scope, q: Query) -> Vec<nostr.ID> fails { Error } {
+        check_open_atomic(closed)?
+        let (filter, params) = build_filter(scope.clone(), q.clone())
+        let sql_text = "SELECT id FROM events WHERE ${filter}${order_clause(q.clone())}"
+        if q.limit > 0u64 {
+            sql_text.push(" LIMIT ?")
+            params.push(sql.int(q.limit.to_i64()))
+        }
+        let rows: Vec<IdRow> = try { sql.query_as<IdRow>(sql_text, params)? } catch {
+            _ => fail .Io,
+        }
+        let out: Vec<nostr.ID> = []
+        for row in rows {
+            if row.id.len() != 32u64 { fail .Io }
+            out.push(nostr.ID { bytes: bytes32_of(row.id.clone()) })
+        }
+        out
+    }
+    fn put_rumors(rumors: Vec<Rumor>) -> () fails { Error } {
+        check_open_atomic(closed)?
+        if rumors.len() == 0u64 { return () }
+        try {
+            sql.tx(|mut tx: sql.Tx| -> () {
+                for r in rumors.clone() {
+                    let rumor_id = event_id(r.event.clone())
+                    let community: [u8] = r.scope.community
+                    let address: [u8] = r.scope.address.bytes
+                    let id_bytes: [u8] = r.id.bytes
+                    let rid_bytes: [u8] = rumor_id.bytes
+                    let _ = tx.exec(tq(
+                        "UPDATE events SET rumor = ?, rumor_id = ? WHERE community = ? AND address = ? AND id = ?",
+                        [
+                            sql.bytes(concord.store.codec.encode(r.event.clone())),
+                            sql.bytes(rid_bytes),
+                            sql.bytes(community),
+                            sql.bytes(address),
+                            sql.bytes(id_bytes),
+                        ],
+                    ))?
+                }
+            })?
+        } catch {
+            _ => fail .Io,
+        }
+    }
+    fn query_scopes(queries: Vec<ScopeQuery>) -> Vec<Vec<OpenedEvent>> fails { Error } {
+        check_open_atomic(closed)?
+        if queries.len() == 0u64 { return [] }
+        let parts: Vec<str> = []
+        let params: Vec<sql.Val> = []
+        let qi = 0u64
+        for sq in queries.clone() {
+            let (filter, fparams) = build_filter(sq.scope.clone(), sq.query.clone())
+            let part = "SELECT qidx, event, rumor FROM (SELECT ${qi} AS qidx, event, rumor FROM events WHERE ${filter}${order_clause(sq.query.clone())}"
+            if sq.query.limit > 0u64 {
+                part.push(" LIMIT ?")
+                fparams.push(sql.int(sq.query.limit.to_i64()))
+            }
+            part.push(")")
+            parts.push(part)
+            for p in fparams.clone() { params.push(p.clone()) }
+            qi += 1u64
+        }
+        let joined = join_strs(parts, " UNION ALL ")
+        let rows: Vec<OpenedRow> = try { sql.query_as<OpenedRow>(joined, params)? } catch {
+            _ => fail .Io,
+        }
+        let out: Vec<Vec<OpenedEvent>> = []
+        for _ in queries.clone() { out.push([]) }
+        for row in rows {
+            if row.qidx < 0i64 || row.qidx.to_u64() >= queries.len() { fail .Io }
+            let evt = decode_stored(row.event)?
+            let opened = OpenedEvent { event: evt, rumor: nostr.Event.new(), has_rumor: false }
+            if row.rumor is .Some(rumor_bytes) {
+                if rumor_bytes.len() > 0u64 {
+                    opened.rumor = decode_stored(rumor_bytes.clone())?
+                    opened.has_rumor = true
+                }
+            }
+            out[row.qidx.to_u64()].push(opened)
+        }
+        out
+    }
+    fn cursor(scope: Scope) -> nostr.Timestamp fails { Error } {
+        check_open_atomic(closed)?
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let found: Option<i64> = try {
+            sql.scalar_opt<i64>(
+                "SELECT cursor FROM cursors WHERE community = ? AND address = ?",
+                [sql.bytes(community), sql.bytes(address)],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+        match found {
+            .Some(v) => nostr.Timestamp { secs: v },
+            .None => nostr.Timestamp { secs: 0i64 },
+        }
+    }
+    fn set_cursor(scope: Scope, ts: nostr.Timestamp) -> () fails { Error } {
+        check_open_atomic(closed)?
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let _updated: i64 = try {
+            sql.exec(
+                "INSERT INTO cursors (community, address, cursor) VALUES (?, ?, ?) ON CONFLICT(community, address) DO UPDATE SET cursor = excluded.cursor WHERE excluded.cursor > cursors.cursor",
+                [sql.bytes(community), sql.bytes(address), sql.int(ts.secs)],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+    }
+    fn put_blob(key: str, value: [u8]) -> () fails { Error } {
+        check_open_atomic(closed)?
+        let _updated: i64 = try { sql.exec("INSERT OR REPLACE INTO blobs (key, value) VALUES (?, ?)", [sql.text(key), sql.bytes(value)])? } catch {
+            _ => fail .Io,
+        }
+    }
+    fn blob(key: str) -> Option<Vec<u8>> fails { Error } {
+        check_open_atomic(closed)?
+        let found: Option<Vec<u8>> = try { sql.scalar_opt<Vec<u8>>("SELECT value FROM blobs WHERE key = ?", [sql.text(key)])? } catch {
+            _ => fail .Io,
+        }
+        found
+    }
+    fn blobs(keys: Vec<str>) -> Map<str, Vec<u8>> fails { Error } {
+        check_open_atomic(closed)?
+        let out: Map<str, Vec<u8>> = Map.new()
+        let start = 0u64
+        while start < keys.len() {
+            let end = start + 500u64
+            if end > keys.len() { end = keys.len() }
+            let placeholders = "("
+            let params: Vec<sql.Val> = []
+            let ci = start
+            while ci < end {
+                if ci > start { placeholders.push(",") }
+                placeholders.push("?")
+                params.push(sql.text(keys[ci].clone()))
+                ci += 1u64
+            }
+            placeholders.push(")")
+            let sql_text = "SELECT key, value FROM blobs WHERE key IN ${placeholders}"
+            let rows: Vec<KeyValueRow> = try { sql.query_as<KeyValueRow>(sql_text, params)? } catch {
+                _ => fail .Io,
+            }
+            for row in rows {
+                out.insert(row.key.clone(), row.value.clone())
+            }
+            start = end
+        }
+        out
+    }
+    fn delete_blob(key: str) -> () fails { Error } {
+        check_open_atomic(closed)?
+        let _deleted: i64 = try { sql.exec("DELETE FROM blobs WHERE key = ?", [sql.text(key)])? } catch {
+            _ => fail .Io,
+        }
+    }
+    fn close() -> () fails { Error } {
+        closed.store(true, std.sync.Ordering.Relaxed)
+    }
+    fn trim_history(scope: Scope, keep: u64) -> u64 fails { Error } {
+        check_open_atomic(closed)?
+        if keep < 1u64 { return 0u64 }
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let removed: i64 = try {
+            sql.exec(
+                "DELETE FROM events WHERE community = ? AND address = ? AND created_at < (SELECT created_at FROM events WHERE community = ? AND address = ? ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?)",
+                [sql.bytes(community), sql.bytes(address), sql.bytes(community), sql.bytes(address), sql.int((keep - 1u64).to_i64())],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+        removed.to_u64()
+    }
+    fn purge_expired(scope: Scope, now_secs: i64) -> u64 fails { Error } {
+        check_open_atomic(closed)?
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let removed: u64 = try {
+            sql.exec(
+                "DELETE FROM events WHERE community = ? AND address = ? AND expires_at > 0 AND expires_at <= ?",
+                [sql.bytes(community), sql.bytes(address), sql.int(now_secs)],
+            )?.to_u64()
+        } catch {
+            _ => fail .Io,
+        }
+        while true {
+            let (scanned, purged) = classify_legacy_expiry(scope.clone(), now_secs)?
+            removed += purged
+            if scanned < 500u64 { break }
+        }
+        removed
+    }
+    fn rumor_by_id(scope: Scope, id: nostr.ID) -> Option<OpenedEvent> fails { Error } {
+        check_open_atomic(closed)?
+        let community: [u8] = scope.community
+        let address: [u8] = scope.address.bytes
+        let id_bytes: [u8] = id.bytes
+        let row: Option<OpenedRow> = try {
+            sql.query_opt<OpenedRow>(
+                "SELECT 0 AS qidx, event, rumor FROM events WHERE community = ? AND address = ? AND rumor_id = ? LIMIT 1",
+                [sql.bytes(community), sql.bytes(address), sql.bytes(id_bytes)],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+        match row {
+            .Some(r) => {
+                let wrap = decode_stored(r.event)?
+                match r.rumor {
+                    .Some(rumor_bytes) => {
+                        let rumor = decode_stored(rumor_bytes)?
+                        .Some(OpenedEvent { event: wrap, rumor: rumor, has_rumor: true })
+                    }
+                    .None => fail .Corrupt,
+                }
+            }
+            .None => .None,
+        }
+    }
+    fn blob_size(key: str) -> Option<u64> fails { Error } {
+        check_open_atomic(closed)?
+        let found: Option<i64> = try { sql.scalar_opt<i64>("SELECT length(value) FROM blobs WHERE key = ?", [sql.text(key)])? } catch {
+            _ => fail .Io,
+        }
+        match found {
+            .Some(v) => .Some(v.to_u64()),
+            .None => .None,
+        }
+    }
+    fn read_blob_at(key: str, off: u64, max_len: u64) -> (Vec<u8>, bool) fails { Error } {
+        check_open_atomic(closed)?
+        if max_len == 0u64 { return ([], false) }
+        let found: Option<Vec<u8>> = try {
+            sql.scalar_opt<Vec<u8>>(
+                "SELECT substr(value, ?, ?) FROM blobs WHERE key = ?",
+                [sql.int(off.to_i64() + 1i64), sql.int(max_len.to_i64()), sql.text(key)],
+            )?
+        } catch {
+            _ => fail .Io,
+        }
+        match found {
+            .Some(chunk) => {
+                let eof = chunk.len() < max_len
+                (chunk, eof)
+            }
+            .None => ([], true),
+        }
+    }
+}
+
+priv fn join_strs(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for part in parts {
+        if first {
+            first = false
+        } else {
+            out.push(sep)
+        }
+        out.push(part)
+    }
+    out
+}
+
+priv fn classify_legacy_expiry(scope: Scope, now_secs: i64) -> (u64, u64) needs { sql.Db } fails { Error } {
+    let community: [u8] = scope.community
+    let address: [u8] = scope.address.bytes
+    let rows: Vec<LegacyRow> = try {
+        sql.query_as<LegacyRow>(
+            "SELECT id, event FROM events WHERE community = ? AND address = ? AND expires_at IS NULL LIMIT ?",
+            [sql.bytes(community), sql.bytes(address), sql.int(500i64)],
+        )?
+    } catch {
+        _ => fail .Io,
+    }
+    let scanned = rows.len()
+    if scanned == 0u64 { return (0u64, 0u64) }
+    let updates: Vec<([u8; 32], i64)> = []
+    let deletes: Vec<[u8; 32]> = []
+    for row in rows.clone() {
+        let exp: i64 = 0i64
+        try { exp = expires_at_of(decode_stored(row.event.clone())?) } catch {
+            _ => { exp = 0i64 }
+        }
+        if exp > 0i64 && exp <= now_secs {
+            deletes.push(bytes32_of(row.id.clone()))
+        } else {
+            updates.push((bytes32_of(row.id.clone()), exp))
+        }
+    }
+    if updates.len() == 0u64 && deletes.len() == 0u64 {
+        return (scanned, 0u64)
+    }
+    let community2: [u8] = scope.community
+    let address2: [u8] = scope.address.bytes
+    try {
+        sql.tx(|mut tx: sql.Tx| -> () {
+            for (id, exp) in updates.clone() {
+                let _ = tx.exec(tq(
+                    "UPDATE events SET expires_at = ? WHERE community = ? AND address = ? AND id = ?",
+                    [sql.int(exp), sql.bytes(community2), sql.bytes(address2), sql.bytes(id)],
+                ))?
+            }
+            for id in deletes.clone() {
+                let _ = tx.exec(tq(
+                    "DELETE FROM events WHERE community = ? AND address = ? AND id = ?",
+                    [sql.bytes(community2), sql.bytes(address2), sql.bytes(id)],
+                ))?
+            }
+        })?
+    } catch {
+        _ => fail .Io,
+    }
+    (scanned, deletes.len())
+}

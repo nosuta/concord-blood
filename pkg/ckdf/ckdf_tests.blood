@@ -1,0 +1,137 @@
+// Ported from ../concord-go/pkg/ckdf/ckdf_test.go. The exhausted-
+// retries case (Go injects a failing derive func) is omitted: Blood
+// stored closures cannot capture the call counter, and exhaustion
+// is unreachable with the real HKDF.
+namespace concord.ckdf
+
+priv fn repeated_byte(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(b) }
+    out
+}
+
+priv fn hex32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let v = nostr.hex_decode(s)?
+    if v.len() != 32u64 { fail std.Malformed { at: 0 } }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+test "group key deterministic" {
+    provide { nostr.Shim } {
+        let secret = repeated_byte(0x11u8, 32u64)
+        let id = repeated_byte(0x22u8, 32u64)
+        let g1 = new_group_key("concord/channel", secret, id, .Some(3u64))?
+        let g2 = new_group_key("concord/channel", secret, id, .Some(3u64))?
+        assert g1.public_key == g2.public_key
+        assert g1.conv_key == g2.conv_key
+        assert g1.secret_key.public_key() == g1.public_key
+    }
+}
+
+test "group key epoch rotation" {
+    provide { nostr.Shim } {
+        let secret = repeated_byte(0x33u8, 32u64)
+        let id = repeated_byte(0x44u8, 32u64)
+        let g1 = new_group_key("concord/guestbook", secret, id, .Some(0u64))?
+        let g2 = new_group_key("concord/guestbook", secret, id, .Some(1u64))?
+        assert g1.public_key != g2.public_key
+    }
+}
+
+test "group key label separation" {
+    provide { nostr.Shim } {
+        let secret = repeated_byte(0x55u8, 32u64)
+        let id = repeated_byte(0x66u8, 32u64)
+        let gc = new_group_key("concord/control", secret, id, .Some(0u64))?
+        let gg = new_group_key("concord/guestbook", secret, id, .Some(0u64))?
+        assert gc.public_key != gg.public_key
+    }
+}
+
+test "scalar normalize counter" {
+    let secret = repeated_byte(0x77u8, 32u64)
+    let id: Vec<u8> = []
+    for _ in 0..32u64 { id.push(0u8) }
+    let want = hkdf32(secret, hkdf_info("concord/channel", id, .Some(9u64), .Some(0u8)))
+    let seeds: Vec<Vec<u8>> = [
+        repeated_byte(0u8, 32u64),
+        bytes_of_const_order(),
+        repeated_byte(0xffu8, 32u64),
+    ]
+    for seed in seeds {
+        let sk = scalar_normalize(seed, secret, "concord/channel", id, .Some(9u64))?
+        assert sk.bytes() == want
+    }
+}
+
+priv fn bytes_of_const_order() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in SECP_ORDER { out.push(b) }
+    out
+}
+
+test "hex length" {
+    provide { nostr.Shim } {
+        let secret = repeated_byte(0x01u8, 32u64)
+        let id: Vec<u8> = []
+        for _ in 0..32u64 { id.push(0u8) }
+        let g = new_group_key("concord/control-signer", secret, id, .Some(1u64))?
+        assert g.public_key.hex().len() == 64u64
+    }
+}
+
+test "hkdf fixed vectors" {
+    provide { nostr.Shim } {
+        let secret = repeated_byte(0x11u8, 32u64)
+        let id = repeated_byte(0x22u8, 32u64)
+        let cases: Vec<(str, Option<u64>, Option<u8>, str)> = [
+            ("no_epoch", .None, .None, "cdd2130d6325b0d3742fae5cf4d729cdfb3bc99f62c69ccde562eb0831a1c50a"),
+            ("epoch_zero", .Some(0u64), .None, "418151975252181ea9023086b23d81794b3a2a6667fc79e2e69dbb063039757f"),
+            ("epoch_three", .Some(3u64), .None, "7b110aa43a5f3d0c7e6b40f23ba69c31ab1f953284ff1460fbd2e6ec800f4930"),
+            ("epoch_big_endian", .Some(0x0102030405060708u64), .None, "b8224e6be525476bca6af8964fc71bf29cd41270cc95971c39f0606454559291"),
+            ("epoch_max", .Some(std.u64.MAX), .None, "2ca8507ae761c790faead48f6406166b09aa860c44b4e705a436b90397b69475"),
+            ("retry_zero", .Some(3u64), .Some(0u8), "576b6079961369392832e9bbf66baa261eeb13c193e5fdd43422d804e8bdc077"),
+            ("retry_255", .Some(3u64), .Some(255u8), "04566dbb77c53256177c2ff3945f3d0cddd0ef3769e9646f20086cb8905cd707"),
+        ]
+        for (_name, epoch, counter, want_hex) in cases {
+            let want = hex32(want_hex)?
+            let got = hkdf32(secret, hkdf_info("concord/channel", id, epoch, counter))
+            assert got == want
+            if counter is .None {
+                let g = new_group_key("concord/channel", secret, id, epoch)?
+                assert g.secret_key.bytes() == want
+            }
+        }
+    }
+}
+
+test "validation" {
+    provide { nostr.Shim } {
+        let secret = repeated_byte(0x11u8, 32u64)
+        let id = repeated_byte(0x22u8, 32u64)
+
+        let seed_short: bool = try { scalar_normalize(repeated_byte(0u8, 31u64), secret, "concord/channel", id, .Some(0u64))?; false } catch { Error.InvalidSeed => true, _ => ? }
+        assert seed_short
+        let seed_long: bool = try { scalar_normalize(repeated_byte(0u8, 33u64), secret, "concord/channel", id, .Some(0u64))?; false } catch { Error.InvalidSeed => true, _ => ? }
+        assert seed_long
+        let secret_empty: bool = try { new_group_key("concord/channel", [], id, .Some(0u64))?; false } catch { Error.InvalidSecret => true, _ => ? }
+        assert secret_empty
+        let label_empty: bool = try { new_group_key("", secret, id, .Some(0u64))?; false } catch { Error.InvalidLabel => true, _ => ? }
+        assert label_empty
+        let label_bytes = std.bytes.Bytes.new()
+        label_bytes.push_str("concord")
+        label_bytes.push_byte(0u8)
+        label_bytes.push_str("channel")
+        let nul_label = std.text.from_utf8_lossy(label_bytes.view_of())
+        let label_nul: bool = try { new_group_key(nul_label, secret, id, .Some(0u64))?; false } catch { Error.InvalidLabel => true, _ => ? }
+        assert label_nul
+        let id_short: bool = try { new_group_key("concord/channel", secret, repeated_byte(0u8, 31u64), .Some(0u64))?; false } catch { Error.InvalidID => true, _ => ? }
+        assert id_short
+        let id_long: bool = try { new_group_key("concord/channel", secret, repeated_byte(0u8, 33u64), .Some(0u64))?; false } catch { Error.InvalidID => true, _ => ? }
+        assert id_long
+        let nil_id: bool = try { new_group_key("concord/channel", secret, [], .Some(0u64))?; false } catch { Error.InvalidID => true, _ => ? }
+        assert nil_id
+    }
+}

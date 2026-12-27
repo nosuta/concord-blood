@@ -112,5 +112,12 @@ done except deferred items: `ordering` (fracdex inline), `golink`,
 send await a nostr-blood transport), `dm` (inline NIP-59),
 `communitylist`. Deferred: `invite`/`join` (need Phase 3 ckdf +
 Phase 5 community), `pins`/`discover` (Phase 5 community / invite).
-Phase 3 next. `docs/TODO.md` holds the order of work and the `av`
+Phase 3 done: `ckdf` (HKDF + scalar rejection sampling),
+`voice` (CORD-07 protocol logic; KeysFor/Room await Phase 5
+community), `rekey` (blobs/locators/addresses/headers; RollAccess
+and Vac await Phase 5). Phase 4 done: `store` boundary as a
+service + layers (MemStore, SQLite on sql.sqlite incl. migrations,
+trim/purge, blob ranges), codec, storetest suite green on both
+backends; Syncer deferred (needs the transport Fetcher). Phase 5
+next. `docs/TODO.md` holds the order of work and the `av`
 decision gate.

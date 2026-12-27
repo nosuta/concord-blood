@@ -1,9 +1,213 @@
-// Store boundary. Ported from ../concord-go/pkg/store/ in Phase 4
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+// Store boundary. Ported from ../concord-go/pkg/store/store.go.
+//
+// The local persistence boundary: a pluggable trait the engine uses
+// to cache relay events and resume differential sync across
+// restarts. Implementations live in concord.store (MemStore) and
+// the SQLite store in sqlite.blood; the boundary itself depends
+// only on the Nostr event model, not on any Concord message type,
+// so the store stays a reusable low-level layer.
+//
+// Go's context.Context parameters become scoped Blood tasks at call
+// sites; the trait itself is cancellation-free. Go's optional
+// extension interfaces (Pruner, RumorLookup, BlobAt) are separate
+// traits below. Unwrap/Unwrapper has no Blood counterpart (no
+// trait objects); wrappers are concrete delegating structs.
 namespace concord.store
 
-pub fn scaffold_marker() -> str { "concord.store" }
+/// Store failures (Go: ErrClosed, plus backend I/O mapped here).
+@derive(Eq, Show)
+pub enum Error {
+    Closed,
+    Io,
+    Corrupt,
+}
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.store"
+/// Partitions stored events by the stream they arrived on. Address
+/// is the stream pubkey (the fixed wrap author a subscription is
+/// keyed by); Community is the owning community, left zero for
+/// streams that are not community-scoped. The pair is the unit of
+/// differential-sync cursors (Go: Scope).
+@derive(Eq, std.Hash)
+pub struct Scope {
+    pub community: [u8; 32],
+    pub address: nostr.PubKey,
+}
+
+/// Reports whether the scope carries no partition information
+/// (Go: Scope.IsZero).
+pub fn Scope.is_zero(s: Scope) -> bool {
+    s.community == [0u8; 32] && s.address == nostr.ZeroPK
+}
+
+/// Pairs a raw relay event with the scope it was fetched from
+/// (Go: Event).
+pub struct Event {
+    pub scope: Scope,
+    pub event: nostr.Event,
+}
+
+/// Records the decrypted rumor of a stored wrap, keyed by (scope,
+/// wrap id). The store never decrypts; a caller that has opened
+/// and verified a wrap hands the result here so a later read can
+/// skip the crypto (Go: Rumor).
+pub struct Rumor {
+    pub scope: Scope,
+    /// The wrap's id, not the rumor's.
+    pub id: nostr.ID,
+    pub event: nostr.Event,
+}
+
+/// Pairs a stored wrap with its cached decrypted rumor. has_rumor
+/// is false when no rumor was recorded, so the caller must open
+/// the wrap itself (Go: OpenedEvent).
+@derive(Eq)
+pub struct OpenedEvent {
+    pub event: nostr.Event,
+    pub rumor: nostr.Event,
+    pub has_rumor: bool,
+}
+
+/// Pairs one scope with the query to run against it. query_scopes
+/// takes one per scope so a multi-scope read stays a single pass
+/// (Go: ScopeQuery).
+pub struct ScopeQuery {
+    pub scope: Scope,
+    pub query: Query,
+}
+
+/// Selects events within one scope. Zero-valued fields are
+/// wildcards: since is an inclusive lower bound and until an
+/// inclusive upper bound, with 0 meaning unbounded. Limit, when
+/// positive, caps the number of results; descending orders by
+/// created_at (then id) from newest to oldest, which is the form a
+/// "latest N messages" view needs (Go: Query).
+@derive(Eq)
+pub struct Query {
+    pub kinds: Vec<nostr.Kind>,
+    pub ids: Vec<nostr.ID>,
+    pub since: nostr.Timestamp,
+    pub until: nostr.Timestamp,
+    pub limit: u64,
+    pub descending: bool,
+}
+
+pub fn Query.new() -> Query {
+    Query {
+        kinds: [],
+        ids: [],
+        since: nostr.Timestamp { secs: 0i64 },
+        until: nostr.Timestamp { secs: 0i64 },
+        limit: 0u64,
+        descending: false,
+    }
+}
+
+/// Reports whether an event satisfies every populated field of the
+/// query. Since/Until are inclusive. Exposed so sync adapters can
+/// filter without a round-trip to the store (Go: Query.Match;
+/// renamed, `match` is a Blood keyword).
+pub fn Query.matches(q: Query, evt: nostr.Event) -> bool {
+    if q.since.secs != 0i64 && evt.created_at.secs < q.since.secs { return false }
+    if q.until.secs != 0i64 && evt.created_at.secs > q.until.secs { return false }
+    if q.kinds.len() > 0u64 && !kind_in(q.kinds.clone(), evt.kind) { return false }
+    if q.ids.len() > 0u64 && !id_in(q.ids.clone(), evt.id) { return false }
+    true
+}
+
+priv fn kind_in(kinds: Vec<nostr.Kind>, kind: nostr.Kind) -> bool {
+    for k in kinds {
+        if k == kind { return true }
+    }
+    false
+}
+
+priv fn id_in(ids: Vec<nostr.ID>, id: nostr.ID) -> bool {
+    for candidate in ids {
+        if candidate == id { return true }
+    }
+    false
+}
+
+/// The local persistence boundary, as a Blood service (Go: the
+/// Store interface, minus context — cancellation is structured
+/// task scopes at call sites). A layer provides it: MemStore for
+/// tests/ephemeral sessions, Sqlite for durability. Events are
+/// keyed idempotently by (scope, event id): re-putting an event
+/// replaces its row without changing the stored count.
+///
+/// Blobs are an opaque key/value side table for material the store
+/// does not interpret (community access, channel keys, derived
+/// cursors), so persistence of engine state does not require
+/// widening this service.
+pub service Store {
+    /// Persists events idempotently, batched where the backend
+    /// supports it.
+    fn put(events: Vec<Event>) -> () fails { Error }
+    /// Persists events like put and reports how many were not
+    /// already stored.
+    fn put_new(events: Vec<Event>) -> u64 fails { Error }
+    /// Reports whether an event id is stored under the scope.
+    fn has(scope: Scope, id: nostr.ID) -> bool fails { Error }
+    /// Returns a stored event by id.
+    fn get(scope: Scope, id: nostr.ID) -> Option<nostr.Event> fails { Error }
+    /// Removes one event; deleting a missing event is not an error.
+    fn delete(scope: Scope, id: nostr.ID) -> () fails { Error }
+    /// Returns matching events ordered per the query.
+    fn query(scope: Scope, q: Query) -> Vec<nostr.Event> fails { Error }
+    /// Returns the ids of the events the query would return, in the
+    /// same order, without decoding their bodies.
+    fn ids(scope: Scope, q: Query) -> Vec<nostr.ID> fails { Error }
+    /// Records decrypted rumors for already-stored wraps. Updates
+    /// only rows that exist and never touches the wrap.
+    fn put_rumors(rumors: Vec<Rumor>) -> () fails { Error }
+    /// Returns each query's matching events with their cached
+    /// rumors, aligned with the input order.
+    fn query_scopes(queries: Vec<ScopeQuery>) -> Vec<Vec<OpenedEvent>> fails { Error }
+    /// Returns the scope's sync watermark (0 when unset).
+    fn cursor(scope: Scope) -> nostr.Timestamp fails { Error }
+    /// Records the scope's sync watermark. Implementations only
+    /// move it forward; a lower value is ignored.
+    fn set_cursor(scope: Scope, ts: nostr.Timestamp) -> () fails { Error }
+    /// Writes an opaque value under a key, replacing any prior value.
+    fn put_blob(key: str, value: [u8]) -> () fails { Error }
+    /// Reads an opaque value; None when the key is unset.
+    fn blob(key: str) -> Option<Vec<u8>> fails { Error }
+    /// Reads several opaque values in one call, omitting unset keys.
+    fn blobs(keys: Vec<str>) -> Map<str, Vec<u8>> fails { Error }
+    /// Removes a value; deleting a missing key is not an error.
+    fn delete_blob(key: str) -> () fails { Error }
+    /// Releases the store's resources. Operations after close fail
+    /// with Closed. Idempotent.
+    fn close() -> () fails { Error }
+}
+
+/// The optional history-maintenance extension (Go: Pruner). A
+/// backend that can delete rows in SQL provides it so a sync pass
+/// does not load and decode every stored chat wrap just to drop
+/// the old ones.
+pub service Pruner {
+    /// Keeps the newest `keep` events of a scope and removes older
+    /// ones. The whole boundary second is preserved. Reports how
+    /// many rows were removed.
+    fn trim_history(scope: Scope, keep: u64) -> u64 fails { Error }
+    /// Removes events whose NIP-40 expiration has passed at
+    /// `now_secs` (unix seconds) and reports how many were removed.
+    fn purge_expired(scope: Scope, now_secs: i64) -> u64 fails { Error }
+}
+
+/// The optional rumor-id index extension (Go: RumorLookup).
+pub service RumorLookup {
+    /// Returns the stored wrap and cached rumor for a rumor id.
+    fn rumor_by_id(scope: Scope, id: nostr.ID) -> Option<OpenedEvent> fails { Error }
+}
+
+/// The optional random-access blob extension (Go: BlobAt). Go
+/// copies into a caller buffer and reports io.EOF at the end;
+/// Blood returns the chunk plus an eof flag instead.
+pub service BlobAt {
+    /// Returns the blob's length; None when the key is unset.
+    fn blob_size(key: str) -> Option<u64> fails { Error }
+    /// Copies up to `max_len` bytes starting at `off`, returning
+    /// them and whether the range reached the end.
+    fn read_blob_at(key: str, off: u64, max_len: u64) -> (Vec<u8>, bool) fails { Error }
 }

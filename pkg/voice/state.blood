@@ -1,0 +1,203 @@
+// Presence tracker. Ported from ../concord-go/pkg/voice/state.go.
+namespace concord.voice
+
+/// One rendered call participant: a member whose fresh signed
+/// presence claims an SFU identity (CORD-07 §4).
+@derive(Eq)
+pub struct Participant {
+    pub author: nostr.PubKey,
+    pub identity: str,
+    pub broker: str,
+    pub at: concord.wire.Millis,
+    /// True only when exactly one fresh author claims this
+    /// identity. A contested claim proves nothing about either
+    /// author, so all claimants of a duplicated identity render
+    /// unverified until they age out (CORD-07 §4).
+    pub verified: bool,
+    /// Set for a member in a call this client cannot join (e.g.
+    /// iroh while we speak only the brokered transport).
+    pub other_transport: bool,
+    pub transport: str,
+    pub endpoint: str,
+    pub relay: str,
+}
+
+priv struct TrackerEntry {
+    presence: Presence,
+    arrived: concord.wire.Millis,
+}
+
+/// Folds presence announcements per Channel: the latest
+/// announcement per author wins on the millisecond basis, and a
+/// joined announcement older than StaleAfter stops counting.
+/// Callers serialize access (the client holds its session mutex
+/// while folding) (Go: Tracker).
+pub struct Tracker {
+    pub authors: Map<nostr.PubKey, TrackerEntry>,
+    pub directives: Map<nostr.PubKey, DirectiveState>,
+}
+
+/// Builds an empty presence tracker (Go: NewTracker).
+pub fn Tracker.new() -> Tracker {
+    Tracker { authors: Map.new(), directives: Map.new() }
+}
+
+/// Folds one announcement, keeping the latest per author. Equal
+/// millisecond stamps break on the lower rumor id (CORD-02 §4),
+/// matching the reference client's fold (Go: Tracker.Observe).
+pub fn Tracker.observe(mut t: Tracker, p: Presence) {
+    t.observe_at(p, p.at)
+}
+
+/// Folds one announcement, recording when it ARRIVED. CORD-07 §4
+/// ages presence from arrival, not from the author's clock, so a
+/// member whose clock runs behind is not aged out between
+/// heartbeats (Go: Tracker.ObserveAt).
+pub fn Tracker.observe_at(mut t: Tracker, p: Presence, arrived: concord.wire.Millis) {
+    match t.authors.get_view(p.author) {
+        .Some(existing_view) => {
+            let old = existing_view.presence.clone()
+            if p.at.v < old.at.v { return }
+            if p.at == old.at && !id_less(p.rumor_id, old.rumor_id) { return }
+        }
+        .None => {}
+    }
+    t.authors.insert(p.author, TrackerEntry { presence: p.clone(), arrived: arrived })
+}
+
+priv fn id_less(a: nostr.ID, b: nostr.ID) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a.bytes[i] != b.bytes[i] { return a.bytes[i] < b.bytes[i] }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the latest announcement for an author, if any
+/// (Go: Tracker.ForAuthor).
+pub fn Tracker.for_author(t: Tracker, author: nostr.PubKey) -> Option<Presence> {
+    match t.authors.get_view(author) {
+        .Some(entry) => .Some(entry.presence.clone()),
+        .None => .None,
+    }
+}
+
+priv fn stale_ms() -> i64 { StaleAfter / 1000000i64 }
+
+priv fn fresh_at(arrived: concord.wire.Millis, now: concord.wire.Millis, stale: i64) -> bool {
+    now.v - arrived.v <= stale && arrived.v - now.v <= stale
+}
+
+priv fn within_skew(at: concord.wire.Millis, now: concord.wire.Millis) -> bool {
+    // Drops a presence dated more than 60s ahead of the receiver or
+    // more than 5 minutes behind it (CORD-07 §4).
+    at.v - now.v <= 60000i64 && now.v - at.v <= 300000i64
+}
+
+/// Returns fresh joined announcements (within StaleAfter of now),
+/// sorted by author for determinism (Go: Tracker.Live).
+pub fn Tracker.live(t: Tracker, now: concord.wire.Millis) -> Vec<Presence> {
+    let out: Vec<Presence> = []
+    for author in t.authors.keys_view() {
+        match t.authors.get_view(author) {
+            .Some(entry) => {
+                let p = entry.presence.clone()
+                if !p.joined() { continue }
+                if !fresh_at(entry.arrived, now, stale_ms()) { continue }
+                if !within_skew(p.at, now) { continue }
+                out.push(p)
+            }
+            .None => {}
+        }
+    }
+    sort_by_author_hex(out)
+}
+
+priv fn sort_by_author_hex(items: Vec<Presence>) -> Vec<Presence> {
+    let out = items.clone()
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].author.hex() > key.author.hex() {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// Renders the fresh joined announcements with identity
+/// verification applied (CORD-07 §4) (Go: Tracker.Participants).
+pub fn Tracker.participants(t: Tracker, now: concord.wire.Millis) -> Vec<Participant> {
+    let live = t.live(now)
+    let out: Vec<Participant> = []
+    for p in live.clone() {
+        let count: u64 = 0u64
+        for other in live.clone() {
+            if other.identity == p.identity { count += 1u64 }
+        }
+        out.push(Participant {
+            author: p.author,
+            identity: p.identity.clone(),
+            broker: p.broker.clone(),
+            at: p.at,
+            verified: count == 1u64,
+            other_transport: p.other_transport(),
+            transport: p.transport.clone(),
+            endpoint: p.endpoint.clone(),
+            relay: p.relay.clone(),
+        })
+    }
+    out
+}
+
+/// Returns the distinct canonical broker origins among fresh
+/// joined announcements, sorted. Pass to `decide` for rendezvous
+/// (Go: Tracker.Brokers).
+pub fn Tracker.brokers(t: Tracker, now: concord.wire.Millis) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in t.live(now) {
+        if p.other_transport() { continue }
+        let seen = false
+        for existing in out.clone() {
+            if existing == p.broker { seen = true }
+        }
+        if !seen {
+            out.push(p.broker.clone())
+        }
+    }
+    sort_strings(out)
+}
+
+/// Returns the fresh participants the client cannot hear: they are
+/// still in the call, just on a different transport (CORD-07 §4)
+/// (Go: Tracker.OtherTransport).
+pub fn Tracker.other_transport(t: Tracker, now: concord.wire.Millis) -> Vec<Participant> {
+    let out: Vec<Participant> = []
+    for p in t.participants(now) {
+        if p.other_transport {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn sort_strings(items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}

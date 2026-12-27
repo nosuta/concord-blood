@@ -1,0 +1,94 @@
+// Ported from ../concord-go/pkg/voice/moderation_test.go. Go's
+// permitAll/denyAll authority structs become named closure fns.
+namespace concord.voice
+
+priv fn permit_all(_actor: nostr.PubKey, _target: nostr.PubKey, _bit: u64) -> bool { true }
+
+priv fn deny_all(_actor: nostr.PubKey, _target: nostr.PubKey, _bit: u64) -> bool { false }
+
+priv fn directive_of(author: nostr.PubKey, channel: [u8; 32], target: nostr.PubKey, verb: str, to: Option<[u8; 32]>, at: i64) -> Directive {
+    let rumor = directive_rumor(author, channel, 0u64, target, verb, to, concord.wire.Millis { v: at })
+    try { parse_directive(rumor)? } catch {
+        _ => Directive {
+            channel: [0u8; 32],
+            epoch: 0u64,
+            author: nostr.ZeroPK,
+            target: nostr.ZeroPK,
+            verb: "".clone(),
+            to: .None,
+            at: concord.wire.Millis { v: 0i64 },
+            rumor_id: nostr.ZeroID,
+        },
+    }
+}
+
+test "directive parse" {
+    let owner = pubkey_first(0x51u8)
+    let target = pubkey_first(0x52u8)
+    let channel = channel_with_first(0xaau8)
+    let to = channel_with_first(0xbbu8)
+    let at = concord.wire.Millis { v: 1700000000123i64 }
+
+    let rumor = directive_rumor(owner, channel, 2u64, target, VerbMove, .Some(to), at)
+    let d = parse_directive(rumor)?
+    assert d.verb == VerbMove && d.to == .Some(to) && d.target == target && d.at == at
+    assert d.bit() == 33554432u64
+
+    // A move without `to` is dropped.
+    let no_to = directive_rumor(owner, channel, 2u64, target, VerbMove, .None, at)
+    let rejected_no_to: bool = try { parse_directive(no_to)?; false } catch { _ => true }
+    assert rejected_no_to
+
+    // Duplicate p / unknown verb are dropped.
+    let dup = directive_rumor(owner, channel, 2u64, target, VerbMute, .None, at)
+    dup.tags.items.push(nostr.Tag { items: ["p".clone(), target.hex()] })
+    dup.id = dup.get_id()
+    let rejected_dup: bool = try { parse_directive(dup)?; false } catch { _ => true }
+    assert rejected_dup
+
+    let unknown = directive_rumor(owner, channel, 2u64, target, "banish", .None, at)
+    let rejected_unknown: bool = try { parse_directive(unknown)?; false } catch { _ => true }
+    assert rejected_unknown
+}
+
+test "directive judgment" {
+    let author = pubkey_first(0x53u8)
+    let target = pubkey_first(0x54u8)
+    let channel = channel_with_first(0u8)
+    let now = concord.wire.Millis { v: 1700000000000i64 }
+    let tracker = Tracker.new()
+    // The target must be in the call: its stay begins at the joined.
+    tracker.observe_at(presence_of(target, VerbJoined, "id", "https://b.example", now.v - 5000i64), concord.wire.Millis { v: now.v - 5000i64 })
+
+    tracker.observe_directive(directive_of(author, channel, target, VerbMute, .None, now.v), now, permit_all)
+    let (muted, deafened, _move_to, _disconnect) = tracker.directive_for(target)
+    assert muted && !deafened
+
+    // A newer unmute lifts it; an older order cannot reinstate it.
+    tracker.observe_directive(directive_of(author, channel, target, VerbUnmute, .None, now.v + 1i64), concord.wire.Millis { v: now.v + 1i64 }, permit_all)
+    tracker.observe_directive(directive_of(author, channel, target, VerbMute, .None, now.v - 1i64), now, permit_all)
+    let (muted2, _d2, _m2, _x2) = tracker.directive_for(target)
+    assert !muted2
+
+    // A tie keeps them muted.
+    tracker.observe_directive(directive_of(author, channel, target, VerbMute, .None, now.v + 1i64), concord.wire.Millis { v: now.v + 1i64 }, permit_all)
+    let (muted3, _d3, _m3, _x3) = tracker.directive_for(target)
+    assert muted3
+
+    // An order predating the stay by more than 10s is ignored.
+    let tracker2 = Tracker.new()
+    tracker2.observe_at(presence_of(target, VerbJoined, "id", "https://b.example", now.v - 5000i64), concord.wire.Millis { v: now.v - 5000i64 })
+    tracker2.observe_directive(directive_of(author, channel, target, VerbMute, .None, now.v - 16000i64), now, permit_all)
+    let (stale_muted, _sd, _sm, _sx) = tracker2.directive_for(target)
+    assert !stale_muted
+
+    // Unauthorized orders are ignored.
+    tracker2.observe_directive(directive_of(author, channel, target, VerbDeafen, .None, now.v), now, deny_all)
+    let (_um, unauthorized_deafened, _umove, _udisc) = tracker2.directive_for(target)
+    assert !unauthorized_deafened
+
+    // Deafen implies muted on the rendered state.
+    tracker2.observe_directive(directive_of(author, channel, target, VerbDeafen, .None, now.v), now, permit_all)
+    let (deaf_muted, deafened2, _dm, _dd) = tracker2.directive_for(target)
+    assert deaf_muted && deafened2
+}

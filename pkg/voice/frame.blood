@@ -1,0 +1,110 @@
+// Media frames. Ported from ../concord-go/pkg/voice/frame.go.
+//
+// The reference per-sender frame layer for CORD-07 §3. The GUI
+// (Flutter/Web) does not use it — media there rides the platform's
+// SFrame layer keyed from the same SenderKey — but the headless bot
+// and tests use it as the concrete AES-128-GCM binding.
+//
+// The media-layer KDF is deliberately the one the native WebRTC
+// frame cryptor uses (HKDF-SHA256, salt "LKFrameEncryptionKey",
+// 128 zero info bytes, 16-byte output): every client keys a sender
+// identically at 128 bits, so only the frame layout differs. The IV
+// is 12 bytes: an 8-byte random per-sealer prefix followed by a
+// 4-byte big-endian counter, so IVs never repeat within a sealer
+// and cannot collide across sealers but with negligible
+// probability.
+namespace concord.voice
+
+/// The AES-128-GCM frame key length (CORD-07 §3 pinned to 128 for
+/// native interoperability).
+pub const FrameKeyLen: u64 = 16u64
+
+/// The fixed per-frame expansion: IV plus the GCM tag.
+pub const FrameOverhead: u64 = 28u64
+
+/// Derives the AES-128-GCM media frame key from a CORD-07 32-byte
+/// per-sender key material with the fixed media-layer KDF:
+/// HKDF-SHA256(ikm, salt="LKFrameEncryptionKey", info=128 zero
+/// bytes, L=16) (Go: FrameKey).
+pub fn frame_key(sender_key: [u8; 32]) -> [u8; 16] {
+    let salt = "LKFrameEncryptionKey"
+    let salt_bytes: [u8] = salt
+    let ikm: [u8] = sender_key
+    let prk = std.crypto.hkdf_sha256_extract(salt_bytes, ikm)
+    let info: Vec<u8> = []
+    for _ in 0..128u64 { info.push(0u8) }
+    let okm: Vec<u8> = try { std.crypto.hkdf_sha256_expand(prk, info, 16u64)? } catch {
+        _ => { assert false; [] },
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = okm[i] }
+    out
+}
+
+/// Encrypts a publisher's frames under its per-sender frame key. A
+/// sealer owns a single IV stream and MUST NOT be copied or reused
+/// across calls: a new identity (hence a new sender key) gets a new
+/// sealer, and an IV must never repeat under one key
+/// (Go: FrameSealer).
+pub struct FrameSealer {
+    priv key: [u8; 16],
+    priv prefix: [u8; 8],
+    priv counter: u32,
+}
+
+/// Builds a sealer for a 16-byte frame key (Go: NewFrameSealer).
+pub fn new_frame_sealer(frame_key: [u8; 16]) -> FrameSealer needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(8u64)?
+    let prefix: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { prefix[i] = random[i] }
+    FrameSealer { key: frame_key, prefix: prefix, counter: 0u32 }
+}
+
+/// Derives the sender key for an identity and seals under it
+/// (Go: SenderSealer).
+pub fn sender_sealer(media_key: [u8; 32], identity: str) -> FrameSealer needs { std.sys.Random } fails { Error, concord.ckdf.Error, std.os.Errno } {
+    let key = sender_key(media_key, identity)?
+    new_frame_sealer(frame_key(key))?
+}
+
+/// Reports the per-frame expansion (Go: FrameSealer.Overhead).
+pub fn FrameSealer.overhead(_s: FrameSealer) -> u64 { FrameOverhead }
+
+/// Encrypts one frame as iv || ciphertext || tag. Each call
+/// consumes a fresh counter value (Go: FrameSealer.Seal).
+pub fn FrameSealer.seal(mut s: FrameSealer, plaintext: [u8]) -> Vec<u8> fails { Error } {
+    if s.counter == 4294967295u32 { fail .FrameCounterExhausted }
+    let iv: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 { iv[i] = s.prefix[i] }
+    iv[8u64] = ((s.counter >> 24u32) & 0xffu32).to_u8()
+    iv[9u64] = ((s.counter >> 16u32) & 0xffu32).to_u8()
+    iv[10u64] = ((s.counter >> 8u32) & 0xffu32).to_u8()
+    iv[11u64] = (s.counter & 0xffu32).to_u8()
+    s.counter += 1u32
+    let key_bytes: [u8] = s.key
+    let iv_bytes: [u8] = iv
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(key_bytes, iv_bytes, [], plaintext, mut out)? } catch {
+        _ => fail .Frame,
+    }
+    let ct = out.into_vec()
+    let frame: Vec<u8> = []
+    for b in iv { frame.push(b) }
+    for b in ct { frame.push(b) }
+    frame
+}
+
+/// Decrypts a frame produced by Seal. The receiver derives the
+/// frame key from the SFU identity the track carries, then
+/// decrypts with the IV embedded in the frame (Go: OpenFrame).
+pub fn open_frame(frame_key: [u8; 16], frame: [u8]) -> Vec<u8> fails { Error } {
+    if frame.len() < FrameOverhead { fail .Frame }
+    let iv: [u8] = frame[0..12]
+    let sealed: [u8] = frame[12..frame.len()]
+    let key_bytes: [u8] = frame_key
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(key_bytes, iv, [], sealed, mut out)? } catch {
+        _ => fail .Frame,
+    }
+    out.into_vec()
+}

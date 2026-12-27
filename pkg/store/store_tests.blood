@@ -1,0 +1,321 @@
+// Ported from ../concord-go/pkg/store/storetest/storetest.go: the
+// shared conformance suite every Store layer runs, so MemStore and
+// the SQLite store cannot silently drift apart. Go's Factory
+// becomes the provided layer under which the checks run.
+namespace concord.store
+
+priv fn secret_of(seed: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = seed
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn pubkey_of(seed: u8) -> nostr.PubKey needs { nostr.Shim } {
+    secret_of(seed).public_key()
+}
+
+priv fn filled32(b: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = b }
+    out
+}
+
+priv fn scope_a() -> Scope needs { nostr.Shim } {
+    Scope { community: filled32(1u8), address: pubkey_of(1u8) }
+}
+
+priv fn scope_b() -> Scope needs { nostr.Shim } {
+    Scope { community: filled32(2u8), address: pubkey_of(2u8) }
+}
+
+priv fn make_event(kind: u16, seed: u8, created_at: i64, content: str) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let sk = secret_of(seed)
+    let evt = nostr.Event.new()
+    evt.kind = nostr.Kind { v: kind }
+    evt.pubkey = sk.public_key()
+    evt.created_at = nostr.Timestamp { secs: created_at }
+    evt.content = content.clone()
+    evt.tags = nostr.Tags { items: [] }
+    evt.sign(sk)?
+    evt
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn timestamps(events: Vec<nostr.Event>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for evt in events { out.push(evt.created_at.secs) }
+    out
+}
+
+priv fn check_empty() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let scope = scope_a()
+    assert Store.cursor(scope)?.secs == 0i64
+    assert Store.query(scope, Query.new())?.len() == 0u64
+    let probe = make_event(1059u16, 1u8, 100i64, "a")?
+    assert !Store.has(scope, probe.id)?
+}
+
+priv fn check_put_idempotent() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let scope = scope_a()
+    let evt = make_event(1059u16, 1u8, 100i64, "a")?
+    let i = 0u64
+    while i < 3u64 {
+        Store.put([Event { scope: scope.clone(), event: evt.clone() }])?
+        i += 1u64
+    }
+    let events = Store.query(scope, Query.new())?
+    assert events.len() == 1u64 && events[0].id == evt.id
+}
+
+priv fn check_put_new() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let scope = scope_a()
+    let a = make_event(1059u16, 1u8, 100i64, "a")?
+    let b = make_event(1059u16, 2u8, 200i64, "b")?
+    let batch: Vec<Event> = [Event { scope: scope.clone(), event: a.clone() }, Event { scope: scope.clone(), event: b.clone() }]
+    assert Store.put_new(batch.clone())? == 2u64
+    // Re-putting is idempotent and reports nothing new.
+    assert Store.put_new(batch)? == 0u64
+    assert Store.query(scope, Query.new())?.len() == 2u64
+}
+
+priv fn check_scope_isolation() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let a = scope_a()
+    let b = scope_b()
+    let evt_a = make_event(1059u16, 1u8, 100i64, "a")?
+    let evt_b = make_event(1059u16, 2u8, 200i64, "b")?
+    Store.put([Event { scope: a.clone(), event: evt_a.clone() }, Event { scope: b.clone(), event: evt_b.clone() }])?
+    let events_a = Store.query(a.clone(), Query.new())?
+    let events_b = Store.query(b.clone(), Query.new())?
+    assert events_a.len() == 1u64 && events_a[0].id == evt_a.id
+    assert events_b.len() == 1u64 && events_b[0].id == evt_b.id
+    assert !Store.has(a, evt_b.id)?
+}
+
+priv fn check_query() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let scope = scope_a()
+    let events = [
+        make_event(10u16, 10u8, 1000i64, "old")?,
+        make_event(10u16, 10u8, 2000i64, "mid-a")?,
+        make_event(11u16, 11u8, 2000i64, "mid-b")?,
+        make_event(10u16, 10u8, 3000i64, "new")?,
+    ]
+    let batch: Vec<Event> = []
+    for evt in events.clone() {
+        batch.push(Event { scope: scope.clone(), event: evt.clone() })
+    }
+    Store.put(batch)?
+
+    let want_asc: Vec<i64> = [1000i64, 2000i64, 2000i64, 3000i64]
+    assert timestamps(Store.query(scope.clone(), Query.new())?) == want_asc
+
+    let desc_q = Query { descending: true, ..Query.new() }
+    let want_desc: Vec<i64> = [3000i64, 2000i64, 2000i64, 1000i64]
+    assert timestamps(Store.query(scope.clone(), desc_q.clone())?) == want_desc
+
+    let limited_q = Query { descending: true, limit: 2u64, ..Query.new() }
+    let limited = Store.query(scope.clone(), limited_q)?
+    assert limited.len() == 2u64 && limited[0].created_at.secs == 3000i64
+
+    let kinds_q = Query { kinds: [nostr.Kind { v: 11u16 }], ..Query.new() }
+    let kinds = Store.query(scope.clone(), kinds_q)?
+    assert kinds.len() == 1u64 && kinds[0].content == "mid-b"
+
+    // Since/Until are inclusive bounds.
+    let window_q = Query {
+        since: nostr.Timestamp { secs: 2000i64 },
+        until: nostr.Timestamp { secs: 2000i64 },
+        ..Query.new()
+    }
+    assert Store.query(scope.clone(), window_q)?.len() == 2u64
+
+    let by_id_q = Query { ids: [events[2].id], ..Query.new() }
+    let by_id = Store.query(scope.clone(), by_id_q)?
+    assert by_id.len() == 1u64 && by_id[0].id == events[2].id
+}
+
+priv fn check_ids() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let scope = scope_a()
+    let a = make_event(10u16, 10u8, 1000i64, "old")?
+    let b = make_event(10u16, 11u8, 2000i64, "mid")?
+    let c = make_event(10u16, 12u8, 3000i64, "new")?
+    Store.put([
+        Event { scope: scope.clone(), event: a.clone() },
+        Event { scope: scope.clone(), event: b.clone() },
+        Event { scope: scope.clone(), event: c.clone() },
+    ])?
+    let desc_q = Query { descending: true, limit: 2u64, ..Query.new() }
+    let ids = Store.ids(scope.clone(), desc_q)?
+    assert ids.len() == 2u64 && ids[0] == c.id && ids[1] == b.id
+
+    let since_q = Query { since: nostr.Timestamp { secs: 2000i64 }, ..Query.new() }
+    let window = Store.ids(scope.clone(), since_q)?
+    assert window.len() == 2u64 && window[0] == b.id && window[1] == c.id
+}
+
+priv fn query_opened(scope: Scope, q: Query) -> Vec<OpenedEvent> needs { Store } fails { Error } {
+    let got = Store.query_scopes([ScopeQuery { scope: scope.clone(), query: q.clone() }])?
+    assert got.len() == 1u64
+    got[0].clone()
+}
+
+priv fn check_put_rumors() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let scope = scope_a()
+    let wrap = make_event(1059u16, 1u8, 100i64, "wrap-a")?
+    let other = make_event(1059u16, 2u8, 200i64, "wrap-b")?
+    Store.put([Event { scope: scope.clone(), event: wrap.clone() }])?
+    let got = query_opened(scope.clone(), Query.new())?
+    assert got.len() == 1u64 && !got[0].has_rumor
+
+    let rumor = make_event(1u16, 9u8, 100i64, "decrypted")?
+    // A rumor for an unstored wrap must be ignored, not create a row.
+    Store.put_rumors([Rumor { scope: scope.clone(), id: other.id, event: rumor.clone() }])?
+    assert Store.query(scope.clone(), Query.new())?.len() == 1u64
+
+    Store.put_rumors([Rumor { scope: scope.clone(), id: wrap.id, event: rumor.clone() }])?
+    let got2 = query_opened(scope.clone(), Query.new())?
+    assert got2.len() == 1u64 && got2[0].has_rumor && got2[0].rumor.content == "decrypted"
+
+    // Re-putting the wrap (replace) must not lose the cached rumor.
+    Store.put([Event { scope: scope.clone(), event: wrap.clone() }])?
+    let got3 = query_opened(scope.clone(), Query.new())?
+    assert got3.len() == 1u64 && got3[0].has_rumor
+    // PutNew must not lose it either.
+    let _added = Store.put_new([Event { scope: scope.clone(), event: wrap.clone() }])?
+    let got4 = query_opened(scope.clone(), Query.new())?
+    assert got4.len() == 1u64 && got4[0].has_rumor
+}
+
+priv fn check_query_scopes() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let a = scope_a()
+    let b = scope_b()
+    let a_events = [
+        make_event(10u16, 1u8, 1000i64, "a-old")?,
+        make_event(10u16, 1u8, 2000i64, "a-mid")?,
+        make_event(10u16, 1u8, 3000i64, "a-new")?,
+    ]
+    let b_events = [
+        make_event(10u16, 2u8, 1500i64, "b-old")?,
+        make_event(10u16, 2u8, 2500i64, "b-new")?,
+    ]
+    for evt in a_events.clone() {
+        Store.put([Event { scope: a.clone(), event: evt.clone() }])?
+    }
+    for evt in b_events.clone() {
+        Store.put([Event { scope: b.clone(), event: evt.clone() }])?
+    }
+    // Cache one rumor to prove it rides along.
+    Store.put_rumors([Rumor { scope: a.clone(), id: a_events[2].id, event: make_event(1u16, 7u8, 3000i64, "rumor")? }])?
+
+    let desc2 = Query { descending: true, limit: 2u64, ..Query.new() }
+    let desc = Query { descending: true, ..Query.new() }
+    let got = Store.query_scopes([
+        ScopeQuery { scope: a.clone(), query: desc2.clone() },
+        ScopeQuery { scope: b.clone(), query: desc.clone() },
+    ])?
+    assert got.len() == 2u64
+    assert got[0].len() == 2u64 && got[0][0].event.content == "a-new" && got[0][1].event.content == "a-mid"
+    assert got[0][0].has_rumor && got[0][0].rumor.content == "rumor"
+    assert !got[0][1].has_rumor
+    assert got[1].len() == 2u64 && got[1][0].event.content == "b-new" && got[1][1].event.content == "b-old"
+
+    // The wraps match a per-scope Query exactly.
+    assert Store.query(a.clone(), desc2)?.len() == got[0].len()
+    assert Store.query(b.clone(), desc)?.len() == got[1].len()
+}
+
+priv fn check_get_delete() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    let scope = scope_a()
+    let evt = make_event(1059u16, 1u8, 100i64, "x")?
+    Store.put([Event { scope: scope.clone(), event: evt.clone() }])?
+    let got = Store.get(scope.clone(), evt.id)?
+    assert got is .Some(_)
+    match got {
+        .Some(g) => assert g.id == evt.id,
+        .None => assert false,
+    }
+    Store.delete(scope.clone(), evt.id)?
+    assert Store.get(scope.clone(), evt.id)? == .None
+    // Deleting a missing event is not an error.
+    Store.delete(scope.clone(), evt.id)?
+}
+
+priv fn check_cursor() -> () needs { Store, nostr.Shim } fails { Error } {
+    let scope = scope_a()
+    Store.set_cursor(scope.clone(), nostr.Timestamp { secs: 500i64 })?
+    assert Store.cursor(scope.clone())?.secs == 500i64
+    Store.set_cursor(scope.clone(), nostr.Timestamp { secs: 400i64 })?
+    assert Store.cursor(scope.clone())?.secs == 500i64
+    Store.set_cursor(scope.clone(), nostr.Timestamp { secs: 900i64 })?
+    assert Store.cursor(scope.clone())?.secs == 900i64
+}
+
+priv fn check_blobs() -> () needs { Store } fails { Error } {
+    assert Store.blob("access")? == .None
+    Store.put_blob("access", str_bytes("one"))?
+    assert Store.blob("access")? == .Some(str_bytes("one"))
+
+    // Overwriting must not alias the caller's buffer.
+    let buf = str_bytes("two")
+    Store.put_blob("access", buf.clone())?
+    buf[0u64] = 88u8
+    assert Store.blob("access")? == .Some(str_bytes("two"))
+
+    Store.delete_blob("access")?
+    assert Store.blob("access")? == .None
+}
+
+priv fn check_blob_batch() -> () needs { Store } fails { Error } {
+    Store.put_blob("a", str_bytes("one"))?
+    Store.put_blob("b", str_bytes("two"))?
+    let got = Store.blobs(["a".clone(), "missing".clone(), "b".clone(), "a".clone()])?
+    assert got.len() == 2u64
+    assert blob_eq(got.clone(), "a", "one")
+    assert blob_eq(got.clone(), "b", "two")
+    assert got.get_view("missing") == .None
+
+    let empty: Map<str, Vec<u8>> = Store.blobs([])?
+    assert empty.len() == 0u64
+}
+
+priv fn blob_eq(m: Map<str, Vec<u8>>, key: str, want: str) -> bool {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned() == str_bytes(want),
+        .None => false,
+    }
+}
+
+priv fn check_close() -> () needs { Store, nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    Store.close()?
+    // Idempotent.
+    Store.close()?
+    let evt = make_event(1059u16, 1u8, 1i64, "a")?
+    let rejected_put: bool = try { Store.put([Event { scope: scope_a(), event: evt }])?; false } catch { Error.Closed => true, _ => ? }
+    assert rejected_put
+    let rejected_cursor: bool = try { Store.set_cursor(scope_a(), nostr.Timestamp { secs: 1i64 })?; false } catch { Error.Closed => true, _ => ? }
+    assert rejected_cursor
+}
+
+test "memstore conformance" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        // Fresh layer per check, mirroring Go's per-subtest factory.
+        provide { MemStore } { check_empty()? }
+        provide { MemStore } { check_put_idempotent()? }
+        provide { MemStore } { check_put_new()? }
+        provide { MemStore } { check_scope_isolation()? }
+        provide { MemStore } { check_query()? }
+        provide { MemStore } { check_ids()? }
+        provide { MemStore } { check_put_rumors()? }
+        provide { MemStore } { check_query_scopes()? }
+        provide { MemStore } { check_get_delete()? }
+        provide { MemStore } { check_cursor()? }
+        provide { MemStore } { check_blobs()? }
+        provide { MemStore } { check_blob_batch()? }
+        provide { MemStore } { check_close()? }
+    }
+}

@@ -1,0 +1,36 @@
+// Ported from ../concord-go/pkg/voice/keys_test.go. The KeysFor/Room
+// tests are omitted: they need community.Access/ChannelSecret
+// (Phase 5).
+namespace concord.voice
+
+priv fn repeated_byte(b: u8, n: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..n { out[i] = b }
+    out
+}
+
+priv fn hex32_of(v: [u8; 32]) -> str {
+    let bytes: [u8] = v
+    std.enc.hex_str(bytes)
+}
+
+test "derive keys golden" {
+    // Golden vectors recomputed independently (Python hashlib/hmac)
+    // from the frozen CORD-02 A.1 layout with label concord/voice-*.
+    provide { nostr.Shim } {
+        let keys = derive_keys(repeated_byte(0x11u8, 32u64), repeated_byte(0x22u8, 32u64), 3u64)?
+        assert hex32_of(keys.signer.secret_key.bytes()) == "042721d17bf627094dce9c8aa679cdc6a246abd6a6cc44f3165cc920afa722a4"
+        assert hex32_of(keys.media_key) == "16901fed299b37c5eeea20aefe06b859e423a821dfd7554ac09f38396731b246"
+        assert keys.signer.public_key == keys.signer.secret_key.public_key()
+    }
+}
+
+test "sender key golden" {
+    provide { nostr.Shim } {
+        let keys = derive_keys(repeated_byte(0x11u8, 32u64), repeated_byte(0x22u8, 32u64), 3u64)?
+        let got = sender_key(keys.media_key, "identity-xyz")?
+        assert hex32_of(got) == "11be0937881fa27dc561d96e4559f98d087b7c1706c14f7207ac0d9cff92456e"
+        let rejected: bool = try { sender_key(keys.media_key, "")?; false } catch { Error.Identity => true, _ => ? }
+        assert rejected
+    }
+}

@@ -1,9 +1,158 @@
-// CKDF key derivation. Ported from ../concord-go/pkg/ckdf/ in Phase 3
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+// CKDF. Ported from ../concord-go/pkg/ckdf/ckdf.go.
+//
+// HKDF derivation (CORD-02 A.1) and scalar normalization: try the
+// seed as a secp256k1 scalar, else retry HKDF with a counter byte
+// appended to the info (up to 256 attempts). No scalar tweak
+// operations are needed — normalization is rejection sampling, the
+// same algorithm Go uses.
 namespace concord.ckdf
 
-pub fn scaffold_marker() -> str { "concord.ckdf" }
-
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.ckdf"
+/// Validation failures (Go: ErrInvalidID, ErrInvalidSeed,
+/// ErrInvalidSecret, ErrInvalidScalar, ErrInvalidLabel,
+/// ErrExhausted).
+@derive(Eq, Show)
+pub enum Error {
+    InvalidID,
+    InvalidSeed,
+    InvalidSecret,
+    InvalidScalar,
+    InvalidLabel,
+    Exhausted,
 }
+
+priv const SECP_ORDER: [u8; 32] = [
+    0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+    0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xfeu8,
+    0xbau8, 0xaeu8, 0xdcu8, 0xe6u8, 0xafu8, 0x48u8, 0xa0u8, 0x3bu8,
+    0xbfu8, 0xd2u8, 0x5eu8, 0x8cu8, 0xd0u8, 0x36u8, 0x41u8, 0x41u8,
+]
+
+priv fn hkdf_info(label: str, id: [u8], epoch: Option<u64>, counter: Option<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(label)
+    out.push_byte(0u8)
+    out.push_bytes(id)
+    if epoch is .Some(e) {
+        let shift = 56i64
+        while shift >= 0i64 {
+            out.push_byte(((e >> shift.to_u64()) & 0xffu64).to_u8())
+            shift -= 8i64
+        }
+    }
+    if counter is .Some(c) {
+        out.push_byte(c)
+    }
+    out.into_vec()
+}
+
+priv fn hkdf32(secret: [u8], info: [u8]) -> [u8; 32] {
+    // Go hkdf.New(sha256, secret, nil, info): nil salt is HashLen
+    // zero bytes per RFC 5869. Expand of 32 bytes cannot fail.
+    let prk = std.crypto.hkdf_sha256_extract([0u8; 32], secret)
+    let okm: Vec<u8> = try { std.crypto.hkdf_sha256_expand(prk, info, 32u64)? } catch {
+        _ => { assert false; [] },
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = okm[i] }
+    out
+}
+
+priv fn valid_label(label: str) -> bool {
+    if label.len() == 0u64 { return false }
+    let b: [u8] = label
+    for c in b {
+        if c == 0u8 { return false }
+    }
+    true
+}
+
+priv fn is_zero(b: [u8]) -> bool {
+    let acc = 0u8
+    for v in b { acc |= v }
+    acc == 0u8
+}
+
+priv fn less_than_order(b: [u8]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if b[i] != SECP_ORDER[i] { return b[i] < SECP_ORDER[i] }
+        i += 1u64
+    }
+    false
+}
+
+priv fn try_scalar(b: [u8]) -> Option<nostr.SecretKey> {
+    if b.len() != 32u64 { return .None }
+    if is_zero(b) || !less_than_order(b) { return .None }
+    match nostr.SecretKey.from_slice(b) {
+        .Some(sk) => .Some(sk),
+        .None => .None,
+    }
+}
+
+/// Exposes the frozen hkdf(secret, label, id, epoch) layout
+/// (CORD-02 A.1) for callers whose labels live outside this package
+/// (Go: Derive32).
+pub fn derive32(secret: [u8], id: [u8], label: str, epoch: Option<u64>) -> [u8; 32] fails { Error } {
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    if !valid_label(label) { fail .InvalidLabel }
+    if id.len() != 32u64 { fail .InvalidID }
+    hkdf32(secret, hkdf_info(label, id, epoch, .None))
+}
+
+/// Normalizes a seed into a valid scalar key: the seed itself when
+/// valid, else HKDF retries with counter bytes 0..255 appended to
+/// the info (Go: ScalarNormalize).
+pub fn scalar_normalize(first_seed: [u8], secret: [u8], label: str, id: [u8], epoch: Option<u64>) -> nostr.SecretKey fails { Error } {
+    if first_seed.len() != 32u64 { fail .InvalidSeed }
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    if !valid_label(label) { fail .InvalidLabel }
+    if id.len() != 32u64 { fail .InvalidID }
+    match try_scalar(first_seed) {
+        .Some(sk) => return sk,
+        .None => {}
+    }
+    let counter = 0u64
+    while counter < 256u64 {
+        let info = hkdf_info(label, id, epoch, .Some(counter.to_u8()))
+        let out = hkdf32(secret, info)
+        match try_scalar(out) {
+            .Some(sk) => return sk,
+            .None => {}
+        }
+        counter += 1u64
+    }
+    fail .Exhausted
+}
+
+/// Group key material: the signing secret, its public key (the
+/// stream address), and the NIP-44 conversation key between them
+/// (Go: GroupKey).
+pub struct GroupKey {
+    pub secret_key: nostr.SecretKey,
+    pub public_key: nostr.PubKey,
+    pub conv_key: [u8; 32],
+}
+
+/// Turns a raw group secret (already a scalar, not a seed to
+/// derive from) into its key material (Go: GroupKeyFromSecret).
+pub fn group_key_from_secret(secret: [u8]) -> GroupKey needs { nostr.Shim } fails { Error, nostr.nip44.Nip44Error } {
+    let .Some(sk) = try_scalar(secret) else { fail .InvalidScalar }
+    let pk = sk.public_key()
+    let conv = nostr.nip44.generate_conversation_key(pk, sk)?
+    GroupKey { secret_key: sk, public_key: pk, conv_key: conv }
+}
+
+/// Derives a stream group key from a seed secret, label, id, and
+/// optional epoch (Go: NewGroupKey).
+pub fn new_group_key(label: str, secret: [u8], id: [u8], epoch: Option<u64>) -> GroupKey needs { nostr.Shim } fails { Error, nostr.nip44.Nip44Error } {
+    if !valid_label(label) { fail .InvalidLabel }
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    if id.len() != 32u64 { fail .InvalidID }
+    let seed = hkdf32(secret, hkdf_info(label, id, epoch, .None))
+    let sk = scalar_normalize(seed, secret, label, id, epoch)?
+    let pk = sk.public_key()
+    let conv = nostr.nip44.generate_conversation_key(pk, sk)?
+    GroupKey { secret_key: sk, public_key: pk, conv_key: conv }
+}
+

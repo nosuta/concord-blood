@@ -1,0 +1,77 @@
+// Voice keys. Ported from ../concord-go/pkg/voice/keys.go.
+//
+// CORD-07 (Audio/Video) key derivation, signed presence, and
+// rendezvous logic. Deliberately I/O-free: derives keys, builds and
+// parses presence rumors, and decides which broker to converge on.
+// Connecting to an SFU, minting tokens over HTTP, and encrypting
+// media frames belong to the frontend (CLI, headless bot, GUI).
+//
+// Deferred: KeysFor/Room need community.Access/ChannelSecret
+// (Phase 5 community fold); DeriveKeys is the pure core they call.
+namespace concord.voice
+
+/// Yields a Channel's SFU room keypair: pk is the room name,
+/// sk signs token grants (CORD-07 §1, CORD-02 A.6 frozen labels).
+pub const LabelSigner: str = "concord/voice-signer"
+
+/// Yields the raw 32-byte media encryption root (CORD-07 §1).
+pub const LabelMedia: str = "concord/voice-media"
+
+/// Yields a publisher's per-sender frame key (CORD-07 §3).
+pub const LabelSender: str = "concord/voice-sender"
+
+/// Empty SFU identity (Go: ErrIdentity) — it would collapse every
+/// publisher onto one frame key and one IV space. This enum is
+/// voice-wide; later variants mirror Go's per-file sentinels.
+@derive(Eq, Show)
+pub enum Error {
+    Identity,
+    Grant,
+    GrantStale,
+    Frame,
+    FrameCounterExhausted,
+    Presence,
+    PresenceVerb,
+    Directive,
+    Origin,
+}
+
+/// A Channel's CORD-07 call material. Signer is voice_key; MediaKey
+/// is the raw voice_media_key. Neither is ever a stream address.
+/// Both ride the Channel's epoch, so they rotate exactly when its
+/// Chat Plane key does (Go: Keys).
+pub struct Keys {
+    pub signer: concord.ckdf.GroupKey,
+    pub media_key: [u8; 32],
+}
+
+/// Derives both voice keys from the Channel's secret, id, and epoch
+/// (CORD-07 §1). The caller selects (secret, epoch) exactly as for
+/// the Chat Plane (Go: DeriveKeys).
+pub fn derive_keys(secret: [u8; 32], channel_id: [u8; 32], epoch: u64) -> Keys needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let sec: [u8] = secret
+    let ch: [u8] = channel_id
+    let signer = concord.ckdf.new_group_key(LabelSigner, sec, ch, .Some(epoch))?
+    let media = concord.ckdf.derive32(sec, ch, LabelMedia, .Some(epoch))?
+    Keys { signer: signer, media_key: media }
+}
+
+/// Derives a publisher's per-sender frame key material from the
+/// media root and the broker-assigned SFU identity (CORD-07 §3):
+/// hkdf(voice_media_key, "concord/voice-sender",
+/// sha256(utf8(identity))). The epoch field is omitted because
+/// voice_media_key already carries it (Go: SenderKey).
+pub fn sender_key(media_key: [u8; 32], identity: str) -> [u8; 32] fails { Error, concord.ckdf.Error } {
+    if identity.len() == 0u64 { fail .Identity }
+    let id_bytes: [u8] = identity
+    let id = std.crypto.sha256(id_bytes)
+    let media: [u8] = media_key
+    let id_slice: [u8] = id
+    concord.ckdf.derive32(media, id_slice, LabelSender, .None)?
+}
+
+/// Derives a sender key straight from a Channel's keys
+/// (Go: SenderKeyFor).
+pub fn sender_key_for(keys: Keys, identity: str) -> [u8; 32] fails { Error, concord.ckdf.Error } {
+    sender_key(keys.media_key, identity)?
+}

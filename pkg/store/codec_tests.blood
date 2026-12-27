@@ -1,0 +1,92 @@
+// Ported from ../concord-go/pkg/store/codec/codec_test.go.
+namespace concord.store.codec
+
+priv fn sample_event() -> nostr.Event {
+    let evt = nostr.Event.new()
+    let id_bytes: [u8; 32] = [0u8; 32]
+    let pk_bytes: [u8; 32] = [0u8; 32]
+    let sig_bytes: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        id_bytes[i] = i.to_u8()
+        pk_bytes[i] = (255u64 - i).to_u8()
+    }
+    for i in 0..64u64 { sig_bytes[i] = (i * 3u64).to_u8() }
+    evt.id = nostr.ID { bytes: id_bytes }
+    evt.pubkey = nostr.PubKey { bytes: pk_bytes }
+    evt.created_at = nostr.Timestamp { secs: 1700000123i64 }
+    evt.kind = nostr.Kind { v: 1059u16 }
+    evt.sig = nostr.Sig { bytes: sig_bytes }
+    evt.content = "hello world — with unicode ✓".clone()
+    evt.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["e", "abc", "wss://relay.example"] },
+        nostr.Tag { items: ["p", "def"] },
+        nostr.Tag { items: ["e", "abc"] },
+        nostr.Tag { items: [] },
+    ] }
+    evt
+}
+
+test "round trip" {
+    // Binary form is lossless, including tag order and duplicates.
+    let evt = sample_event()
+    let raw = encode(evt)
+    assert raw.len() > 0u64 && raw[0u64] == VersionBinary
+    let got = decode(raw)?
+    assert got.id == evt.id && got.pubkey == evt.pubkey && got.sig == evt.sig
+    assert got.created_at == evt.created_at && got.kind == evt.kind && got.content == evt.content
+    assert got.tags.items.len() == evt.tags.items.len()
+    let ti = 0u64
+    while ti < evt.tags.items.len() {
+        assert got.tags.items[ti].items.len() == evt.tags.items[ti].items.len()
+        let ei = 0u64
+        while ei < evt.tags.items[ti].items.len() {
+            assert got.tags.items[ti].items[ei] == evt.tags.items[ti].items[ei]
+            ei += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+test "binary is smaller than json" {
+    let evt = sample_event()
+    let raw = encode(evt)
+    assert raw.len() < evt.to_json().len()
+}
+
+test "decode legacy json" {
+    // Rows written before the binary form (canonical JSON) still
+    // decode, so an existing database keeps working.
+    let evt = sample_event()
+    let json_bytes: [u8] = evt.to_json()
+    let got = decode(json_bytes)?
+    assert got.id == evt.id && got.content == evt.content && got.tags.items.len() == evt.tags.items.len()
+}
+
+test "decode rejects corrupt" {
+    let evt = sample_event()
+    let raw = encode(evt)
+
+    let empty_rejected: bool = try { decode([])?; false } catch { Error.Corrupt => true }
+    assert empty_rejected
+
+    let header_rejected: bool = try { decode([VersionBinary, 1u8, 2u8, 3u8])?; false } catch { Error.Corrupt => true }
+    assert header_rejected
+
+    let truncated: Vec<u8> = []
+    let i = 0u64
+    while i < raw.len() - 1u64 {
+        truncated.push(raw[i])
+        i += 1u64
+    }
+    let truncated_rejected: bool = try { decode(truncated)?; false } catch { Error.Corrupt => true }
+    assert truncated_rejected
+
+    let bad_version: Vec<u8> = [9u8, 9u8, 9u8]
+    let version_rejected: bool = try { decode(bad_version)?; false } catch { Error.Corrupt => true }
+    assert version_rejected
+}
+
+test "encode stable" {
+    let evt = sample_event()
+    assert encode(evt) == encode(evt)
+}

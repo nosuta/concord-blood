@@ -92,20 +92,41 @@ are this repo's gate (see AGENTS.md).
 
 ## Phase 3 — Crypto-dependent packages
 
-- [ ] `pkg/ckdf`: HKDF derivation (nostr-blood/nip44 helpers) +
-      `ScalarNormalize` — needs secp256k1 scalar tweak/add operations
-      exposed by nostr-blood's C shim (seckey_tweak_add, pubkey tweak,
-      combine). Coordinate the shim extension in ../nostr-blood Phase 3.
-- [ ] `pkg/voice`: CORD-07 call keys, grants, presence, moderation,
-      media framing (protocol logic only — no transport, no SDES media).
-- [ ] `pkg/rekey` + `pkg/community` epoch rekeying on top of ckdf.
+- [x] `pkg/ckdf`: HKDF derivation + `ScalarNormalize` ported.
+      No secp256k1 scalar tweak ops are needed after all: normalization is
+      rejection sampling (try the seed, else HKDF counter retries),
+      exactly as Go does it. HKDF fixed vectors byte-identical.
+- [x] `pkg/voice`: CORD-07 call keys, grants, presence, moderation,
+      media framing ported (protocol logic only — no transport, no
+      SDES media; AES-128-GCM frame layer via std.crypto).
+      Deferred: `KeysFor`/`Room` need `community.Access`/
+      `ChannelSecret` (Phase 5).
+- [x] `pkg/rekey`: blob forms, recipient locators, rekey addresses,
+      epoch commitment, rumor build/parse (header + sever), open/
+      wrap, and base/channel read views ported on ckdf. Deferred:
+      `RollAccess` and the Vac citation (community.Access/Vac are
+      Phase 5 fold types).
 
 ## Phase 4 — Store
 
-- [ ] `pkg/store`: Store boundary, `MemStore`, `PutNew`/IDs, `Syncer`,
-      codec — port `storetest` suite first (it defines the contract).
-- [ ] SQLite store on `bsqlite`/`sql.sqlite` (native files). Keep the
-      driver boundary so the web store can swap in later.
+- [x] `pkg/store`: Store boundary as a Blood service + layers
+      (Go's interface becomes `service Store`; MemStore and SQLite
+      are layers providing it), `MemStore`, `PutNew`/IDs, codec
+      (binary v2 + legacy JSON decode) — all ported, `storetest`
+      conformance suite green against both implementations.
+      Pruner/RumorLookup/BlobAt are separate extension services
+      (SQLite only, as in Go). Deferred: `Syncer` — its
+      channel-based `Fetcher` has no Blood counterpart yet
+      (nostr-blood transport is sans-I/O pump/poll state machines,
+      still stabilizing); it lands with the client transport
+      composition. `Unwrap` likewise deferred (no trait objects;
+      concrete delegating wrappers in the client phase).
+- [x] SQLite store on `sql.sqlite`/`bsqlite` (native files), incl.
+      schema migration (v1/v2 → v3: rumor column, rumor_id backfill,
+      expires_at legacy classification), history trim, expiry purge,
+      blob ranges, and persistence across reopen. The sql.sqlite
+      layer is provided by the caller (frontend/tests), keeping the
+      driver boundary for the web store.
 - [ ] Web persistence (later, with blooder): OPFS-backed store via JS
       host shim (export/import image), mirroring go-wasmsqlite usage in
       the Go stack.

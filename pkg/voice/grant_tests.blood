@@ -1,0 +1,87 @@
+// Ported from ../concord-go/pkg/voice/grant_test.go.
+namespace concord.voice
+
+priv fn grant_key(seed: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = seed
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "grant round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let sk = grant_key(0x31u8)
+        let room = sk.public_key().hex()
+        let url = "https://broker.example/.well-known/concord/av/${room}"
+        let at = nostr.Timestamp { secs: 1686840217i64 }
+
+        let ev = grant_event(sk, url, "GET", at)?
+        verify_grant(ev, room, url, "GET", nostr.Timestamp { secs: at.secs + 30i64 })?
+
+        let header = auth_header(ev)
+        assert header.starts_with("Concord ")
+        let parsed = parse_auth_header(header)?
+        verify_grant(parsed, room, url, "GET", at)?
+
+        // Scheme is case-insensitive.
+        let lower_scheme = "concord ${header[8..]}"
+        let _parsed_lower = parse_auth_header(lower_scheme)?
+
+        let wrong_scheme: bool = try { parse_auth_header("Bearer abc")?; false } catch { Error.Grant => true, _ => ? }
+        assert wrong_scheme
+        let bad_b64: bool = try { parse_auth_header("Concord !!!notbase64")?; false } catch { Error.Grant => true, _ => ? }
+        assert bad_b64
+    }
+}
+
+test "verify grant rejections" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let sk = grant_key(0x32u8)
+        let room = sk.public_key().hex()
+        let url = "https://broker.example/.well-known/concord/av/${room}"
+        let at = nostr.Timestamp { secs: 1686840217i64 }
+        let ev = grant_event(sk, url, "GET", at)?
+
+        let other_room = grant_key(0x33u8).public_key().hex()
+        let wrong_room: bool = try { verify_grant(ev, other_room, url, "GET", at)?; false } catch { Error.Grant => true, _ => ? }
+        assert wrong_room
+
+        let wrong_url_value = "${url}x"
+        let wrong_url: bool = try { verify_grant(ev, room, wrong_url_value, "GET", at)?; false } catch { Error.Grant => true, _ => ? }
+        assert wrong_url
+
+        let wrong_method: bool = try { verify_grant(ev, room, url, "POST", at)?; false } catch { Error.Grant => true, _ => ? }
+        assert wrong_method
+
+        let stale_future: bool = try { verify_grant(ev, room, url, "GET", nostr.Timestamp { secs: at.secs + 61i64 })?; false } catch { Error.GrantStale => true, _ => ? }
+        assert stale_future
+
+        let stale_past: bool = try { verify_grant(ev, room, url, "GET", nostr.Timestamp { secs: at.secs - 61i64 })?; false } catch { Error.GrantStale => true, _ => ? }
+        assert stale_past
+
+        let wrong_kind_ev = ev.clone()
+        wrong_kind_ev.kind = nostr.Kind { v: 27236u16 }
+        let wrong_kind: bool = try { verify_grant(wrong_kind_ev, room, url, "GET", at)?; false } catch { Error.Grant => true, _ => ? }
+        assert wrong_kind
+
+        let bad_sig = ev.clone()
+        bad_sig.content = "tampered".clone()
+        let rejected_sig: bool = try { verify_grant(bad_sig, room, url, "GET", at)?; false } catch { Error.Grant => true, _ => ? }
+        assert rejected_sig
+
+        let missing_method_ev = ev.clone()
+        missing_method_ev.tags = nostr.Tags { items: [missing_method_ev.tags.items[0].clone()] }
+        missing_method_ev.sign(sk)?
+        let rejected_missing: bool = try { verify_grant(missing_method_ev, room, url, "GET", at)?; false } catch { Error.Grant => true, _ => ? }
+        assert rejected_missing
+
+        let extra_tag_ev = ev.clone()
+        extra_tag_ev.tags.items.push(nostr.Tag { items: ["x", "y"] })
+        extra_tag_ev.sign(sk)?
+        let rejected_extra: bool = try { verify_grant(extra_tag_ev, room, url, "GET", at)?; false } catch { Error.Grant => true, _ => ? }
+        assert rejected_extra
+
+        // The freshness window is inclusive on both ends.
+        verify_grant(ev, room, url, "GET", nostr.Timestamp { secs: at.secs - 60i64 })?
+        verify_grant(ev, room, url, "GET", nostr.Timestamp { secs: at.secs + 60i64 })?
+    }
+}

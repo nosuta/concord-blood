@@ -1,0 +1,335 @@
+// MemStore layer. Ported from ../concord-go/pkg/store/memstore.go.
+//
+// The reference in-memory Store, provided as a Blood layer over a
+// mutex-guarded state (Go's RWMutex becomes ownership: layer
+// operations take the state by mutable borrow). Useful for tests
+// and for ephemeral sessions; defines the observable behavior every
+// other Store implementation must match.
+namespace concord.store
+
+priv struct MemState {
+    closed: bool,
+    events: Map<Scope, Map<nostr.ID, nostr.Event>>,
+    rumors: Map<Scope, Map<nostr.ID, nostr.Event>>,
+    cursors: Map<Scope, nostr.Timestamp>,
+    blobs: Map<str, Vec<u8>>,
+}
+
+priv fn MemState.new() -> MemState {
+    MemState {
+        closed: false,
+        events: Map.new(),
+        rumors: Map.new(),
+        cursors: Map.new(),
+        blobs: Map.new(),
+    }
+}
+
+priv fn event_id(evt: nostr.Event) -> nostr.ID {
+    if evt.id == nostr.ZeroID { evt.get_id() } else { evt.id }
+}
+
+priv fn id_cmp(a: nostr.ID, b: nostr.ID) -> i64 {
+    let i = 0u64
+    while i < 32u64 {
+        if a.bytes[i] != b.bytes[i] {
+            if a.bytes[i] < b.bytes[i] { return -1i64 }
+            return 1i64
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Orders events by created_at then id, reversing for descending
+/// (stable insertion sort, as Go's SliceStable).
+priv fn sort_events(events: Vec<nostr.Event>, descending: bool) -> Vec<nostr.Event> {
+    let out = events.clone()
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && goes_after(out[j - 1u64].clone(), key.clone(), descending) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn goes_after(prev: nostr.Event, key: nostr.Event, descending: bool) -> bool {
+    if prev.created_at.secs != key.created_at.secs {
+        if descending {
+            return prev.created_at.secs < key.created_at.secs
+        }
+        return prev.created_at.secs > key.created_at.secs
+    }
+    let cmp = id_cmp(prev.id, key.id)
+    if descending {
+        cmp < 0i64
+    } else {
+        cmp > 0i64
+    }
+}
+
+priv fn truncate(events: Vec<nostr.Event>, limit: u64) -> Vec<nostr.Event> {
+    if limit == 0u64 || events.len() <= limit { return events.clone() }
+    let out: Vec<nostr.Event> = []
+    let i = 0u64
+    while i < limit {
+        out.push(events[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn check_open(m: MemState) -> () fails { Error } {
+    if m.closed { fail .Closed }
+}
+
+pub fn MemState.put(mut m: MemState, events: Vec<Event>) -> () fails { Error } {
+    let _added = m.put_new(events)?
+}
+
+pub fn MemState.put_new(mut m: MemState, events: Vec<Event>) -> u64 fails { Error } {
+    check_open(m)?
+    let added: u64 = 0u64
+    for ev in events.clone() {
+        let id = event_id(ev.event.clone())
+        let partition: Map<nostr.ID, nostr.Event> = match m.events.get_view(ev.scope.clone()) {
+            .Some(p) => p.to_owned(),
+            .None => Map.new(),
+        }
+        if !partition.contains(id) {
+            added += 1u64
+        }
+        partition.insert(id, ev.event.clone())
+        m.events.insert(ev.scope.clone(), partition)
+    }
+    added
+}
+
+pub fn MemState.has(m: MemState, scope: Scope, id: nostr.ID) -> bool fails { Error } {
+    check_open(m)?
+    match m.events.get_view(scope.clone()) {
+        .Some(partition) => partition.contains(id),
+        .None => false,
+    }
+}
+
+pub fn MemState.get(m: MemState, scope: Scope, id: nostr.ID) -> Option<nostr.Event> fails { Error } {
+    check_open(m)?
+    match m.events.get_view(scope.clone()) {
+        .Some(partition) => match partition.get_view(id) {
+            .Some(evt) => .Some(evt.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn MemState.delete(mut m: MemState, scope: Scope, id: nostr.ID) -> () fails { Error } {
+    check_open(m)?
+    match m.events.get_view(scope.clone()) {
+        .Some(p_view) => {
+            let partition = p_view.to_owned()
+            let _removed = partition.remove(id)
+            m.events.insert(scope.clone(), partition)
+        }
+        .None => {}
+    }
+    match m.rumors.get_view(scope.clone()) {
+        .Some(p_view) => {
+            let partition = p_view.to_owned()
+            let _removed = partition.remove(id)
+            m.rumors.insert(scope.clone(), partition)
+        }
+        .None => {}
+    }
+}
+
+pub fn MemState.query(m: MemState, scope: Scope, q: Query) -> Vec<nostr.Event> fails { Error } {
+    check_open(m)?
+    let matched: Vec<nostr.Event> = []
+    match m.events.get_view(scope.clone()) {
+        .Some(partition) => {
+            for id in partition.keys_view() {
+                match partition.get_view(id) {
+                    .Some(evt) => if q.matches(evt.clone()) { matched.push(evt.to_owned()) },
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    truncate(sort_events(matched, q.descending), q.limit)
+}
+
+pub fn MemState.ids(m: MemState, scope: Scope, q: Query) -> Vec<nostr.ID> fails { Error } {
+    let events = m.query(scope, q)?
+    let out: Vec<nostr.ID> = []
+    for evt in events {
+        out.push(event_id(evt.clone()))
+    }
+    out
+}
+
+pub fn MemState.put_rumors(mut m: MemState, rumors: Vec<Rumor>) -> () fails { Error } {
+    check_open(m)?
+    for r in rumors.clone() {
+        let stored = match m.events.get_view(r.scope.clone()) {
+            .Some(partition) => partition.contains(r.id),
+            .None => false,
+        }
+        if !stored { continue }
+        let partition: Map<nostr.ID, nostr.Event> = match m.rumors.get_view(r.scope.clone()) {
+            .Some(p) => p.to_owned(),
+            .None => Map.new(),
+        }
+        partition.insert(r.id, r.event.clone())
+        m.rumors.insert(r.scope.clone(), partition)
+    }
+}
+
+pub fn MemState.query_scopes(m: MemState, queries: Vec<ScopeQuery>) -> Vec<Vec<OpenedEvent>> fails { Error } {
+    check_open(m)?
+    let out: Vec<Vec<OpenedEvent>> = []
+    for sq in queries.clone() {
+        let events = m.query(sq.scope.clone(), sq.query.clone())?
+        let opened: Vec<OpenedEvent> = []
+        for evt in events {
+            let row = OpenedEvent { event: evt.clone(), rumor: nostr.Event.new(), has_rumor: false }
+            let rumor_found = match m.rumors.get_view(sq.scope.clone()) {
+                .Some(partition) => match partition.get_view(event_id(evt.clone())) {
+                    .Some(rumor) => {
+                        row.rumor = rumor.to_owned()
+                        true
+                    }
+                    .None => false,
+                },
+                .None => false,
+            }
+            row.has_rumor = rumor_found
+            opened.push(row)
+        }
+        out.push(opened)
+    }
+    out
+}
+
+pub fn MemState.cursor(m: MemState, scope: Scope) -> nostr.Timestamp fails { Error } {
+    check_open(m)?
+    match m.cursors.get_view(scope.clone()) {
+        .Some(ts) => ts.to_owned(),
+        .None => nostr.Timestamp { secs: 0i64 },
+    }
+}
+
+pub fn MemState.set_cursor(mut m: MemState, scope: Scope, ts: nostr.Timestamp) -> () fails { Error } {
+    check_open(m)?
+    let current = match m.cursors.get_view(scope.clone()) {
+        .Some(existing) => existing.secs,
+        .None => 0i64,
+    }
+    if ts.secs > current {
+        m.cursors.insert(scope.clone(), ts)
+    }
+}
+
+pub fn MemState.put_blob(mut m: MemState, key: str, value: [u8]) -> () fails { Error } {
+    check_open(m)?
+    let stored: Vec<u8> = []
+    for b in value { stored.push(b) }
+    m.blobs.insert(key.clone(), stored)
+}
+
+pub fn MemState.blob(m: MemState, key: str) -> Option<Vec<u8>> fails { Error } {
+    check_open(m)?
+    match m.blobs.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn MemState.blobs(m: MemState, keys: Vec<str>) -> Map<str, Vec<u8>> fails { Error } {
+    check_open(m)?
+    let out: Map<str, Vec<u8>> = Map.new()
+    for key in keys.clone() {
+        match m.blobs.get_view(key.clone()) {
+            .Some(v) => out.insert(key.clone(), v.to_owned()),
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn MemState.delete_blob(mut m: MemState, key: str) -> () fails { Error } {
+    check_open(m)?
+    let _removed = m.blobs.remove(key.clone())
+}
+
+pub fn MemState.close(mut m: MemState) -> () fails { Error } {
+    if m.closed { return () }
+    m.closed = true
+    m.events = Map.new()
+    m.rumors = Map.new()
+    m.cursors = Map.new()
+    m.blobs = Map.new()
+}
+
+/// The in-memory Store layer (Go: MemStore). Provide it where a
+/// Store is needed; operations serialize on the internal mutex.
+pub layer MemStore: Store {
+    let state: std.sync.Mutex<MemState> = std.sync.Mutex.new(MemState.new())
+
+    fn put(events: Vec<Event>) -> () fails { Error } {
+        state.with { mut m => m.put(events)? }
+    }
+    fn put_new(events: Vec<Event>) -> u64 fails { Error } {
+        state.with { mut m => m.put_new(events)? }
+    }
+    fn has(scope: Scope, id: nostr.ID) -> bool fails { Error } {
+        state.with { mut m => m.has(scope, id)? }
+    }
+    fn get(scope: Scope, id: nostr.ID) -> Option<nostr.Event> fails { Error } {
+        state.with { mut m => m.get(scope, id)? }
+    }
+    fn delete(scope: Scope, id: nostr.ID) -> () fails { Error } {
+        state.with { mut m => m.delete(scope, id)? }
+    }
+    fn query(scope: Scope, q: Query) -> Vec<nostr.Event> fails { Error } {
+        state.with { mut m => m.query(scope, q)? }
+    }
+    fn ids(scope: Scope, q: Query) -> Vec<nostr.ID> fails { Error } {
+        state.with { mut m => m.ids(scope, q)? }
+    }
+    fn put_rumors(rumors: Vec<Rumor>) -> () fails { Error } {
+        state.with { mut m => m.put_rumors(rumors)? }
+    }
+    fn query_scopes(queries: Vec<ScopeQuery>) -> Vec<Vec<OpenedEvent>> fails { Error } {
+        state.with { mut m => m.query_scopes(queries)? }
+    }
+    fn cursor(scope: Scope) -> nostr.Timestamp fails { Error } {
+        state.with { mut m => m.cursor(scope)? }
+    }
+    fn set_cursor(scope: Scope, ts: nostr.Timestamp) -> () fails { Error } {
+        state.with { mut m => m.set_cursor(scope, ts)? }
+    }
+    fn put_blob(key: str, value: [u8]) -> () fails { Error } {
+        state.with { mut m => m.put_blob(key, value)? }
+    }
+    fn blob(key: str) -> Option<Vec<u8>> fails { Error } {
+        state.with { mut m => m.blob(key)? }
+    }
+    fn blobs(keys: Vec<str>) -> Map<str, Vec<u8>> fails { Error } {
+        state.with { mut m => m.blobs(keys)? }
+    }
+    fn delete_blob(key: str) -> () fails { Error } {
+        state.with { mut m => m.delete_blob(key)? }
+    }
+    fn close() -> () fails { Error } {
+        state.with { mut m => m.close()? }
+    }
+}

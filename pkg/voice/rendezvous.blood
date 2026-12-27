@@ -1,0 +1,225 @@
+// Rendezvous. Ported from ../concord-go/pkg/voice/rendezvous.go.
+namespace concord.voice
+
+/// Returns the RFC 6454 ASCII serialization of a broker URL:
+/// lowercase scheme and host, default port omitted, no userinfo,
+/// no path, and no trailing slash (CORD-07 §5). Two clients MUST
+/// hash one canonical byte-form, or the rendezvous tie-break never
+/// settles (Go: Origin). URL decomposition mirrors net/url for
+/// http(s) authorities (scheme/host/port split, bracketed IPv6).
+pub fn origin(raw: str) -> str fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 { fail .Origin }
+    let colon = find_byte_str(trimmed, 58u8)
+    if colon >= trimmed.len() { fail .Origin }
+    let scheme_cand = trimmed[0..colon].clone()
+    if !valid_scheme(scheme_cand) { fail .Origin }
+    let scheme = lower_ascii(scheme_cand)
+    if scheme != "http" && scheme != "https" { fail .Origin }
+    if trimmed.len() < colon + 3u64 || trimmed[colon + 1u64..colon + 3u64].clone() != "//" {
+        fail .Origin
+    }
+    let rest = trimmed[colon + 3u64..].clone()
+    // Authority ends at the first '/', '?', or '#'.
+    let end = authority_end(rest)
+    let authority = rest[0..end].clone()
+    // Strip userinfo at the last '@'.
+    let at_sign = rfind_byte_str(rest[0..end].clone(), 64u8)
+    if at_sign < end {
+        authority = rest[at_sign + 1u64..end].clone()
+    }
+    if authority.len() == 0u64 { fail .Origin }
+
+    let (host, port) = split_authority(authority)?
+    let keep_port = if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+        false
+    } else {
+        port.len() > 0u64
+    }
+    if keep_port {
+        if is_ipv6_literal(host) {
+            "${scheme}://[${host}]:${port}"
+        } else {
+            "${scheme}://${host}:${port}"
+        }
+    } else if is_ipv6_literal(host) {
+        "${scheme}://[${host}]"
+    } else {
+        "${scheme}://${host}"
+    }
+}
+
+priv fn authority_end(rest: str) -> u64 {
+    let end = rest.len()
+    for marker in [47u8, 63u8, 35u8] {
+        let at = find_byte_str(rest, marker)
+        if at < end { end = at }
+    }
+    end
+}
+
+/// Splits an authority into (lowercased hostname, port) (Go:
+/// net/url Hostname/Port). Bracketed IPv6 keeps its inner colons.
+priv fn split_authority(authority: str) -> (str, str) fails { Error } {
+    if authority.starts_with("[") {
+        let close = find_byte_str(authority, 93u8)
+        if close >= authority.len() { fail .Origin }
+        let host = lower_ascii(authority[1..close].clone())
+        if host.len() == 0u64 { fail .Origin }
+        if close + 1u64 >= authority.len() {
+            return (host, "".clone())
+        }
+        let ab: [u8] = authority
+        if ab[close + 1u64] != 58u8 { fail .Origin }
+        let port = authority[close + 2u64..].clone()
+        if !valid_port(port) { fail .Origin }
+        return (host, port)
+    }
+    let last_colon = rfind_byte_str(authority, 58u8)
+    if last_colon < authority.len() {
+        let candidate = authority[last_colon + 1u64..].clone()
+        if !valid_port(candidate) { fail .Origin }
+        let host = lower_ascii(authority[0..last_colon].clone())
+        if host.len() == 0u64 { fail .Origin }
+        return (host, candidate)
+    }
+    let host = lower_ascii(authority)
+    if host.len() == 0u64 { fail .Origin }
+    (host, "".clone())
+}
+
+priv fn valid_scheme(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b: [u8] = s
+    let first = b[0u64]
+    let alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !alpha { return false }
+    for c in b {
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_port(s: str) -> bool {
+    // Go url.Parse: an empty port is allowed; a non-empty port must
+    // be all digits.
+    let b: [u8] = s
+    for c in b {
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+priv fn is_ipv6_literal(host: str) -> bool {
+    find_byte_str(host, 58u8) < host.len()
+}
+
+priv fn rfind_byte_str(s: str, byte: u8) -> u64 {
+    let b: [u8] = s
+    let i = b.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        if b[idx] == byte { return idx }
+        i -= 1u64
+    }
+    b.len()
+}
+
+/// sha256(voice_room[32] || utf8(origin)) (Go: roomHash).
+priv fn room_hash(room: [u8; 32], origin: str) -> [u8; 32] {
+    let data: Vec<u8> = []
+    for b in room { data.push(b) }
+    let ob: [u8] = origin
+    for b in ob { data.push(b) }
+    std.crypto.sha256(data)
+}
+
+priv fn cmp_hash(a: [u8; 32], b: [u8; 32]) -> bool {
+    // True when a < b lexicographically.
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1u64
+    }
+    false
+}
+
+priv fn canonical_set(origins: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_item in origins {
+        let canonical: str = try { origin(raw_item)? } catch {
+            _ => continue,
+        }
+        let seen = false
+        for existing in out.clone() {
+            if existing == canonical { seen = true }
+        }
+        if !seen {
+            out.push(canonical)
+        }
+    }
+    // Insertion sort (byte order).
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// Picks the origin with the smallest sha256(voice_room || origin),
+/// the deterministic convergence order of CORD-07 §5. Equal hashes
+/// break on the origin bytes (canonical_set sorts first, and only a
+/// strictly smaller hash replaces). Errors on an empty set
+/// (Go: TieBreak).
+pub fn tie_break(room: [u8; 32], origins: Vec<str>) -> str fails { Error } {
+    let uniq = canonical_set(origins)
+    if uniq.len() == 0u64 { fail .Origin }
+    let best = uniq[0].clone()
+    let best_hash = room_hash(room, best.clone())
+    let i = 1u64
+    while i < uniq.len() {
+        let candidate = uniq[i].clone()
+        let h = room_hash(room, candidate.clone())
+        if cmp_hash(h, best_hash) {
+            best = candidate.clone()
+            best_hash = h
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// The pure rendezvous decision: which broker to connect to and
+/// whether that means leaving the caller's own (Go: Convergence).
+@derive(Eq)
+pub struct Convergence {
+    /// The canonical origin to join.
+    pub target: str,
+    /// True when Target differs from the caller's own origin, i.e. a
+    /// split heals by moving to the winner (CORD-07 §5).
+    pub migrate: bool,
+}
+
+/// Resolves the broker to converge on given the caller's own origin
+/// and the origins of live joined presence. With no other
+/// participants it keeps ownOrigin; when anyone is present it joins
+/// their broker, applying the tie-break over the present origins
+/// only (CORD-07 §5) — own preference never overrides an occupied
+/// room, so a split heals deterministically (Go: Decide).
+pub fn decide(room: [u8; 32], own_origin: str, others: Vec<str>) -> Convergence fails { Error } {
+    let own = origin(own_origin)?
+    let live = canonical_set(others)
+    if live.len() == 0u64 {
+        return Convergence { target: own, migrate: false }
+    }
+    let target = tie_break(room, live)?
+    Convergence { target: target.clone(), migrate: target != own }
+}

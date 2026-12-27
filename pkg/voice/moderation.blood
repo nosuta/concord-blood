@@ -1,0 +1,99 @@
+// Moderation directives. Ported from
+// ../concord-go/pkg/voice/moderation.go.
+//
+// Go's DirectiveAuthority interface becomes a plain closure
+// parameter here: `can_moderate(author, target, bit) -> bool` —
+// the client implements it from the folded Roster (§7: the bit is
+// held server-wide and the signer strictly outranks the target).
+namespace concord.voice
+
+/// The newest decision of each pair for one target. CORD-07 §7:
+/// per pair the newest by time to the millisecond decides, and a
+/// tie keeps them muted or deafened so disagreeing moderators
+/// still agree on a client.
+pub struct DirectiveState {
+    pub mute_at: concord.wire.Millis,
+    pub muted: bool,
+    pub deaf_at: concord.wire.Millis,
+    pub deafened: bool,
+    pub move_at: concord.wire.Millis,
+    pub move_to: Option<[u8; 32]>,
+    pub disconnect: bool,
+}
+
+priv fn zero_state() -> DirectiveState {
+    DirectiveState {
+        mute_at: concord.wire.Millis { v: 0i64 },
+        muted: false,
+        deaf_at: concord.wire.Millis { v: 0i64 },
+        deafened: false,
+        move_at: concord.wire.Millis { v: 0i64 },
+        move_to: .None,
+        disconnect: false,
+    }
+}
+
+/// Judges one directive on arrival and, if it stands, updates the
+/// target's call state. A directive is ignored when it predates the
+/// target's current stay by more than 10 seconds (an old signed
+/// order re-wrapped into a later call), when it falls outside the
+/// presence skew window, or when its signer lacks the pair's bit /
+/// does not outrank the target (Go: Tracker.ObserveDirective).
+pub fn Tracker.observe_directive(mut t: Tracker, d: Directive, now: concord.wire.Millis, can_moderate: fn(nostr.PubKey, nostr.PubKey, u64) -> bool) {
+    if d.bit() == 0u64 { return }
+    if d.at.v - now.v > 60000i64 || now.v - d.at.v > 300000i64 { return }
+    let .Some(stay) = stay_start(t, d.target, now) else { return }
+    if d.at.v < stay.v - 10000i64 { return }
+    if !can_moderate(d.author, d.target, d.bit()) { return }
+
+    let state = match t.directives.get_view(d.target) {
+        .Some(existing) => existing.to_owned(),
+        .None => zero_state(),
+    }
+    if d.verb == VerbMute || d.verb == VerbUnmute {
+        if d.at.v > state.mute_at.v || (d.at == state.mute_at && d.verb == VerbMute && !state.muted) {
+            state.mute_at = d.at
+            state.muted = d.verb == VerbMute
+        }
+    } else if d.verb == VerbDeafen || d.verb == VerbUndeafen {
+        if d.at.v > state.deaf_at.v || (d.at == state.deaf_at && d.verb == VerbDeafen && !state.deafened) {
+            state.deaf_at = d.at
+            state.deafened = d.verb == VerbDeafen
+        }
+    } else if d.verb == VerbMove || d.verb == VerbDisconnect {
+        if d.at.v > state.move_at.v || (d.at == state.move_at && d.verb == VerbDisconnect && !state.disconnect) {
+            state.move_at = d.at
+            state.move_to = d.to
+            state.disconnect = d.verb == VerbDisconnect
+        }
+    }
+    t.directives.insert(d.target, state)
+}
+
+/// Returns when the target's current call stay began: the earlier
+/// of their joined's own time and when this receiver first heard
+/// it (§7) (Go: Tracker.stayStart).
+priv fn stay_start(t: Tracker, target: nostr.PubKey, now: concord.wire.Millis) -> Option<concord.wire.Millis> {
+    let entry = match t.authors.get_view(target) {
+        .Some(e) => e.clone(),
+        .None => return .None,
+    }
+    if !entry.presence.joined() { return .None }
+    if !fresh_at(entry.arrived, now, stale_ms()) { return .None }
+    if entry.presence.at.v < entry.arrived.v {
+        return .Some(entry.presence.at)
+    }
+    .Some(entry.arrived)
+}
+
+/// Returns the standing orders for a target in this call
+/// (Go: Tracker.DirectiveFor).
+pub fn Tracker.directive_for(t: Tracker, target: nostr.PubKey) -> (bool, bool, Option<[u8; 32]>, bool) {
+    match t.directives.get_view(target) {
+        .Some(state) => {
+            // A deafened member is muted too (CORD-07 §7).
+            (state.muted || state.deafened, state.deafened, state.move_to, state.disconnect)
+        }
+        .None => (false, false, .None, false),
+    }
+}

@@ -1,0 +1,188 @@
+// Stored-event encoding. Ported from
+// ../concord-go/pkg/store/codec/codec.go.
+//
+// Events are written in a compact, versioned binary form so a read
+// does not pay a JSON parse per row (STORE_TODO S3); legacy rows in
+// canonical JSON still decode, so an existing database keeps
+// working. The format is local to the store and is not a
+// relay/wire form.
+namespace concord.store.codec
+
+/// Version bytes prefix every stored blob. VersionJSON is the
+/// legacy canonical JSON form (also the first byte of any JSON
+/// object, '{', for rows written before the prefix existed);
+/// VersionBinary is the compact form below.
+pub const VersionJSON: u8 = 1u8
+pub const VersionBinary: u8 = 2u8
+
+/// A stored blob cannot be parsed (Go: ErrCorrupt).
+@derive(Eq, Show)
+pub enum Error { Corrupt }
+
+priv fn push_uvarint(mut out: Vec<u8>, v0: u64) {
+    let v = v0
+    while v >= 0x80u64 {
+        out.push(((v & 0x7fu64) | 0x80u64).to_u8())
+        v >>= 7u64
+    }
+    out.push(v.to_u8())
+}
+
+priv fn read_uvarint(b: [u8], start: u64) -> Option<(u64, u64)> {
+    let v: u64 = 0u64
+    let i = start
+    let shift = 0u32
+    while i < b.len() {
+        let byte = b[i]
+        if shift == 63u32 && byte > 1u8 { return .None }
+        v |= (byte & 0x7fu8).to_u64() << shift.to_u64()
+        i += 1u64
+        if byte < 0x80u8 { return .Some((v, i)) }
+        shift += 7u32
+        if shift >= 64u32 { return .None }
+    }
+    .None
+}
+
+priv fn read_bytes_field(b: [u8], start: u64) -> Option<(Vec<u8>, u64)> {
+    let .Some((n, after)) = read_uvarint(b, start) else { return .None }
+    if n > b.len() - after { return .None }
+    let out: Vec<u8> = []
+    let i = after
+    while i < after + n {
+        out.push(b[i])
+        i += 1u64
+    }
+    .Some((out, after + n))
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn str_of(bytes: Vec<u8>) -> Option<str> {
+    try { .Some(std.text.from_utf8(bytes)?) } catch {
+        _ => .None,
+    }
+}
+
+/// Serializes an event in the compact binary form (version 2). The
+/// layout is: version byte, ID, PubKey, CreatedAt (int64 BE), Kind
+/// (uint16 BE), Sig, then a uvarint-prefixed content and a uvarint
+/// tag count followed by each tag (uvarint element count, then
+/// each element as a uvarint length and bytes). Tag order and
+/// duplicate elements are preserved exactly (Go: Encode).
+pub fn encode(evt: nostr.Event) -> Vec<u8> {
+    let out: Vec<u8> = [VersionBinary]
+    for x in evt.id.bytes { out.push(x) }
+    for x in evt.pubkey.bytes { out.push(x) }
+    let created = evt.created_at.secs.to_u64()
+    let shift = 56i64
+    while shift >= 0i64 {
+        out.push(((created >> shift.to_u64()) & 0xffu64).to_u8())
+        shift -= 8i64
+    }
+    out.push(((evt.kind.v.to_u64() >> 8u64) & 0xffu64).to_u8())
+    out.push((evt.kind.v.to_u64() & 0xffu64).to_u8())
+    for x in evt.sig.bytes { out.push(x) }
+    let content = bytes_of(evt.content)
+    push_uvarint(mut out, content.len())
+    for x in content.clone() { out.push(x) }
+    push_uvarint(mut out, evt.tags.items.len())
+    for tag in evt.tags.items {
+        push_uvarint(mut out, tag.items.len())
+        for elem in tag.items {
+            let elem_bytes = bytes_of(elem)
+            push_uvarint(mut out, elem_bytes.len())
+            for x in elem_bytes.clone() { out.push(x) }
+        }
+    }
+    out
+}
+
+/// Reconstructs an event from a stored blob. Accepts the binary
+/// form and legacy canonical JSON; any other leading byte is
+/// rejected so a corrupt or newer blob is not silently misparsed
+/// (Go: Decode).
+pub fn decode(raw: [u8]) -> nostr.Event fails { Error } {
+    if raw.len() == 0u64 { fail .Corrupt }
+    if raw[0u64] == VersionBinary {
+        return decode_binary(raw)?
+    }
+    if raw[0u64] == 123u8 || raw[0u64] == VersionJSON {
+        let text = str_of(bytes_vec(raw)) ?? fail .Corrupt
+        let evt: nostr.Event = try { nostr.Event.from_json(text)? } catch {
+            _ => fail .Corrupt,
+        }
+        return evt
+    }
+    fail .Corrupt
+}
+
+priv fn bytes_vec(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn decode_binary(raw: [u8]) -> nostr.Event fails { Error } {
+    // Fixed fields after the version byte: ID(32) + PubKey(32) +
+    // CreatedAt(8) + Kind(2) + Sig(64) = 138 bytes.
+    if raw.len() < 139u64 { fail .Corrupt }
+    let evt = nostr.Event.new()
+    let id_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { id_bytes[i] = raw[1u64 + i] }
+    evt.id = nostr.ID { bytes: id_bytes }
+    let pk_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { pk_bytes[i] = raw[33u64 + i] }
+    evt.pubkey = nostr.PubKey { bytes: pk_bytes }
+    let created_bits = read_be64_at(raw, 65u64)
+    evt.created_at = nostr.Timestamp { secs: created_bits.to_i64() }
+    evt.kind = nostr.Kind { v: ((raw[73u64].to_u64() << 8u64) | raw[74u64].to_u64()).to_u16() }
+    let sig_bytes: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 { sig_bytes[i] = raw[75u64 + i] }
+    evt.sig = nostr.Sig { bytes: sig_bytes }
+
+    let .Some((content_bytes, after_content)) = read_bytes_field(raw, 139u64) else { fail .Corrupt }
+    let .Some(content) = str_of(content_bytes) else { fail .Corrupt }
+    evt.content = content
+
+    let .Some((tag_count, after_count)) = read_uvarint(raw, after_content) else { fail .Corrupt }
+    // Each tag costs at least one byte (its element count), so a
+    // count larger than the remaining bytes is corrupt and must
+    // not drive an allocation.
+    if tag_count > raw.len() - after_count { fail .Corrupt }
+    let tags: Vec<nostr.Tag> = []
+    let pos = after_count
+    let ti = 0u64
+    while ti < tag_count {
+        let .Some((elem_count, after_elem_count)) = read_uvarint(raw, pos) else { fail .Corrupt }
+        pos = after_elem_count
+        if elem_count > raw.len() - pos { fail .Corrupt }
+        let tag_items: Vec<str> = []
+        let ei = 0u64
+        while ei < elem_count {
+            let .Some((elem_bytes, after_elem)) = read_bytes_field(raw, pos) else { fail .Corrupt }
+            let .Some(elem) = str_of(elem_bytes) else { fail .Corrupt }
+            tag_items.push(elem)
+            pos = after_elem
+            ei += 1u64
+        }
+        tags.push(nostr.Tag { items: tag_items })
+        ti += 1u64
+    }
+    if pos != raw.len() { fail .Corrupt }
+    evt.tags = nostr.Tags { items: tags }
+    evt
+}
+
+priv fn read_be64_at(b: [u8], start: u64) -> u64 {
+    let mut_v: u64 = 0u64
+    for i in 0..8u64 {
+        mut_v = (mut_v << 8u64) | b[start + i].to_u64()
+    }
+    mut_v
+}

@@ -1,0 +1,121 @@
+// Ported from ../concord-go/pkg/voice/presence_test.go.
+namespace concord.voice
+
+priv fn presence_author(first: u8) -> nostr.PubKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.PubKey { bytes: bytes }
+}
+
+priv fn channel_with_first(b: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0u64] = b
+    out
+}
+
+test "presence rumor round trip" {
+    let author = presence_author(0x21u8)
+    let channel = channel_with_first(0xabu8)
+    let at = concord.wire.Millis { v: 1700000000123i64 }
+
+    let rumor = presence_rumor(author, channel, 2u64, VerbJoined, "sfu-identity", "https://Broker.Example/", at)?
+    assert rumor.kind == KindPresence
+    assert rumor.content == VerbJoined
+    assert rumor.check_id()
+
+    let got = parse_presence(rumor)?
+    assert got.channel == channel && got.epoch == 2u64 && got.author == author
+    assert got.identity == "sfu-identity" && got.broker == "https://broker.example"
+    assert got.at == at
+    assert got.joined()
+}
+
+test "presence left omits payload" {
+    let author = presence_author(0x22u8)
+    let channel = channel_with_first(0u8)
+    let rumor = presence_rumor(author, channel, 0u64, VerbLeft, "", "", concord.wire.Millis { v: 10000i64 })?
+    let got = parse_presence(rumor)?
+    assert !got.joined() && got.identity == "" && got.broker == ""
+
+    // A left verb must not carry identity or broker.
+    let rejected: bool = try { presence_rumor(author, channel, 0u64, VerbLeft, "x", "", concord.wire.Millis { v: 1i64 })?; false } catch { _ => true }
+    assert rejected
+}
+
+test "presence validation" {
+    let author = presence_author(0x23u8)
+    let channel = channel_with_first(0u8)
+    let at = concord.wire.Millis { v: 1700000000000i64 }
+    let base = presence_rumor(author, channel, 1u64, VerbJoined, "id", "https://b.example", at)?
+
+    let bad_kind = base.clone()
+    bad_kind.kind = nostr.Kind { v: 9u16 }
+    let rejected_kind: bool = try { parse_presence(bad_kind)?; false } catch { _ => true }
+    assert rejected_kind
+
+    let bad_verb = base.clone()
+    bad_verb.content = "here".clone()
+    let rejected_verb: bool = try { parse_presence(bad_verb)?; false } catch { _ => true }
+    assert rejected_verb
+
+    let bad_broker = base.clone()
+    let bi = 0u64
+    while bi < bad_broker.tags.items.len() {
+        if bad_broker.tags.items[bi].items[0u64] == "broker" {
+            bad_broker.tags.items[bi].items[1u64] = "not-a-url".clone()
+        }
+        bi += 1u64
+    }
+    let rejected_broker: bool = try { parse_presence(bad_broker)?; false } catch { _ => true }
+    assert rejected_broker
+
+    let bare = nostr.Event.new()
+    bare.kind = KindPresence
+    bare.content = VerbJoined.clone()
+    let rejected_bare: bool = try { parse_presence(bare)?; false } catch { _ => true }
+    assert rejected_bare
+}
+
+test "presence timing constants" {
+    assert Heartbeat == 30000000000i64
+    assert StaleAfter == 90000000000i64
+}
+
+test "iroh presence is not dropped" {
+    let author = presence_author(0x24u8)
+    let channel = channel_with_first(0xabu8)
+    let rumor = nostr.Event.new()
+    rumor.kind = KindPresence
+    rumor.pubkey = author
+    rumor.content = VerbJoined.clone()
+    rumor.created_at = nostr.Timestamp { secs: 1700000000i64 }
+    rumor.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["channel".clone(), hex_of(channel)] },
+        nostr.Tag { items: ["epoch".clone(), "0".clone()] },
+        nostr.Tag { items: ["transport".clone(), "iroh".clone()] },
+        nostr.Tag { items: ["endpoint".clone(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".clone()] },
+        nostr.Tag { items: ["relay".clone(), "https://euc1-1.relay.n0.iroh.link".clone()] },
+        nostr.Tag { items: ["ms".clone(), "123".clone()] },
+    ] }
+    rumor.id = rumor.get_id()
+    let p = parse_presence(rumor)?
+    assert p.transport == TransportIroh && p.other_transport() && p.endpoint.len() > 0u64 && p.relay.len() > 0u64
+
+    let tracker = Tracker.new()
+    tracker.observe_at(p, p.at)
+    let parts = tracker.participants(p.at)
+    assert parts.len() == 1u64 && parts[0].other_transport
+    assert tracker.other_transport(p.at).len() == 1u64
+
+    // An iroh `joined` without an endpoint is malformed.
+    let truncated = rumor.clone()
+    truncated.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["channel".clone(), hex_of(channel)] },
+        nostr.Tag { items: ["epoch".clone(), "0".clone()] },
+        nostr.Tag { items: ["transport".clone(), "iroh".clone()] },
+        nostr.Tag { items: ["ms".clone(), "123".clone()] },
+    ] }
+    truncated.id = truncated.get_id()
+    let rejected: bool = try { parse_presence(truncated)?; false } catch { _ => true }
+    assert rejected
+}
