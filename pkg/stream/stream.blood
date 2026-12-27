@@ -1,9 +1,139 @@
-// Stream / rumor encoding. Ported from ../concord-go/pkg/stream/ in
-// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+// Stream. Ported from ../concord-go/pkg/stream/ (stream.go, metrics.go;
+// rumor.go's helper is subsumed by giftwrap's JSON handling).
+//
+// CORD-01 private streams: the key material, opening wraps, sealing
+// and wrapping rumors for publish, and the open-path census counters.
+//
+// Deferred: the Pool-bound surface (Stream, Subscribe*, Send*) needs
+// a relay Pool — nostr-blood has no transport/Pool yet, so
+// subscribing and sending land with the client facade (Phase 5),
+// where Go's context.Context becomes scoped Blood tasks. The
+// functions here are the pure parts those compose: `publish` seals
+// and wraps exactly as Stream.Publish does, and `open_event` is
+// Stream's open step.
 namespace concord.stream
 
-pub fn scaffold_marker() -> str { "concord.stream" }
+/// Stream-level failures (Go: ErrReadOnly).
+@derive(Eq, Show)
+pub enum Error { ReadOnly }
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.stream"
+/// The material for one stream: the group keypair (address + wrap
+/// signer) and the conversation key that encrypts the wraps. For an
+/// ordinary stream both derive from the one shared key; a
+/// write-restricted stream derives them from the writer key and
+/// read key respectively. A zero secret key is a read-only view
+/// (Go: KeySet).
+pub struct KeySet {
+    pub public_key: nostr.PubKey,
+    pub secret_key: nostr.SecretKey,
+    pub conv_key: [u8; 32],
+}
+
+/// The read-only view of this stream (Go: KeySet.ReadView).
+pub fn KeySet.read_view(key: KeySet) -> concord.giftwrap.ReadView {
+    concord.giftwrap.ReadView { address: key.public_key, conv_key: key.conv_key }
+}
+
+/// Reports whether the write (wrap-signing) secret is held
+/// (Go: KeySet.CanWrite; the zero key cannot write).
+pub fn KeySet.can_write(key: KeySet) -> bool {
+    let bytes = key.secret_key.bytes()
+    for b in bytes {
+        if b != 0u8 { return true }
+    }
+    false
+}
+
+/// A fully verified stream message: the wrap, the seal, and the
+/// inner rumor with its real author (Go: Opened).
+pub struct Opened {
+    pub wrap: nostr.Event,
+    pub seal: nostr.Event,
+    pub rumor: nostr.Event,
+}
+
+// ---- Open-path census (Go: metrics.go) ----
+// Go keeps process-global atomic counters; Blood has no package
+// globals, so the counters are an explicit handle (shared atomics)
+// the caller owns and passes in — in the client phase that is the
+// engine's own census state. Opening failures propagate before the
+// record call, so the counters tally successful opens (Go records
+// every attempt; the delta is instrumentation, not protocol).
+
+/// Open-path census counters: how many wraps were opened and their
+/// total wall time (Go: openEventCount/openEventNanos). Inline
+/// atomics, borrowed across calls — no heap handle to release.
+pub struct Counters {
+    pub count: std.sync.Atomic<i64>,
+    pub nanos: std.sync.Atomic<i64>,
+}
+
+pub fn Counters.new() -> Counters {
+    Counters {
+        count: std.sync.Atomic.new(0i64),
+        nanos: std.sync.Atomic.new(0i64),
+    }
+}
+
+/// Returns the cumulative open count and nanoseconds. Callers take
+/// a delta around the operation they measure (Go: OpenEventStats).
+pub fn Counters.stats(c: Counters) -> (i64, i64) {
+    (
+        c.count.load(std.sync.Ordering.Relaxed),
+        c.nanos.load(std.sync.Ordering.Relaxed),
+    )
+}
+
+priv fn record_open(c: Counters, start_ns: u64) {
+    let elapsed = std.perf.now_ns() - start_ns
+    let _prev_count = c.count.fetch_add(1i64, std.sync.Ordering.Relaxed)
+    let _prev_nanos = c.nanos.fetch_add(elapsed.to_i64(), std.sync.Ordering.Relaxed)
+}
+
+/// Opens a single wrap against a keyset, verifying the wrap and its
+/// seal (Go: OpenEvent via measuredOpen).
+pub fn open_event(wrap: nostr.Event, key: KeySet, counters: Counters) -> Opened needs { nostr.Shim } fails { concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    let start = std.perf.now_ns()
+    let (seal, rumor) = concord.giftwrap.open_wrap_and_rumor(wrap, key.read_view())?
+    record_open(counters, start)
+    Opened { wrap: wrap.clone(), seal: seal, rumor: rumor }
+}
+
+/// OpenEvent for a wrap read back from the local store, which was
+/// verified when it was written: skips the Schnorr checks (the
+/// NIP-44 decryption stays) (Go: OpenStoredEvent).
+pub fn open_stored_event(wrap: nostr.Event, key: KeySet, counters: Counters) -> Opened needs { nostr.Shim } fails { concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    let start = std.perf.now_ns()
+    let (seal, rumor) = concord.giftwrap.open_stored_wrap(wrap, key.read_view())?
+    record_open(counters, start)
+    Opened { wrap: wrap.clone(), seal: seal, rumor: rumor }
+}
+
+// ---- Publish (seal + wrap; sending needs the deferred Pool) ----
+
+priv fn wrap_seal(key: KeySet, seal: nostr.Event, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if !key.can_write() { fail .ReadOnly }
+    // GroupAdapter takes ownership of a secret key; the sanctioned
+    // copy-out point for key material is SecretKey.bytes().
+    let sk = nostr.SecretKey.from_slice(key.secret_key.bytes()) ?? nostr.SecretKey.zero()
+    let group = concord.giftwrap.group_adapter(key.public_key, move sk, key.conv_key)
+    concord.giftwrap.wrap_seal(seal, group, extra_tags)?
+}
+
+/// Seals a rumor (encrypted or plaintext per `seal_kind`) and wraps
+/// it at the stream address. The seal is signed by the author's
+/// real key; the wrap by the stream group key (Go: Stream.Publish —
+/// the send half is Send, deferred with the Pool).
+pub fn publish(key: KeySet, seal_kind: nostr.Kind, rumor: nostr.Event, author_key: nostr.SecretKey, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if !key.can_write() { fail .ReadOnly }
+    let seal = concord.giftwrap.build_seal(seal_kind, rumor, author_key, key.conv_key)?
+    wrap_seal(key, seal, extra_tags)?
+}
+
+/// Publish for a caller holding an in-memory signer instead of a raw
+/// secret key (Go: Stream.PublishSigner).
+pub fn publish_signer(key: KeySet, seal_kind: nostr.Kind, rumor: nostr.Event, signer: nostr.KeySigner, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if !key.can_write() { fail .ReadOnly }
+    let seal = concord.giftwrap.build_seal_signer(seal_kind, rumor, signer, key.conv_key)?
+    wrap_seal(key, seal, extra_tags)?
 }

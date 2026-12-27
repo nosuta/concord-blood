@@ -1,0 +1,294 @@
+// Ported from ../concord-go/pkg/communitylist/communitylist_test.go and
+// rev_test.go.
+namespace concord.communitylist
+
+priv fn id32(b: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = b }
+    out
+}
+
+priv fn snap(epoch: u64, name: str) -> Snapshot {
+    let s = Snapshot.new()
+    s.owner = id32(1u8)
+    s.owner_salt = id32(2u8)
+    s.community_root = id32(3u8)
+    s.root_epoch = epoch
+    s.control_pk = .Some(id32(4u8))
+    s.relays = ["wss://relay.example"]
+    s.name = name.clone()
+    s
+}
+
+priv fn custom_raw(custom: Map<str, str>, key: str) -> str {
+    match custom.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => "missing".clone(),
+    }
+}
+
+priv fn fragment_with(frags: i64, index: i64, created_at: i64) -> Fragment {
+    let f = Fragment.new()
+    f.frags = frags
+    f.index = index
+    f.created_at = nostr.Timestamp { secs: created_at }
+    f
+}
+
+test "fragment round trip preserves unknowns" {
+    let entry_custom: Map<str, str> = Map.new()
+    entry_custom.insert("future".clone(), "\"value\"".clone())
+    let tomb_custom: Map<str, str> = Map.new()
+    tomb_custom.insert("why".clone(), "true".clone())
+    let frag_custom: Map<str, str> = Map.new()
+    frag_custom.insert("listnote".clone(), "7".clone())
+    let fragment = Fragment {
+        frags: 2i64,
+        entries: [Entry {
+            community_id: id32(9u8),
+            seed: .None,
+            current: snap(3u64, "General"),
+            added_at: 100i64,
+            custom: entry_custom,
+        }],
+        tombstones: [Tombstone {
+            community_id: id32(8u8),
+            removed_at: 50i64,
+            custom: tomb_custom,
+        }],
+        custom: frag_custom,
+        index: 0i64,
+        created_at: nostr.Timestamp { secs: 0i64 },
+    }
+
+    let data = marshal_fragment(fragment)
+    assert !data.contains("=")
+    assert data.contains("\"community_id\":\"")
+
+    let parsed = parse_fragment(data)?
+    assert parsed.frags == 2i64 && parsed.entries.len() == 1u64 && parsed.tombstones.len() == 1u64
+    assert custom_raw(parsed.entries[0].custom, "future") == "\"value\""
+    assert custom_raw(parsed.tombstones[0].custom, "why") == "true"
+    assert custom_raw(parsed.custom, "listnote") == "7"
+
+    // Encoding is canonical: a second round-trip is byte-identical.
+    let again = marshal_fragment(parsed)
+    assert again == data
+}
+
+test "merge seed current and tombstone" {
+    let cid = id32(9u8)
+    let low = Entry {
+        community_id: cid,
+        seed: .None,
+        current: snap(2u64, "Old"),
+        added_at: 10i64,
+        custom: Map.new(),
+    }
+    let high = Entry {
+        community_id: cid,
+        seed: .None,
+        current: snap(5u64, "New"),
+        added_at: 20i64,
+        custom: Map.new(),
+    }
+    let f1 = fragment_with(1i64, 0i64, 100i64)
+    f1.entries = [low]
+    let f2 = fragment_with(1i64, 1i64, 101i64)
+    f2.entries = [high]
+    let merged = merge([f1, f2])
+    assert merged.entries.len() == 1u64
+    let got = merged.entries[0].clone()
+    assert got.current.root_epoch == 5u64
+    let .Some(seed) = got.seed else {
+        assert false
+        return
+    }
+    assert seed.root_epoch == 2u64
+    assert seed.name == "New"
+}
+
+test "merge tombstone retires entry" {
+    let cid = id32(9u8)
+    let tomb_custom: Map<str, str> = Map.new()
+    tomb_custom.insert("n".clone(), "1".clone())
+    let f = fragment_with(1i64, 0i64, 100i64)
+    f.entries = [Entry {
+        community_id: cid,
+        seed: .None,
+        current: snap(1u64, "A"),
+        added_at: 20i64,
+        custom: Map.new(),
+    }]
+    f.tombstones = [
+        Tombstone { community_id: cid, removed_at: 30i64, custom: Map.new() },
+        Tombstone { community_id: cid, removed_at: 40i64, custom: tomb_custom },
+    ]
+    let merged = merge([f])
+    assert merged.entries.len() == 0u64
+    assert merged.tombstones.len() == 1u64 && merged.tombstones[0].removed_at == 40i64
+}
+
+test "merge fragment custom lowest index wins" {
+    let c1: Map<str, str> = Map.new()
+    c1.insert("k".clone(), "\"one\"".clone())
+    c1.insert("j".clone(), "\"x\"".clone())
+    let c0: Map<str, str> = Map.new()
+    c0.insert("k".clone(), "\"zero\"".clone())
+    let f1 = fragment_with(1i64, 1i64, 100i64)
+    f1.custom = c1
+    let f0 = fragment_with(1i64, 0i64, 99i64)
+    f0.custom = c0
+    let merged = merge([f1, f0])
+    assert custom_raw(merged.custom, "k") == "\"zero\""
+    assert custom_raw(merged.custom, "j") == "\"x\""
+}
+
+test "merge entry custom newer fragment wins" {
+    let cid = id32(9u8)
+    let older_custom: Map<str, str> = Map.new()
+    older_custom.insert("order".clone(), "\"a0\"".clone())
+    let older = Entry {
+        community_id: cid,
+        seed: .None,
+        current: snap(1u64, "A"),
+        added_at: 10i64,
+        custom: older_custom,
+    }
+    let newer_custom: Map<str, str> = Map.new()
+    newer_custom.insert("order".clone(), "\"a1\"".clone())
+    newer_custom.insert("order_at".clone(), "200".clone())
+    let newer = Entry {
+        community_id: cid,
+        seed: .None,
+        current: snap(1u64, "A"),
+        added_at: 10i64,
+        custom: newer_custom,
+    }
+    let f1 = fragment_with(1i64, 0i64, 100i64)
+    f1.entries = [older]
+    let f2 = fragment_with(1i64, 0i64, 200i64)
+    f2.entries = [newer]
+    let merged = merge([f1, f2])
+    assert merged.entries.len() == 1u64
+    // The newer fragment wins wholesale, so the order key and its
+    // timestamp stay together (no mixing across fragments).
+    assert custom_raw(merged.entries[0].custom, "order") == "\"a1\""
+    assert custom_raw(merged.entries[0].custom, "order_at") == "200"
+}
+
+test "merge frags newest governs" {
+    let merged = merge([
+        fragment_with(3i64, 2i64, 100i64),
+        fragment_with(1i64, 0i64, 200i64),
+    ])
+    assert merged.frags == 1i64
+    // The next replaceable write uses this to move past every
+    // fragment read.
+    assert merged.created_at.secs == 200i64
+}
+
+test "encode open event" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let sk_bytes: [u8; 32] = [0u8; 32]
+        sk_bytes[0u64] = 7u8
+        let sk = nostr.SecretKey.from_slice(sk_bytes) ?? nostr.SecretKey.zero()
+        let fragment = Fragment {
+            frags: 2i64,
+            entries: [Entry {
+                community_id: id32(9u8),
+                seed: .None,
+                current: snap(1u64, "A"),
+                added_at: 1i64,
+                custom: Map.new(),
+            }],
+            tombstones: [],
+            custom: Map.new(),
+            index: 0i64,
+            created_at: nostr.Timestamp { secs: 0i64 },
+        }
+        let ev = encode_event(fragment, 1i64, sk, nostr.Timestamp { secs: 100i64 })?
+        assert ev.kind == KindCommunityList && ev.verify_signature()
+
+        let (opened, index) = open_event(ev, sk)?
+        assert index == 1i64 && opened.frags == 2i64 && opened.entries.len() == 1u64
+
+        let other_bytes: [u8; 32] = [0u8; 32]
+        other_bytes[0u64] = 8u8
+        let other_sk = nostr.SecretKey.from_slice(other_bytes) ?? nostr.SecretKey.zero()
+        let rejected: bool = try { open_event(ev, other_sk)?; false } catch { _ => true }
+        assert rejected
+
+        let c0 = fragment_with(2i64, 0i64, 0i64)
+        let c1 = fragment_with(2i64, 1i64, 0i64)
+        assert complete([c0.clone(), c1])
+        assert !complete([c0])
+    }
+}
+
+test "encode event refuses oversize" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let sk_bytes: [u8; 32] = [0u8; 32]
+        sk_bytes[0u64] = 7u8
+        let sk = nostr.SecretKey.from_slice(sk_bytes) ?? nostr.SecretKey.zero()
+        let huge_snap = Snapshot.new()
+        huge_snap.owner = id32(1u8)
+        huge_snap.owner_salt = id32(2u8)
+        huge_snap.community_root = id32(3u8)
+        let big_name = ""
+        for _ in 0..70000u64 { big_name.push("x") }
+        huge_snap.name = big_name
+        let huge = Fragment {
+            frags: 1i64,
+            entries: [Entry {
+                community_id: id32(9u8),
+                seed: .None,
+                current: huge_snap,
+                added_at: 0i64,
+                custom: Map.new(),
+            }],
+            tombstones: [],
+            custom: Map.new(),
+            index: 0i64,
+            created_at: nostr.Timestamp { secs: 0i64 },
+        }
+        let rejected: bool = try { encode_event(huge, 0i64, sk, nostr.Timestamp { secs: 100i64 })?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "snapshot rev" {
+    // Rev orders same-epoch writes before the canonical byte
+    // tie-break (CORD-02 §8).
+    let base = Snapshot.new()
+    base.name = "community".clone()
+    let low = base.clone()
+    low.rev = 1u64
+    let high = base.clone()
+    high.rev = 2u64
+    // Force the higher-rev snapshot to sort worse on canonical bytes.
+    high.name = "zzz".clone()
+
+    assert higher(low.clone(), high.clone()).rev == 2u64
+    assert lower(low, high).rev == 1u64
+    assert base.same_content(low)
+
+    let other = base.clone()
+    other.name = "different".clone()
+    other.rev = 7u64
+    assert !base.same_content(other)
+}
+
+test "snapshot rev wire" {
+    let text = "{\"owner\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"owner_salt\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"community_root\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"root_epoch\":0,\"relays\":[],\"rev\":9007199254740992}"
+    let s = parse_snapshot_text(text)?
+    assert s.rev == 0u64
+
+    let with_rev = Snapshot.new()
+    with_rev.rev = 3u64
+    with_rev.name = "n".clone()
+    assert with_rev.canonical().contains("\"rev\":3")
+
+    let zero = Snapshot.new()
+    assert !zero.canonical().contains("\"rev\"")
+}

@@ -1,0 +1,90 @@
+// Ported from ../concord-go/pkg/dm/dm_test.go. Go's testKeyer becomes
+// nostr.KeySigner over deterministic seed keys.
+namespace concord.dm
+
+priv fn key_from_first(seed: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = seed
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "seal open round trip" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let sender_sk = key_from_first(0x21u8)
+        let recv_sk = key_from_first(0x22u8)
+        let sender = nostr.KeySigner.new(move sender_sk)
+        let recv = nostr.KeySigner.new(move recv_sk)
+        let sender_pub = sender.public_key()
+        let recipient = recv.public_key()
+        let at = concord.wire.Millis { v: 1700000000123i64 }
+
+        let (msg, to_self, to_peer) = seal(sender, recipient, "hello there", at)?
+        assert msg.id != nostr.ZeroID && msg.content == "hello there" && msg.at == at
+        assert msg.author == sender_pub && msg.recipient == recipient
+        assert to_self.kind == KindGiftWrap && to_peer.kind == KindGiftWrap
+        assert to_self.verify_id_and_signature() && to_peer.verify_id_and_signature()
+
+        let got = open(to_peer, recipient, recv)?
+        assert got.id == msg.id && got.author == sender_pub && got.recipient == recipient
+        assert got.content == "hello there" && got.at == at
+        assert !got.outgoing(recipient) && got.peer(recipient) == sender_pub
+
+        // The sender's own copy opens on another device and points
+        // back at the recipient.
+        let self_msg = open(to_self, sender_pub, sender)?
+        assert self_msg.id == msg.id && self_msg.outgoing(sender_pub) && self_msg.peer(sender_pub) == recipient
+    }
+}
+
+test "open rejects foreign and tampered" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let sender = nostr.KeySigner.new(move key_from_first(0x23u8))
+        let recv = nostr.KeySigner.new(move key_from_first(0x24u8))
+        let other = nostr.KeySigner.new(move key_from_first(0x25u8))
+        let recv_pub = recv.public_key()
+
+        let (_msg, _to_self, to_peer) = seal(sender, recv_pub, "hi", concord.wire.Millis { v: 1700000000000i64 })?
+        let foreign: bool = try { open(to_peer, other.public_key(), other)?; false } catch { Error.NotGiftWrap => true, _ => ? }
+        assert foreign
+
+        let tampered = to_peer.clone()
+        tampered.content = "${tampered.content[0..tampered.content.len() - 2u64]}AA"
+        let rejected: bool = try { open(tampered, recv_pub, recv)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "relays parse" {
+    let evt = nostr.Event.new()
+    evt.kind = KindDMRelayList
+    evt.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["relay", "wss://a.example"] },
+        nostr.Tag { items: ["relay", "wss://b.example", "read"] },
+        nostr.Tag { items: ["relay", "wss://a.example"] },
+        nostr.Tag { items: ["relay", "wss://c.example"] },
+        nostr.Tag { items: ["relay", "wss://d.example"] },
+        nostr.Tag { items: ["client", "concord"] },
+    ] }
+    let got = relays(evt)
+    assert got == ["wss://a.example", "wss://b.example", "wss://c.example"]
+
+    let other = nostr.Event.new()
+    other.kind = nostr.Kind { v: 1u16 }
+    assert relays(other).len() == 0u64
+}
+
+test "seal plaintext cap" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let sender = nostr.KeySigner.new(move key_from_first(0x26u8))
+        let recipient = key_from_first(0x27u8).public_key()
+        let big = repeated("a", concord.wire.MaxPlaintextSize + 1u64)
+        let rejected: bool = try { seal(sender, recipient, big, concord.wire.Millis { v: 1i64 })?; false } catch { _ => true }
+        assert rejected
+    }
+}

@@ -1,0 +1,69 @@
+// Ported from ../concord-go/pkg/typing/typing_test.go.
+namespace concord.typing
+
+priv fn author_pubkey() -> nostr.PubKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 1u8
+    nostr.PubKey { bytes: bytes }
+}
+
+priv fn channel_id() -> nostr.ID {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 2u8
+    nostr.ID { bytes: bytes }
+}
+
+test "rumor and parse round trip" {
+    let author = author_pubkey()
+    let channel = channel_id()
+    let now_ms = 1700000000500i64
+    let at = concord.wire.Millis { v: now_ms }
+
+    let rumor = rumor(author, channel, 7u64, at)?
+    assert rumor.kind == KindTyping
+    assert rumor.content == ""
+    assert rumor.check_id()
+
+    let ind = parse(rumor, now_ms)?
+    assert ind.author == author && ind.channel == channel && ind.epoch == 7u64 && ind.at == at
+    assert ind.until == concord.wire.Millis { v: at.v + Window / 1000000i64 }
+}
+
+test "parse rejects malformed" {
+    let author = author_pubkey()
+    let channel = channel_id()
+    let now_ms = 1700000000000i64
+    let at = concord.wire.Millis { v: now_ms }
+    let base = rumor(author, channel, 0u64, at)?
+
+    let wrong_kind = base.clone()
+    wrong_kind.kind = nostr.Kind { v: 9u16 }
+    let rejected_kind: bool = try { parse(wrong_kind, now_ms)?; false } catch { Error.Malformed => true }
+    assert rejected_kind
+
+    let nonempty = base.clone()
+    nonempty.content = "typing".clone()
+    let rejected_body: bool = try { parse(nonempty, now_ms)?; false } catch { Error.Malformed => true }
+    assert rejected_body
+
+    let dup = base.clone()
+    dup.tags.items.push(nostr.Tag { items: ["channel", "00"] })
+    dup.id = dup.get_id()
+    let rejected_dup: bool = try { parse(dup, now_ms)?; false } catch { Error.Malformed => true }
+    assert rejected_dup
+}
+
+test "parse rejects stale and future" {
+    let author = author_pubkey()
+    let channel = channel_id()
+    let now_ms = 1700000000000i64
+    let window_ms = Window / 1000000i64
+
+    let stale = rumor(author, channel, 0u64, concord.wire.Millis { v: now_ms - window_ms - 1000i64 })?
+    let rejected_stale: bool = try { parse(stale, now_ms)?; false } catch { Error.Malformed => true }
+    assert rejected_stale
+
+    let future = rumor(author, channel, 0u64, concord.wire.Millis { v: now_ms + window_ms + 1000i64 })?
+    let rejected_future: bool = try { parse(future, now_ms)?; false } catch { Error.Malformed => true }
+    assert rejected_future
+}

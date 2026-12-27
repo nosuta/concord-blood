@@ -57,14 +57,38 @@ are this repo's gate (see AGENTS.md).
 
 ## Phase 2 — Low-level protocol packages (pure logic)
 
-- [ ] `pkg/ordering`: port `fracdex` (single-file fractional-index
-      algorithm, `KeyBetween`/`NKeysBetween`).
-- [ ] `pkg/stream`: rumor encoding/decoding + metrics.
-- [ ] `pkg/ephemeral`, `pkg/typing`, `pkg/pins`, `pkg/discover`:
-      small state machines.
-- [ ] `pkg/giftwrap`: seal/open on nostr-blood nip59.
-- [ ] `pkg/invite`, `pkg/join`, `pkg/dm`, `pkg/communitylist`,
-      `pkg/golink`: invite/join-request/DM flows.
+- [x] `pkg/ordering`: `fracdex` ported inline (single-file
+      fractional-index algorithm, `KeyBetween`/`NKeysBetween` ->
+      `between`/`between_n`); concord-go's `ordering` wrapper
+      (valid, custom-map get/set, less/newer) ported on
+      `Map<str, str>` raw-JSON customs. All fracdex reference vectors
+      green.
+- [x] `pkg/stream` (core): `KeySet`/`Opened`/`open_event`/
+      `open_stored_event`, `publish`/`publish_signer`, census
+      counters. Deferred: `Stream`/`Pool`/`Subscribe*`/`Send*` —
+      nostr-blood has no relay Pool/transport yet; they land with the
+      client facade (Phase 5) as scoped Blood tasks. Metrics
+      counters are an explicit `Counters` handle (Blood has no
+      package globals; Go's are process-global atomics).
+- [x] `pkg/ephemeral`, `pkg/typing`: ported (durations as i64
+      nanoseconds, `now` as unix seconds/milliseconds).
+      `pkg/pins`, `pkg/discover`: deferred — pins builds rumors via
+      `community.EditionRumor` (Phase 5); discover parses through
+      `invite` (below).
+- [x] `pkg/giftwrap`: seal/open ported on nostr-blood nip44 +
+      signing (Go's `BuildSealSigner` API maps to `nostr.KeySigner`
+      here).
+- [x] `pkg/dm`, `pkg/communitylist`, `pkg/golink`: ported. DM
+      implements the NIP-59 wrap inline from `../nostr/nip59`
+      (nostr-blood has no nip59 package yet; delegate when it lands)
+      over `nostr.KeySigner`. Communitylist is a raw-preserving
+      JSON scanner + canonical renderer (sorted keys), byte-stable
+      round-trips.
+- [ ] `pkg/invite`, `pkg/join`: deferred — invite needs
+      `community.CommunityID`/`MediaPointer` (Phase 5) and
+      `ckdf.Derive32` (Phase 3); join needs `community.CommunityID`
+      (Phase 5). Revisit once those land; their remaining logic
+      (giftwrap/wire-based) ports mechanically then.
 
 ## Phase 3 — Crypto-dependent packages
 

@@ -107,4 +107,10 @@ Phase 0 scaffolding done: per-package Blood packages under `pkg/`,
 wired (wire -> nostr proven; client/cli chain on top). Test-vector
 strategy in `docs/testing.md`. Phase 1 done: `pkg/wire` ported
 byte-identically to Go (all Go vectors green in both repos). Phase 2
-next. `docs/TODO.md` holds the order of work and the `av` decision gate.
+done except deferred items: `ordering` (fracdex inline), `golink`,
+`giftwrap`, `ephemeral`, `typing`, `stream` core (Pool/subscribe/
+send await a nostr-blood transport), `dm` (inline NIP-59),
+`communitylist`. Deferred: `invite`/`join` (need Phase 3 ckdf +
+Phase 5 community), `pins`/`discover` (Phase 5 community / invite).
+Phase 3 next. `docs/TODO.md` holds the order of work and the `av`
+decision gate.

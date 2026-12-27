@@ -1,0 +1,64 @@
+// Ported from ../concord-go/pkg/ephemeral/ephemeral_test.go.
+namespace concord.ephemeral
+
+priv fn event_with_tags(tags: Vec<nostr.Tag>) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.tags = nostr.Tags { items: tags.clone() }
+    evt
+}
+
+test "expiry derivation" {
+    assert expiry(nostr.Timestamp { secs: 100i64 }, 90000000000i64)? == nostr.Timestamp { secs: 190i64 }
+    // A sub-second ttl still yields a future deadline.
+    assert expiry(nostr.Timestamp { secs: 100i64 }, 200000000i64)? == nostr.Timestamp { secs: 101i64 }
+    let rejected: bool = try { expiry(nostr.Timestamp { secs: 100i64 }, 0i64)?; false } catch { Error.TTL => true, _ => ? }
+    assert rejected
+}
+
+test "expiration round trip" {
+    let evt = event_with_tags([tag(nostr.Timestamp { secs: 1700000000i64 })])
+    assert expiration(evt)? == .Some(nostr.Timestamp { secs: 1700000000i64 })
+    assert expiration(nostr.Event.new())? == .None
+
+    let dup = event_with_tags([tag(nostr.Timestamp { secs: 1i64 }), tag(nostr.Timestamp { secs: 2i64 })])
+    let rejected: bool = try { expiration(dup)?; false } catch { Error.Expiration => true, _ => ? }
+    assert rejected
+}
+
+test "expired check" {
+    assert !expired(event_with_tags([]), 1000i64)
+    assert !expired(event_with_tags([tag(nostr.Timestamp { secs: 1001i64 })]), 1000i64)
+    assert expired(event_with_tags([tag(nostr.Timestamp { secs: 1000i64 })]), 1000i64)
+    assert expired(event_with_tags([tag(nostr.Timestamp { secs: 999i64 })]), 1000i64)
+}
+
+test "wrap ephemeral" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        // Go test key: SecretKey{7} (first byte 7, rest zero), conv [32]byte{9}.
+        let secret_bytes: [u8; 32] = [0u8; 32]
+        secret_bytes[0u64] = 7u8
+        let sk = nostr.SecretKey.from_slice(secret_bytes) ?? nostr.SecretKey.zero()
+        let pk = sk.public_key()
+        let conv_bytes: [u8; 32] = [0u8; 32]
+        conv_bytes[0u64] = 9u8
+        let rumor = nostr.Event.new()
+        rumor.kind = nostr.Kind { v: 9u16 }
+        rumor.pubkey = pk
+        rumor.created_at = nostr.Timestamp { secs: 100i64 }
+        rumor.content = "boom".clone()
+        rumor.tags = nostr.Tags { items: [] }
+        rumor.id = rumor.get_id()
+        let seal = concord.giftwrap.build_seal(concord.giftwrap.KindSealEncrypted, rumor, sk, conv_bytes)?
+        let group = concord.giftwrap.group_adapter(pk, move sk, conv_bytes)
+        let wrap = concord.giftwrap.wrap_ephemeral(seal, group, nostr.Timestamp { secs: 200i64 })?
+        assert is_ephemeral_wrap(wrap)
+        assert expiration(wrap)? == .Some(nostr.Timestamp { secs: 200i64 })
+
+        let secret_bytes2: [u8; 32] = [0u8; 32]
+        secret_bytes2[0u64] = 7u8
+        let sk2 = nostr.SecretKey.from_slice(secret_bytes2) ?? nostr.SecretKey.zero()
+        let group2 = concord.giftwrap.group_adapter(pk, move sk2, conv_bytes)
+        let rejected: bool = try { concord.giftwrap.wrap_ephemeral(seal, group2, nostr.Timestamp { secs: 0i64 })?; false } catch { _ => true }
+        assert rejected
+    }
+}

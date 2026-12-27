@@ -1,0 +1,78 @@
+// Ported from ../concord-go/pkg/golink/golink_test.go.
+namespace concord.golink
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn id_with_first(b: u8) -> nostr.ID {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = b
+    nostr.ID { bytes: bytes }
+}
+
+test "parse accepts any base and shapes" {
+    let community = repeated("a", 64u64)
+    let channel = repeated("b", 64u64)
+    let message = repeated("c", 64u64)
+    let community_upper = repeated("A", 64u64)
+    let channel_upper = repeated("B", 64u64)
+    let cases = [
+        "https://vectorapp.io/go#c/${community}",
+        "https://nosuta.xyz/go#c/${community}/${channel}",
+        "https://app.example/subpath/go#c/${community}/${channel}/${message}",
+        "http://localhost:8080/go/#c/${community}/${channel}",
+        "https://example.com/go#m/${message}",
+        "vector://go#c/${community}/${channel}",
+        "https://web.vectorapp.io/#go/c/${community}/${channel}",
+        // Case folds to canonical lowercase in Payload/URL.
+        "https://nosuta.xyz/go#c/${community_upper}/${channel_upper}",
+    ]
+    for raw in cases {
+        let link = parse(raw)?
+        assert is_url(raw)
+        let payload = link.payload()
+        assert payload == lower_ascii(payload)
+    }
+}
+
+test "parse round trips through url" {
+    let community = id_with_first(1u8)
+    let channel = id_with_first(2u8)
+    let message = id_with_first(3u8)
+    let cases: Vec<(Link, str)> = [
+        (Link { community: community, channel: .None, message: .None, dm: false }, community_url("https://nosuta.xyz/", community)),
+        (Link { community: community, channel: .Some(channel), message: .None, dm: false }, channel_url("https://nosuta.xyz", community, channel)),
+        (Link { community: community, channel: .Some(channel), message: .Some(message), dm: false }, channel_message_url("https://nosuta.xyz/?x=1#y", community, channel, message)),
+        (Link { community: nostr.ZeroID, channel: .None, message: .Some(message), dm: true }, direct_message_url("https://nosuta.xyz", message)),
+    ]
+    for (want, url) in cases {
+        assert url.starts_with("https://nosuta.xyz/go#")
+        let got = parse(url)?
+        assert got.payload() == want.payload() && got.dm == want.dm
+    }
+}
+
+test "parse rejects malformed" {
+    let a = repeated("a", 64u64)
+    let bad = [
+        "",
+        "https://nosuta.xyz/notgo#c/${a}",
+        "https://nosuta.xyz/go",
+        "https://nosuta.xyz/go#",
+        "https://nosuta.xyz/go#x/${a}",
+        "https://nosuta.xyz/go#c/${a[1..]}",
+        "https://nosuta.xyz/go#c/${a}g",
+        "https://nosuta.xyz/go#c/${a}/${a}/${a}/${a}",
+        "https://nosuta.xyz/go#m/${a}/${a}",
+        "ftp://nosuta.xyz/go#c/${a}",
+        "not a url",
+    ]
+    for raw in bad {
+        let rejected: bool = try { parse(raw)?; false } catch { Error.Malformed => true }
+        assert rejected
+        assert !is_url(raw)
+    }
+}

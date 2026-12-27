@@ -1,0 +1,49 @@
+// Ported from ../concord-go/pkg/stream/stream_test.go. Only the
+// Pool-free test (TestOpenRoundTrip) ports now; the Subscribe/Send
+// tests wait for a nostr-blood transport Pool (see stream.blood).
+namespace concord.stream
+
+priv fn key_from_first(seed: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = seed
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn rumor_event(author: nostr.SecretKey, content: str) -> nostr.Event needs { nostr.Shim } {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.Kind { v: 9u16 }
+    evt.pubkey = author.public_key()
+    evt.created_at = nostr.Timestamp { secs: 1i64 }
+    evt.content = content.clone()
+    evt
+}
+
+test "open round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let key = key_from_first(1u8)
+        let conv = nostr.nip44.generate_conversation_key(key.public_key(), key)?
+        let keyset = KeySet { public_key: key.public_key(), secret_key: key, conv_key: conv }
+        let author = key_from_first(2u8)
+        let rumor = rumor_event(author, "hello")
+        let wrap = publish(keyset, concord.giftwrap.KindSealEncrypted, rumor, author, nostr.Tags { items: [] })?
+
+        let counters = Counters.new()
+        let (count_before, _nanos_before) = counters.stats()
+        let opened = open_event(wrap, keyset, counters)?
+        let (count_after, _nanos_after) = counters.stats()
+        assert count_after == count_before + 1i64
+        assert opened.rumor.content == "hello" && opened.rumor.check_id()
+
+        // A read-only view (zero secret) still opens, but cannot publish.
+        let read_only = KeySet {
+            public_key: keyset.public_key,
+            secret_key: nostr.SecretKey.zero(),
+            conv_key: conv,
+        }
+        let _reopened = open_event(wrap, read_only, counters)?
+        assert !read_only.can_write()
+        let author2 = key_from_first(2u8)
+        let rejected: bool = try { publish(read_only, concord.giftwrap.KindSealEncrypted, opened.rumor, author2, nostr.Tags { items: [] })?; false } catch { Error.ReadOnly => true, _ => ? }
+        assert rejected
+    }
+}

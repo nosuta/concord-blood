@@ -1,9 +1,83 @@
-// Ephemeral messages. Ported from ../concord-go/pkg/ephemeral/ in
-// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+// Ephemeral. Ported from ../concord-go/pkg/ephemeral/ephemeral.go.
+//
+// NIP-40 expiration machinery behind CORD-08. Disappearing messages
+// are Community state: a single staff-set timer (message_expiration)
+// makes every durable Chat rumor — and its outer wrap — carry
+// ["expiration", created_at + timer], so receivers refuse expired
+// rumors and relays purge the ciphertext.
+//
+// Also classifies ephemeral wraps (kind 21059), used for
+// realtime-only chat signals such as typing and voice presence,
+// which no layer asks to be stored.
+//
+// Wire-level and I/O-free: computes and parses expirations and
+// classifies wraps, leaving sending and folding to callers.
+// Go time.Duration / time.Time appear here as i64 nanoseconds /
+// unix seconds (the same integer units Go uses underneath).
 namespace concord.ephemeral
 
-pub fn scaffold_marker() -> str { "concord.ephemeral" }
+/// The NIP-40 expiration tag name.
+pub const TagExpiration: str = "expiration"
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.ephemeral"
+/// Malformed timing values (Go: ErrExpiration, ErrTTL).
+@derive(Eq, Show)
+pub enum Error {
+    Expiration,
+    TTL,
+}
+
+priv fn wrap_u64(v: i64) -> u64 {
+    // Go converts uint64(v) even for negative v (wrapping).
+    if v >= 0i64 { v.to_u64() } else { std.u64.MAX - ((-v - 1i64).to_u64()) }
+}
+
+/// Derives the NIP-40 unix-seconds deadline for a message created at
+/// `created_at` living for `ttl` nanoseconds. A sub-second ttl still
+/// yields one second so the deadline is strictly in the future
+/// (Go: Expiry).
+pub fn expiry(created_at: nostr.Timestamp, ttl: i64) -> nostr.Timestamp fails { Error } {
+    if ttl <= 0i64 { fail .TTL }
+    let seconds = ttl / 1000000000i64
+    let secs = if seconds < 1i64 { 1i64 } else { seconds }
+    nostr.Timestamp { secs: created_at.secs + secs }
+}
+
+/// Renders the NIP-40 expiration tag for a deadline (Go: Tag).
+pub fn tag(expires_at: nostr.Timestamp) -> nostr.Tag {
+    nostr.Tag { items: [TagExpiration.clone(), concord.wire.tag_number(wrap_u64(expires_at.secs))] }
+}
+
+/// Reads a wrap's expiration tag. None when none is present
+/// (Go: Expiration; ok=false maps to None).
+pub fn expiration(evt: nostr.Event) -> Option<nostr.Timestamp> fails { Error } {
+    let found: Option<nostr.Timestamp> = .None
+    for tag in evt.tags.items {
+        if tag.items.len() < 2u64 || tag.items[0u64] != TagExpiration { continue }
+        if found is .Some(_) { fail .Expiration }
+        let n: u64 = try { concord.wire.parse_tag_number(tag.items[1].clone())? } catch {
+            _ => fail .Expiration,
+        }
+        if n > std.i64.MAX.to_u64() { fail .Expiration }
+        found = .Some(nostr.Timestamp { secs: n.to_i64() })
+    }
+    found
+}
+
+/// Reports whether `evt` carries a deadline at or before `now_secs`
+/// (unix seconds; Go: Expired with time.Time). An event without an
+/// expiration never expires.
+pub fn expired(evt: nostr.Event, now_secs: i64) -> bool {
+    let result: Option<nostr.Timestamp> = try { expiration(evt)? } catch {
+        _ => .None,
+    }
+    match result {
+        .Some(expires_at) => expires_at.secs <= now_secs,
+        .None => false,
+    }
+}
+
+/// Reports whether `evt` is an ephemeral stream wrap (21059)
+/// (Go: IsEphemeralWrap).
+pub fn is_ephemeral_wrap(evt: nostr.Event) -> bool {
+    evt.kind == concord.giftwrap.KindEphemeralWrap
 }

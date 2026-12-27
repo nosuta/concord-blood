@@ -1,3 +1,8 @@
 Package {
     name: "concord.ephemeral"
+    deps: [
+        Dep { name: "nostr", source: .Path { path: "../../../nostr-blood" }, allow_ffi: true },
+        Dep { name: "concord.wire", allow_ffi: true },
+        Dep { name: "concord.giftwrap", allow_ffi: true },
+    ]
 }

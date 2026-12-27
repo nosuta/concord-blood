@@ -1,9 +1,461 @@
-// Ordering (fracdex). Ported from ../concord-go/pkg/ordering/ in
-// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+// Ordering. Ported from ../concord-go/pkg/ordering/ordering.go, with
+// the fracdex algorithm (roci.dev/fracdex, KeyBetween/NKeysBetween)
+// ported inline below — Blood has no fracdex package, and the keys
+// must stay wire-compatible with the rocicorp algorithm.
+//
+// Client-side convention for a shared display order without
+// renumbering: a fractional index stored under a client-specific
+// custom key. No CORD defines ordering yet, so the key carries a
+// client prefix; an item that lacks the key falls back to Armada's
+// integer position and, failing that, a stable id.
+//
+// Wire-level and I/O-free: reads and writes the custom map an edition
+// already carries (here: Map<str, str> of raw JSON texts, matching
+// Go's map[string]json.RawMessage) and leaves publishing to callers.
 namespace concord.ordering
 
-pub fn scaffold_marker() -> str { "concord.ordering" }
+/// The custom field holding a fractional index. Client-specific
+/// (CORD-02 §6 permits prefixed keys) until a CORD standardizes it.
+pub const Key: str = "nosuta/order"
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.ordering"
+/// Companion to Key: the millisecond timestamp at which the order key
+/// was chosen, so two devices can resolve which edit is newer
+/// (last writer wins).
+pub const AtKey: str = "nosuta/order_at"
+
+/// Armada's integer channel-order field, read only for migration.
+/// This client never writes it.
+pub const LegacyKey: str = "armada.order"
+
+/// Bounds a peer-supplied key so a hostile value cannot bloat an
+/// edition; fracdex keys grow slowly, so this is generous.
+pub const MaxKeyLen: u64 = 256u64
+
+/// Invalid order key or range (Go: ErrInvalidKey, plus fracdex's
+/// wrapped range errors).
+@derive(Eq, Show)
+pub enum Error { InvalidKey }
+
+// ---- Key validation (Go: Valid) ----
+
+/// Reports whether `key` is bounded and plausibly well-formed: length
+/// and charset bounded, letter head required. A light check, enough
+/// to reject hostile input without duplicating fracdex's full
+/// integer-part validation.
+pub fn valid(key: str) -> bool {
+    if key.len() == 0u64 || key.len() > MaxKeyLen { return false }
+    let b: [u8] = key
+    let head = b[0u64]
+    let letter = (head >= 65u8 && head <= 90u8) || (head >= 97u8 && head <= 122u8)
+    if !letter { return false }
+    for c in b {
+        let digit = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !digit { return false }
+    }
+    true
+}
+
+// ---- fracdex port (priv) ----
+
+priv fn digit_index(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i64() + 10i64 }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8).to_i64() + 36i64 }
+    -1i64
+}
+
+priv fn digit_char(d: i64) -> u8 {
+    if d < 10i64 { return 48u8 + d.to_u8() }
+    if d < 36i64 { return 65u8 + (d - 10i64).to_u8() }
+    97u8 + (d - 36i64).to_u8()
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    let b: [u8] = s
+    b[i]
+}
+
+priv fn slice(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn smallest_int() -> str {
+    let s = "A"
+    for _ in 0..26u64 { s.push("0") }
+    s
+}
+
+priv fn get_int_len(head: u8) -> Option<u64> {
+    if head >= 97u8 && head <= 122u8 {
+        .Some((head - 97u8).to_u64() + 2u64)
+    } else if head >= 65u8 && head <= 90u8 {
+        .Some((90u8 - head).to_u64() + 2u64)
+    } else {
+        .None
+    }
+}
+
+priv fn get_int_part(key: str) -> Option<str> {
+    if key.len() == 0u64 { return .None }
+    let .Some(n) = get_int_len(byte_at(key, 0u64)) else { return .None }
+    if n > key.len() { return .None }
+    .Some(slice(key, 0u64, n))
+}
+
+priv fn validate_int(x: str) -> bool {
+    if x.len() == 0u64 { return false }
+    match get_int_len(byte_at(x, 0u64)) {
+        .Some(n) => n == x.len(),
+        .None => false,
+    }
+}
+
+priv fn validate_order_key(key: str) -> bool {
+    if key == smallest_int() { return false }
+    let .Some(ip) = get_int_part(key) else { return false }
+    let f = slice(key, ip.len(), key.len())
+    if f.len() > 0u64 && byte_at(f, f.len() - 1u64) == 48u8 { return false }
+    true
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn str_of(bytes: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in bytes { out.push_byte(c) }
+    bytes_to_owned_str(out)
+}
+
+priv fn drop_first(v: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 1u64
+    while i < v.len() {
+        out.push(v[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn with_head(head: u8, digs: Vec<u8>) -> str {
+    let out: Vec<u8> = [head]
+    for c in digs { out.push(c) }
+    str_of(out)
+}
+
+/// Go incrementInt returns ("", nil) on range overflow at head 'z';
+/// here None encodes that empty result (validation failure, merged
+/// into None, is unreachable for int parts from get_int_part).
+priv fn increment_int(x: str) -> Option<str> {
+    if !validate_int(x) { return .None }
+    let head = byte_at(x, 0u64)
+    let digs = bytes_of(slice(x, 1u64, x.len()))
+    let carry = true
+    let i = digs.len()
+    while carry && i > 0u64 {
+        i -= 1u64
+        let d = digit_index(digs[i]) + 1i64
+        if d == 62i64 {
+            digs[i] = 48u8
+        } else {
+            digs[i] = digit_char(d)
+            carry = false
+        }
+    }
+    if carry {
+        if head == 90u8 { return .Some("a0") }
+        if head == 122u8 { return .None }
+        let h = head + 1u8
+        if h > 97u8 {
+            digs.push(48u8)
+        } else {
+            digs = drop_first(digs)
+        }
+        return .Some(with_head(h, digs))
+    }
+    .Some(with_head(head, digs))
+}
+
+/// Go decrementInt returns ("", nil) on range underflow at head 'A';
+/// here None encodes that empty result (see increment_int).
+priv fn decrement_int(x: str) -> Option<str> {
+    if !validate_int(x) { return .None }
+    let head = byte_at(x, 0u64)
+    let digs = bytes_of(slice(x, 1u64, x.len()))
+    let borrow = true
+    let i = digs.len()
+    while borrow && i > 0u64 {
+        i -= 1u64
+        let d = digit_index(digs[i]) - 1i64
+        if d == -1i64 {
+            digs[i] = digit_char(61i64)
+        } else {
+            digs[i] = digit_char(d)
+            borrow = false
+        }
+    }
+    if borrow {
+        if head == 97u8 { return .Some("Zz") }
+        if head == 65u8 { return .None }
+        let h = head - 1u8
+        if h < 90u8 {
+            digs.push(digit_char(61i64))
+        } else {
+            digs = drop_first(digs)
+        }
+        return .Some(with_head(h, digs))
+    }
+    .Some(with_head(head, digs))
+}
+
+priv fn midpoint(a: str, b: str) -> str {
+    if b.len() > 0u64 {
+        // Remove the longest common prefix, padding `a` with '0's.
+        let i = 0u64
+        while i < b.len() {
+            let c = if i < a.len() { byte_at(a, i) } else { 48u8 }
+            if c != byte_at(b, i) { break }
+            i += 1u64
+        }
+        if i > 0u64 {
+            let head = slice(b, 0u64, i)
+            if i > a.len() {
+                let rest_a = ""
+                let rest_b = slice(b, i, b.len())
+                return "${head}${midpoint(rest_a, rest_b)}"
+            }
+            let rest_a = slice(a, i, a.len())
+            let rest_b = slice(b, i, b.len())
+            return "${head}${midpoint(rest_a, rest_b)}"
+        }
+    }
+    // First digits (or lack of digit) are different.
+    let digit_a: i64 = if a.len() == 0u64 { 0i64 } else { digit_index(byte_at(a, 0u64)) }
+    let digit_b: i64 = if b.len() == 0u64 { 62i64 } else { digit_index(byte_at(b, 0u64)) }
+    if digit_b - digit_a > 1i64 {
+        // Go: int(math.Round(0.5 * float64(digitA + digitB))); the
+        // integer form below matches for all nonnegative digit sums.
+        let mid = (digit_a + digit_b + 1i64) / 2i64
+        return str_of([digit_char(mid)])
+    }
+    // First digits are consecutive.
+    if b.len() > 1u64 { return slice(b, 0u64, 1u64) }
+    let sa = if a.len() > 0u64 { slice(a, 1u64, a.len()) } else { "".clone() }
+    let head = str_of([digit_char(digit_a)])
+    "${head}${midpoint(sa, "")}"
+}
+
+priv fn key_between(a: str, b: str) -> Option<str> {
+    if a.len() > 0u64 && !validate_order_key(a) { return .None }
+    if b.len() > 0u64 && !validate_order_key(b) { return .None }
+    if a.len() > 0u64 && b.len() > 0u64 && a >= b { return .None }
+
+    if a.len() == 0u64 {
+        if b.len() == 0u64 { return .Some("a0") }
+        let .Some(ib) = get_int_part(b) else { return .None }
+        let fb = slice(b, ib.len(), b.len())
+        if ib == smallest_int() { return .Some("${ib}${midpoint("", fb)}") }
+        if ib < b { return .Some(ib) }
+        let .Some(res) = decrement_int(ib) else { return .None }
+        if res.len() == 0u64 { return .None }
+        return .Some(res)
+    }
+
+    if b.len() == 0u64 {
+        let .Some(ia) = get_int_part(a) else { return .None }
+        let fa = slice(a, ia.len(), a.len())
+        let .Some(i) = increment_int(ia) else {
+            return .Some("${ia}${midpoint(fa, "")}")
+        }
+        return .Some(i)
+    }
+
+    let .Some(ia) = get_int_part(a) else { return .None }
+    let fa = slice(a, ia.len(), a.len())
+    let .Some(ib) = get_int_part(b) else { return .None }
+    let fb = slice(b, ib.len(), b.len())
+    if ia == ib { return .Some("${ia}${midpoint(fa, fb)}") }
+    let .Some(i) = increment_int(ia) else { return .None }
+    if i < b { return .Some(i) }
+    .Some("${ia}${midpoint(fa, "")}")
+}
+
+priv fn n_keys_between(a: str, b: str, n: u64) -> Option<Vec<str>> {
+    if n == 0u64 { return .Some([]) }
+    if n == 1u64 {
+        let .Some(c) = key_between(a, b) else { return .None }
+        return .Some([c])
+    }
+    if b.len() == 0u64 {
+        let .Some(first) = key_between(a, b) else { return .None }
+        let result: Vec<str> = []
+        let c = first
+        result.push(c.clone())
+        let i = 1u64
+        while i < n {
+            let .Some(next) = key_between(c, b) else { return .None }
+            c = next
+            result.push(c.clone())
+            i += 1u64
+        }
+        return .Some(result)
+    }
+    if a.len() == 0u64 {
+        let .Some(first) = key_between(a, b) else { return .None }
+        let result: Vec<str> = []
+        let c = first
+        result.push(c.clone())
+        let i = 1u64
+        while i < n {
+            let .Some(next) = key_between(a, c) else { return .None }
+            c = next
+            result.push(c.clone())
+            i += 1u64
+        }
+        // Reverse (Go: reverse(result)).
+        let lo = 0u64
+        let hi = result.len()
+        while lo + 1u64 < hi {
+            hi -= 1u64
+            let tmp = result[lo].clone()
+            result[lo] = result[hi].clone()
+            result[hi] = tmp
+            lo += 1u64
+        }
+        return .Some(result)
+    }
+    let mid = n / 2u64
+    let .Some(c) = key_between(a, b) else { return .None }
+    let result: Vec<str> = []
+    let .Some(left) = n_keys_between(a, c, mid) else { return .None }
+    for k in left { result.push(k.clone()) }
+    result.push(c.clone())
+    let .Some(right) = n_keys_between(c, b, n - mid - 1u64) else { return .None }
+    for k in right { result.push(k.clone()) }
+    .Some(result)
+}
+
+// ---- Public API (Go: Between, BetweenN, Get, Set, GetAt, SetAt, Newer,
+// ---- LegacyPosition, Item, Less) ----
+
+/// Returns a key that sorts lexicographically between `a` and `b`.
+/// Either endpoint may be empty for the smallest/largest position.
+pub fn between(a: str, b: str) -> str fails { Error } {
+    if (a.len() > 0u64 && !valid(a)) || (b.len() > 0u64 && !valid(b)) {
+        fail .InvalidKey
+    }
+    let .Some(key) = key_between(a, b) else { fail .InvalidKey }
+    key
+}
+
+/// Returns `n` keys sorting lexicographically between `a` and `b` and
+/// among themselves, spaced evenly so later insertions stay short.
+pub fn between_n(a: str, b: str, n: u64) -> Vec<str> fails { Error } {
+    if (a.len() > 0u64 && !valid(a)) || (b.len() > 0u64 && !valid(b)) {
+        fail .InvalidKey
+    }
+    let .Some(keys) = n_keys_between(a, b, n) else { fail .InvalidKey }
+    keys
+}
+
+priv fn json_quote(s: str) -> str {
+    // Valid keys are base62-safe, so Go's json.Marshal output is a
+    // plain quoted string; invalid keys never reach Set.
+    "\"${s}\""
+}
+
+/// Returns the fractional index stored in a custom map, if present
+/// and valid. Raw values are JSON texts (Go: map[string]json.RawMessage).
+pub fn get(custom: Map<str, str>) -> Option<str> {
+    let .Some(raw) = custom.get_view(Key) else { return .None }
+    let decoded: Option<str> = try { .Some(std.json.decode<str>(raw)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match decoded {
+        .Some(key) => if valid(key) { .Some(key.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Stores a fractional index in a custom map and returns the updated
+/// map (Go: Set; the returned map is authoritative).
+pub fn set(custom: Map<str, str>, key: str) -> Map<str, str> fails { Error } {
+    if !valid(key) { fail .InvalidKey }
+    let out = custom.clone()
+    out.insert(Key.clone(), json_quote(key))
+    out
+}
+
+/// Returns the millisecond timestamp stored alongside an order key,
+/// if present. A missing or malformed timestamp reports None;
+/// callers treat that as "unknown age" and fall back to a
+/// deterministic tiebreak.
+pub fn get_at(custom: Map<str, str>) -> Option<i64> {
+    let .Some(raw) = custom.get_view(AtKey) else { return .None }
+    try { .Some(std.json.decode<i64>(raw)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Stores the millisecond timestamp of an order edit and returns the
+/// updated map.
+pub fn set_at(custom: Map<str, str>, at: i64) -> Map<str, str> {
+    let out = custom.clone()
+    out.insert(AtKey.clone(), "${at}")
+    out
+}
+
+/// Reports whether a remote order edit (timestamp `remoteAt`) should
+/// replace the local one (`localAt`; `hasLocal` false when the local
+/// has no order). Only a strictly higher timestamp wins.
+pub fn newer(remote_at: i64, local_at: i64, has_local: bool) -> bool {
+    if !has_local { return true }
+    remote_at > local_at
+}
+
+/// Reads Armada's integer position from a custom map.
+pub fn legacy_position(custom: Map<str, str>) -> Option<i64> {
+    let .Some(raw) = custom.get_view(LegacyKey) else { return .None }
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    try { cur.opt_i64("position")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// One element to order: its fractional key (if any), Armada's legacy
+/// integer position (if any), its name (CORD-03 §2 final tiebreak
+/// before id, UTF-8 byte order), and a stable unique id.
+pub struct Item {
+    pub key: str,
+    pub has_key: bool,
+    pub pos: i64,
+    pub has_pos: bool,
+    pub name: str,
+    pub id: str,
+}
+
+/// Orders items by the shared convention: items carrying a fractional
+/// key sort before key-less ones, keyed items compare by key,
+/// key-less items by legacy position, and any remaining tie by name,
+/// then id.
+pub fn less(a: Item, b: Item) -> bool {
+    if a.has_key && b.has_key {
+        if a.key != b.key { return a.key < b.key }
+    } else if a.has_key != b.has_key {
+        return a.has_key
+    } else {
+        if a.has_pos != b.has_pos { return a.has_pos }
+        if a.has_pos && a.pos != b.pos { return a.pos < b.pos }
+    }
+    if a.name != b.name { return a.name < b.name }
+    a.id < b.id
+}
+
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of())
+    }
 }

@@ -1,9 +1,232 @@
-// DM flows. Ported from ../concord-go/pkg/dm/ in Phase 2
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+// DM. Ported from ../concord-go/pkg/dm/dm.go.
+//
+// NIP-17 private direct messages: the account-level messaging plane
+// that sits outside Concord's community scope. A direct message is
+// an unsigned kind-14 rumor sealed (kind 13) and gift-wrapped
+// (kind 1059) with NIP-44, once for the recipient and once as a copy
+// for the sender's own other devices.
+//
+// Pure: never performs I/O. Go injects a nostr.Keyer; Blood passes
+// nostr.KeySigner's operations (public_key/encrypt/decrypt/
+// sign_event) directly. The NIP-59 gift-wrap/unwrap below is ported
+// inline from ../nostr/nip59/nip59.go because nostr-blood has no
+// nip59 package yet; when it grows one, this package should
+// delegate to it.
 namespace concord.dm
 
-pub fn scaffold_marker() -> str { "concord.dm" }
+/// The outer NIP-17 gift wrap kind (also NIP-59).
+pub const KindGiftWrap: nostr.Kind = nostr.KindGiftWrap
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.dm"
+/// The NIP-17 rumor kind.
+pub const KindDirectMessage: nostr.Kind = nostr.KindDirectMessage
+
+/// The NIP-17 DM relay list kind (the account advertises where it
+/// wants to receive direct messages).
+pub const KindDMRelayList: nostr.Kind = nostr.KindDMRelayList
+
+/// Securely-random jitter for seal/wrap timestamps, as in Go's
+/// nip59 GiftWrap: now minus up to 600 random minutes.
+priv fn jittered_now() -> nostr.Timestamp needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let now = nostr.Timestamp.now()
+    let bytes = std.sys.Random.bytes(2u64)?
+    let minutes = (bytes[0u64].to_u64() * 256u64 + bytes[1u64].to_u64()) % 600u64
+    let offset_secs = (minutes * 60u64).to_i64()
+    nostr.Timestamp { secs: now.secs - offset_secs }
+}
+
+/// DM rejections (Go: ErrNotGiftWrap, ErrNotDirectMessage,
+/// ErrNoRecipient, ErrBadRumorID, plus the wrap-signature and
+/// unwrap failures Go returns as formatted errors).
+@derive(Eq, Show)
+pub enum Error {
+    NotGiftWrap,
+    NotDirectMessage,
+    NoRecipient,
+    BadRumorID,
+    InvalidWrapSignature,
+    InvalidWrap,
+}
+
+/// One opened direct message. Peer is not stored: callers derive it
+/// from the account's point of view with `peer`, because a
+/// self-copied outgoing message has author == account.
+@derive(Eq)
+pub struct Message {
+    /// The rumor id (stable across the sender's copy and the
+    /// recipient's).
+    pub id: nostr.ID,
+    /// The outer gift-wrap event id, for deduplication by transport.
+    pub wrap_id: nostr.ID,
+    /// The real sender (the seal's author).
+    pub author: nostr.PubKey,
+    /// The p-tagged recipient from the rumor.
+    pub recipient: nostr.PubKey,
+    /// The plaintext message body.
+    pub content: str,
+    /// The millisecond send time carried by the rumor.
+    pub at: concord.wire.Millis,
+}
+
+/// The conversation partner from `account`'s point of view: the
+/// recipient of an outgoing (self-copied) message, or the author of
+/// an incoming one (Go: Message.Peer).
+pub fn Message.peer(m: Message, account: nostr.PubKey) -> nostr.PubKey {
+    if m.author == account { m.recipient } else { m.author }
+}
+
+/// Reports whether the message was sent by `account`
+/// (Go: Message.Outgoing).
+pub fn Message.outgoing(m: Message, account: nostr.PubKey) -> bool {
+    m.author == account
+}
+
+/// NIP-59 gift wrap (Go ../nostr/nip59 GiftWrap): seal the rumor to
+/// `recipient` under the signer's key, then wrap under an ephemeral
+/// nonce key. The signer's encrypt/sign operations stand in for
+/// Go's injected closures.
+priv fn gift_wrap(rumor: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let r = rumor.clone()
+    r.sig = nostr.ZeroSig
+    let rumor_ciphertext = signer.encrypt(r.to_json(), recipient)?
+    let seal = nostr.Event.new()
+    seal.kind = nostr.KindSeal
+    seal.content = rumor_ciphertext
+    seal.created_at = jittered_now()?
+    seal.tags = nostr.Tags { items: [] }
+    signer.sign_event(mut seal)?
+    let nonce_key = nostr.SecretKey.generate()?
+    let conv = nostr.nip44.generate_conversation_key(recipient, nonce_key)?
+    let seal_ciphertext = nostr.nip44.encrypt(seal.to_json(), conv, .None)?
+    let gw = nostr.Event.new()
+    gw.kind = KindGiftWrap
+    gw.content = seal_ciphertext
+    gw.created_at = jittered_now()?
+    gw.tags = nostr.Tags { items: [nostr.Tag { items: ["p", recipient.hex()] }] }
+    gw.sign(nonce_key)?
+    gw
+}
+
+/// Builds the NIP-17 covers for one direct message: `to_self` is the
+/// copy for the sender's own relays (multi-device), `to_peer` the
+/// copy for the recipient. Both wrap the same unsigned kind-14
+/// rumor, so opening either yields the same ID and timestamp
+/// (Go: Seal, minus the context).
+pub fn seal(signer: nostr.KeySigner, recipient: nostr.PubKey, content: str, at: concord.wire.Millis) -> (Message, nostr.Event, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if recipient == nostr.ZeroPK { fail .NoRecipient }
+    concord.wire.check_plaintext(content.len())?
+    let author = signer.public_key()
+    let rumor = nostr.Event.new()
+    rumor.kind = KindDirectMessage
+    rumor.pubkey = author
+    rumor.content = content.clone()
+    rumor.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    rumor.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["p", recipient.hex()] },
+        concord.wire.ms(at),
+    ] }
+    rumor.id = rumor.get_id()
+    let rumor_json = rumor.to_json()
+    concord.wire.check_plaintext(rumor_json.len())?
+
+    let to_self = gift_wrap(rumor, author, signer)?
+    let to_peer = gift_wrap(rumor, recipient, signer)?
+    let self_json = to_self.to_json()
+    let self_bytes: [u8] = self_json
+    concord.wire.check_event_size(self_bytes)?
+    let peer_json = to_peer.to_json()
+    let peer_bytes: [u8] = peer_json
+    concord.wire.check_event_size(peer_bytes)?
+
+    let msg = Message {
+        id: rumor.id,
+        wrap_id: nostr.ZeroID,
+        author: author,
+        recipient: recipient,
+        content: content.clone(),
+        at: at,
+    }
+    (msg, to_self, to_peer)
+}
+
+priv fn addressed_to(wrap: nostr.Event, account: nostr.PubKey) -> bool {
+    for tag in wrap.tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == "p" && tag.items[1u64] == account.hex() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recipient_of(rumor: nostr.Event) -> nostr.PubKey needs { nostr.Shim } fails { Error } {
+    for tag in rumor.tags.items {
+        if tag.items.len() < 2u64 || tag.items[0u64] != "p" { continue }
+        let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(tag.items[1].clone())?) } catch {
+            _ => .None,
+        }
+        match pk_opt {
+            .Some(pk) => if pk != nostr.ZeroPK { return pk },
+            .None => {}
+        }
+    }
+    fail .NoRecipient
+}
+
+/// Verifies and decrypts a received gift wrap addressed to
+/// `account`. Rejects anything that is not a kind-1059 event
+/// p-tagged to account, a wrap or seal with an invalid signature,
+/// or a rumor whose id does not match its content (Go: Open, minus
+/// the context; the inline NIP-59 unwrap mirrors GiftUnwrap).
+pub fn open(wrap: nostr.Event, account: nostr.PubKey, signer: nostr.KeySigner) -> Message needs { nostr.Shim } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    if wrap.kind != KindGiftWrap { fail .NotGiftWrap }
+    if !wrap.verify_id_and_signature() { fail .InvalidWrapSignature }
+    if !addressed_to(wrap, account) { fail .NotGiftWrap }
+
+    let seal_json = signer.decrypt(wrap.content, wrap.pubkey)?
+    let seal: nostr.Event = try { nostr.Event.from_json(seal_json)? } catch {
+        _ => fail .InvalidWrap,
+    }
+    if !seal.verify_signature() { fail .InvalidWrap }
+    let rumor_json = signer.decrypt(seal.content, seal.pubkey)?
+    let rumor: nostr.Event = try { nostr.Event.from_json(rumor_json)? } catch {
+        _ => fail .InvalidWrap,
+    }
+    let rumor_owned = rumor.clone()
+    rumor_owned.pubkey = seal.pubkey
+    rumor_owned.id = rumor_owned.get_id()
+
+    if rumor_owned.kind != KindDirectMessage { fail .NotDirectMessage }
+    if rumor_owned.id != rumor_owned.get_id() { fail .BadRumorID }
+    let recipient = recipient_of(rumor_owned)?
+    let at = concord.wire.parse_ms(rumor_owned)?
+    Message {
+        id: rumor_owned.id,
+        wrap_id: wrap.id,
+        author: rumor_owned.pubkey,
+        recipient: recipient,
+        content: rumor_owned.content.clone(),
+        at: at,
+    }
+}
+
+/// Parses a kind-10050 DM relay list event, returning its relay
+/// tags in order, deduplicated, capped at 3 (NIP-17's guidance,
+/// bounding a subscription fan-out driven by a peer's event). Does
+/// not verify the event: the caller checks author and signature
+/// (Go: Relays).
+pub fn relays(evt: nostr.Event) -> Vec<str> {
+    let out: Vec<str> = []
+    if evt.kind != KindDMRelayList { return out }
+    for tag in evt.tags.items {
+        if tag.items.len() < 2u64 || tag.items[0u64] != "relay" { continue }
+        let url = tag.items[1].clone()
+        if url.len() == 0u64 { continue }
+        let seen = false
+        for existing in out {
+            if existing == url { seen = true }
+        }
+        if seen { continue }
+        out.push(url)
+        if out.len() >= 3u64 { break }
+    }
+    out
 }

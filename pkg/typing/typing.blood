@@ -1,9 +1,125 @@
-// Typing indicators. Ported from ../concord-go/pkg/typing/ in
-// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+// Typing. Ported from ../concord-go/pkg/typing/typing.go.
+//
+// Concord channel typing indicators (CORD-02 Appendix B): a
+// kind-23311 rumor with empty content and the channel/epoch/ms
+// binding tags, sealed with the channel's stream key and published
+// as an ephemeral wrap (kind 21059). Relays never store any layer,
+// so the event's mere existence is the signal and it lives only as
+// long as Window.
+//
+// Pure and I/O-free: builds and validates rumors, leaving sealing,
+// wrapping, and folding to callers. Go time.Duration / time.Time
+// appear here as i64 nanoseconds / unix milliseconds.
 namespace concord.typing
 
-pub fn scaffold_marker() -> str { "concord.typing" }
+/// The ephemeral Chat Plane typing rumor kind (CORD-02 Appendix B).
+pub const KindTyping: nostr.Kind = nostr.Kind { v: 23311u16 }
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.typing"
+/// How long a typing signal is considered live, in nanoseconds
+/// (Go: Window = 8 * time.Second). A receiver shows the indicator
+/// for at most this long after the signal's send time.
+pub const Window: i64 = 8000000000i64
+
+/// Minimum gap between published signals, in nanoseconds
+/// (Go: Throttle = 4 * time.Second); one every 4s keeps an 8s
+/// window alive.
+pub const Throttle: i64 = 4000000000i64
+
+/// Malformed typing indicator (Go: ErrTyping).
+@derive(Eq, Show)
+pub enum Error { Malformed }
+
+/// One parsed typing announcement, bound to the Channel whose key
+/// opened its wrap.
+@derive(Eq)
+pub struct Indicator {
+    pub channel: nostr.ID,
+    pub epoch: u64,
+    pub author: nostr.PubKey,
+    pub at: concord.wire.Millis,
+    /// At + Window, in unix milliseconds: the instant the indicator
+    /// stops being live.
+    pub until: concord.wire.Millis,
+}
+
+/// Builds the unsigned typing rumor for a Channel. The content is
+/// empty on purpose (the event's existence is the signal) and it
+/// carries no NIP-40 expiration; the caller seals it and publishes
+/// it as an ephemeral wrap (Go: Rumor).
+pub fn rumor(author: nostr.PubKey, channel_id: nostr.ID, epoch: u64, at: concord.wire.Millis) -> nostr.Event fails { Error } {
+    if at.v < 0i64 { fail .Malformed }
+    let evt = nostr.Event.new()
+    evt.kind = KindTyping
+    evt.pubkey = author
+    evt.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    evt.content = "".clone()
+    evt.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["channel", channel_id.hex()] },
+        nostr.Tag { items: ["epoch", concord.wire.tag_number(epoch)] },
+        concord.wire.ms(at),
+    ] }
+    evt.id = evt.get_id()
+    evt
+}
+
+/// Validates and decodes a typing rumor. Enforces the empty content,
+/// the channel/epoch/ms binding tags, and that the send time is
+/// within Window of `now_ms` (either side, bounding a hostile
+/// far-future `ms`). The caller must still confirm the returned
+/// Channel/Epoch match the channel whose key opened the wrap
+/// (CORD-03 §3) (Go: Parse; now is unix milliseconds).
+pub fn parse(rumor: nostr.Event, now_ms: i64) -> Indicator fails { Error } {
+    if rumor.kind != KindTyping || rumor.content != "" {
+        fail .Malformed
+    }
+    let channel: Option<nostr.ID> = .None
+    let epoch: Option<u64> = .None
+    let seen_ms = false
+    for tag in rumor.tags.items {
+        if tag.items.len() < 2u64 { fail .Malformed }
+        match tag.items[0].clone() {
+            "channel" => {
+                if channel is .Some(_) { fail .Malformed }
+                let decoded: nostr.ID = try { nostr.ID.from_hex(tag.items[1].clone())? } catch {
+                    _ => fail .Malformed,
+                }
+                channel = .Some(decoded)
+            }
+            "epoch" => {
+                if epoch is .Some(_) { fail .Malformed }
+                let n: u64 = try { concord.wire.parse_tag_number(tag.items[1].clone())? } catch {
+                    _ => fail .Malformed,
+                }
+                epoch = .Some(n)
+            }
+            "ms" => {
+                if seen_ms { fail .Malformed }
+                seen_ms = true
+            }
+            _ => {}
+        }
+    }
+    let .Some(channel_id) = channel else { fail .Malformed }
+    let .Some(epoch_v) = epoch else { fail .Malformed }
+    if !seen_ms { fail .Malformed }
+    let at: concord.wire.Millis = try { concord.wire.parse_ms(rumor)? } catch {
+        _ => fail .Malformed,
+    }
+    let window_ms = Window / 1000000i64
+    if at.v < now_ms - window_ms || at.v > now_ms + window_ms {
+        fail .Malformed
+    }
+    Indicator {
+        channel: channel_id,
+        epoch: epoch_v,
+        author: rumor.pubkey,
+        at: at,
+        until: concord.wire.Millis { v: at.v + window_ms },
+    }
+}
+
+/// Returns the NIP-40 deadline for the outer ephemeral wrap of an
+/// indicator created at `at` (Go: ExpiryFor).
+pub fn expiry_for(at: concord.wire.Millis) -> nostr.Timestamp fails { concord.ephemeral.Error } {
+    concord.ephemeral.expiry(nostr.Timestamp { secs: at.v / 1000i64 }, Window)?
 }

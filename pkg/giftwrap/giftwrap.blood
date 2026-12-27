@@ -1,9 +1,290 @@
-// Giftwrap seal/open. Ported from ../concord-go/pkg/giftwrap/ in
-// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+// Giftwrap. Ported from ../concord-go/pkg/giftwrap/ (giftwrap.go +
+// view.go).
+//
+// CORD-01 stream wraps on top of NIP-44. NIP-59 uses ephemeral
+// authors and fixed p tags; streams reverse this: fixed author (the
+// stream group key), ephemeral p tag. The wrap is NIP-44-encrypted
+// under the stream conversation key, never the p-tagged key. Seals
+// are kind 20013 (encrypted) or 20014 (plaintext).
 namespace concord.giftwrap
 
-pub fn scaffold_marker() -> str { "concord.giftwrap" }
+/// The durable stream wrap kind, shared with NIP-59 (1059).
+pub const KindStreamWrap: nostr.Kind = nostr.KindGiftWrap
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.giftwrap"
+/// The ephemeral stream wrap kind (relays MUST NOT store).
+pub const KindEphemeralWrap: nostr.Kind = nostr.Kind { v: 21059u16 }
+
+/// The encrypted seal kind (Chat, Guestbook, rekey planes).
+pub const KindSealEncrypted: nostr.Kind = nostr.Kind { v: 20013u16 }
+
+/// The plaintext seal kind (Control Plane ONLY).
+pub const KindSealPlaintext: nostr.Kind = nostr.Kind { v: 20014u16 }
+
+/// Wrap/seal rejection reasons. Go keeps the first two as sentinel
+/// errors compared with errors.Is; the rest cover Go's formatted
+/// errors. Wire and NIP-44 failures propagate in their own types.
+@derive(Eq, Show)
+pub enum Error {
+    WrongSealKind,
+    NotStreamWrap,
+    InvalidSigningKey,
+    InvalidExpiration,
+    InvalidWrap,
+    InvalidSeal,
+    InvalidRumor,
+}
+
+/// The stream signing key subset this package needs, so it does not
+/// import ckdf (the caller converts; Go: ckGroup via GroupAdapter).
+pub struct Group {
+    pub public_key: nostr.PubKey,
+    pub secret_key: nostr.SecretKey,
+    pub conv_key: [u8; 32],
+}
+
+/// Converts a ckdf.GroupKey-shaped value into the wrapper input
+/// (Go: GroupAdapter).
+pub fn group_adapter(public_key: nostr.PubKey, move secret_key: nostr.SecretKey, conv_key: [u8; 32]) -> Group {
+    Group { public_key: public_key, secret_key: secret_key, conv_key: conv_key }
+}
+
+/// A stream READ view (CORD-01): the address to verify by and the
+/// conversation key that opens the wraps — no signing secret needed
+/// (Go: ReadView).
+pub struct ReadView {
+    pub address: nostr.PubKey,
+    pub conv_key: [u8; 32],
+}
+
+/// Mints the random ephemeral p-tag keypair. A client MAY retain it
+/// to best-effort NIP-09-scrub the wrap later (Go: EphemeralPubKey).
+pub fn ephemeral_pubkey() -> (nostr.SecretKey, nostr.PubKey) needs { nostr.Shim, std.sys.Random } fails { std.os.Errno } {
+    let sk = nostr.SecretKey.generate()?
+    let pk = sk.public_key()
+    (sk, pk)
+}
+
+/// Returns the seal's content for a rumor: NIP-44 ciphertext under
+/// the stream conversation key (encrypted form) or the rumor's
+/// serialized JSON string verbatim (plaintext form) (Go: SealContent).
+pub fn seal_content(seal_kind: nostr.Kind, rumor: nostr.Event, conv_key: [u8; 32]) -> str needs { std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let r = rumor.clone()
+    r.sig = nostr.ZeroSig
+    r.id = r.get_id()
+    let plain = r.to_json()
+    concord.wire.check_plaintext(plain.len())?
+    if seal_kind == KindSealEncrypted {
+        nostr.nip44.encrypt(plain, conv_key, .None)?
+    } else if seal_kind == KindSealPlaintext {
+        plain
+    } else {
+        fail .WrongSealKind
+    }
+}
+
+priv fn unsigned_seal(seal_kind: nostr.Kind, rumor: nostr.Event, conv_key: [u8; 32]) -> nostr.Event needs { std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let content = seal_content(seal_kind, rumor, conv_key)?
+    let seal = nostr.Event.new()
+    seal.kind = seal_kind
+    seal.pubkey = rumor.pubkey
+    seal.content = content
+    seal.created_at = rumor.created_at
+    seal.tags = nostr.Tags { items: [] }
+    seal
+}
+
+/// Signs the seal event (seal is (kind, content, created_at =
+/// rumor.created_at) signed by the author's real key) (Go: BuildSeal).
+pub fn build_seal(seal_kind: nostr.Kind, rumor: nostr.Event, author_key: nostr.SecretKey, conv_key: [u8; 32]) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if !author_key.is_valid() || rumor.pubkey != author_key.public_key() {
+        fail .InvalidSigningKey
+    }
+    let seal = unsigned_seal(seal_kind, rumor, conv_key)?
+    seal.sign(author_key)?
+    seal
+}
+
+/// BuildSeal for a caller that holds an in-memory signer (Go:
+/// BuildSealSigner; Blood's nostr.KeySigner stands in for Go's
+/// nostr.Signer interface — external NIP-07/bunker signers are a
+/// client-phase concern).
+pub fn build_seal_signer(seal_kind: nostr.Kind, rumor: nostr.Event, signer: nostr.KeySigner, conv_key: [u8; 32]) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if rumor.pubkey != signer.public_key() {
+        fail .InvalidSigningKey
+    }
+    let seal = unsigned_seal(seal_kind, rumor, conv_key)?
+    signer.sign_event(mut seal)?
+    seal
+}
+
+priv fn validate_wrap_tags(tags: nostr.Tags) -> () fails { Error } {
+    let seen_recipient = false
+    let seen_expiration = false
+    for tag in tags.items {
+        if tag.items.len() != 2u64 { fail .NotStreamWrap }
+        match tag.items[0].clone() {
+            "p" => {
+                let value: str = try { concord.wire.normalize_hex(tag.items[1].clone())? } catch {
+                    _ => fail .NotStreamWrap,
+                }
+                if seen_recipient || value != tag.items[1] { fail .NotStreamWrap }
+                seen_recipient = true
+            }
+            "expiration" => {
+                let _: u64 = try { concord.wire.parse_tag_number(tag.items[1].clone())? } catch {
+                    _ => fail .NotStreamWrap,
+                }
+                if seen_expiration { fail .NotStreamWrap }
+                seen_expiration = true
+            }
+            _ => fail .NotStreamWrap,
+        }
+    }
+    if !seen_recipient { fail .NotStreamWrap }
+}
+
+/// Wraps a signed seal into the outer durable stream event: content =
+/// NIP-44 under the stream conversation key, signed by the group
+/// key, one random ephemeral p tag. `extra_tags` ride the outer wrap
+/// (the chat plane mirrors NIP-40 expiration there; every other
+/// plane passes none) (Go: WrapSeal).
+pub fn wrap_seal(seal: nostr.Event, group: Group, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    wrap_seal_kind(KindStreamWrap, seal, group, extra_tags)?
+}
+
+/// Wraps a seal as an ephemeral stream event (kind 21059) carrying a
+/// NIP-40 expiration, so relays MUST NOT store it and receivers drop
+/// it once the deadline passes (CORD-08) (Go: WrapEphemeral).
+pub fn wrap_ephemeral(seal: nostr.Event, group: Group, expires_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if expires_at.secs <= 0i64 { fail .InvalidExpiration }
+    let extra = nostr.Tags { items: [nostr.Tag { items: ["expiration", concord.wire.tag_number(expires_at.secs.to_u64())] }] }
+    wrap_seal_kind(KindEphemeralWrap, seal, group, extra)?
+}
+
+/// Re-wraps an already-verified PLAINTEXT seal into another stream
+/// (a compaction carrying a signed edition into a new epoch). The
+/// seal event is carried whole; its content string holds the rumor
+/// bytes verbatim, so the rumor id and the author's signature
+/// survive (Go: RewrapPlaintext).
+pub fn rewrap_plaintext(seal: nostr.Event, to_group: Group) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if seal.kind != KindSealPlaintext { fail .WrongSealKind }
+    wrap_seal(seal, to_group, nostr.Tags { items: [] })?
+}
+
+/// Wraps a signed seal under an explicit outer kind. Only the durable
+/// stream wrap (1059) and the ephemeral wrap (21059) are valid
+/// (Go: WrapSealKind).
+pub fn wrap_seal_kind(kind: nostr.Kind, seal: nostr.Event, group: Group, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if kind != KindStreamWrap && kind != KindEphemeralWrap {
+        fail .NotStreamWrap
+    }
+    if !group.secret_key.is_valid() || group.secret_key.public_key() != group.public_key {
+        fail .InvalidSigningKey
+    }
+    let _rumor = open_seal(seal, group.conv_key, true)?
+    let plain = seal.to_json()
+    concord.wire.check_plaintext(plain.len())?
+    let ciphertext = nostr.nip44.encrypt(plain, group.conv_key, .None)?
+    let (eph_sk, eph_pk) = ephemeral_pubkey()?
+    let wrap = nostr.Event.new()
+    wrap.kind = kind
+    wrap.pubkey = group.public_key
+    wrap.content = ciphertext
+    wrap.created_at = seal.created_at
+    let tags: Vec<nostr.Tag> = [nostr.Tag { items: ["p", eph_pk.hex()] }]
+    for tag in extra_tags.items { tags.push(tag.clone()) }
+    wrap.tags = nostr.Tags { items: tags }
+    validate_wrap_tags(wrap.tags)?
+    wrap.sign(group.secret_key)?
+    let encoded = wrap.to_json()
+    let encoded_bytes: [u8] = encoded
+    concord.wire.check_event_size(encoded_bytes)?
+    wrap
+}
+
+/// Opens and fully verifies a stream wrap against the plane's group
+/// key view (Go: OpenWrap).
+pub fn open_wrap(wrap: nostr.Event, view: ReadView) -> nostr.Event needs { nostr.Shim } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    let (seal, _rumor) = open_wrap_inner(wrap, view, true)?
+    seal
+}
+
+/// Opens a wrap once and returns both the seal and the rumor it
+/// carries (Go: OpenWrapAndRumor).
+pub fn open_wrap_and_rumor(wrap: nostr.Event, view: ReadView) -> (nostr.Event, nostr.Event) needs { nostr.Shim } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    open_wrap_inner(wrap, view, true)?
+}
+
+/// OpenWrapAndRumor for a wrap read back from the local store, where
+/// it was verified when written: Schnorr checks are skipped, the
+/// structural checks (kind, tags, address, seal and rumor identity)
+/// are still applied (Go: OpenStoredWrap).
+pub fn open_stored_wrap(wrap: nostr.Event, view: ReadView) -> (nostr.Event, nostr.Event) needs { nostr.Shim } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    open_wrap_inner(wrap, view, false)?
+}
+
+priv fn open_wrap_inner(wrap: nostr.Event, view: ReadView, verify: bool) -> (nostr.Event, nostr.Event) needs { nostr.Shim } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    if wrap.kind != KindStreamWrap && wrap.kind != KindEphemeralWrap {
+        fail .NotStreamWrap
+    }
+    if verify {
+        let encoded = wrap.to_json()
+        let encoded_bytes: [u8] = encoded
+        concord.wire.check_event_size(encoded_bytes)?
+    }
+    validate_wrap_tags(wrap.tags)?
+    if wrap.pubkey != view.address {
+        fail .InvalidWrap
+    }
+    if verify && !wrap.verify_id_and_signature() {
+        fail .InvalidWrap
+    }
+    let plain: str = try { nostr.nip44.decrypt(wrap.content, view.conv_key)? } catch {
+        _ => fail .InvalidWrap,
+    }
+    concord.wire.check_plaintext(plain.len())?
+    let seal: nostr.Event = try { nostr.Event.from_json(plain)? } catch {
+        _ => fail .InvalidWrap,
+    }
+    if seal.kind != KindSealEncrypted && seal.kind != KindSealPlaintext {
+        fail .WrongSealKind
+    }
+    // The wrap timestamp is deliberately free to differ from the
+    // seal's: CORD-06 compaction re-wraps a signed seal into a new
+    // epoch (see Go openWrap).
+    let rumor = open_seal(seal, view.conv_key, verify)?
+    (seal, rumor)
+}
+
+/// Opens a seal's rumor (Go: OpenRumor, verified mode).
+pub fn open_rumor(seal: nostr.Event, conv_key: [u8; 32]) -> nostr.Event needs { nostr.Shim } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    open_seal(seal, conv_key, true)?
+}
+
+priv fn open_seal(seal: nostr.Event, conv_key: [u8; 32], verify: bool) -> nostr.Event needs { nostr.Shim } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    if seal.kind != KindSealEncrypted && seal.kind != KindSealPlaintext {
+        fail .WrongSealKind
+    }
+    if seal.tags.items.len() != 0u64 || (verify && !seal.verify_id_and_signature()) {
+        fail .InvalidSeal
+    }
+    let plain: str = if seal.kind == KindSealEncrypted {
+        try { nostr.nip44.decrypt(seal.content, conv_key)? } catch {
+            _ => fail .InvalidSeal,
+        }
+    } else {
+        seal.content.clone()
+    }
+    concord.wire.check_plaintext(plain.len())?
+    let rumor: nostr.Event = try { nostr.Event.from_json(plain)? } catch {
+        _ => fail .InvalidRumor,
+    }
+    if rumor.pubkey != seal.pubkey || rumor.created_at != seal.created_at || rumor.sig != nostr.ZeroSig {
+        fail .InvalidRumor
+    }
+    if verify && !rumor.check_id() {
+        fail .InvalidRumor
+    }
+    let _ms = concord.wire.parse_ms(rumor)?
+    rumor
 }

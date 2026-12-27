@@ -1,0 +1,163 @@
+// Ported from ../concord-go/pkg/ordering/ordering_test.go, plus the
+// fracdex reference vectors (roci.dev/fracdex fracdex_test.go) for the
+// inline algorithm port, exercised through the public concord API.
+namespace concord.ordering
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn raw_map(key: str, raw: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert(key.clone(), raw.clone())
+    m
+}
+
+priv fn joined(keys: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for k in keys {
+        if first {
+            first = false
+        } else {
+            out.push(" ")
+        }
+        out.push(k)
+    }
+    out
+}
+
+test "between reference vectors" {
+    assert between("", "")? == "a0"
+    assert between("a0", "")? == "a1"
+    assert between("a1", "")? == "a2"
+    assert between("", "a0")? == "Zz"
+    assert between("a1", "a2")? == "a1V"
+
+    let reversed: bool = try { between("a2", "a1")?; false } catch { Error.InvalidKey => true }
+    assert reversed
+    let invalid: bool = try { between("0bad", "")?; false } catch { Error.InvalidKey => true }
+    assert invalid
+}
+
+test "fracdex key-between vectors" {
+    assert between("", "")? == "a0"
+    assert between("", "a0")? == "Zz"
+    assert between("", "Zz")? == "Zy"
+    assert between("a0", "")? == "a1"
+    assert between("a1", "")? == "a2"
+    assert between("a0", "a1")? == "a0V"
+    assert between("a1", "a2")? == "a1V"
+    assert between("a0V", "a1")? == "a0l"
+    assert between("Zz", "a0")? == "ZzV"
+    assert between("Zz", "a1")? == "a0"
+    assert between("", "Y00")? == "Xzzz"
+    assert between("bzz", "")? == "c000"
+    assert between("a0", "a0V")? == "a0G"
+    assert between("a0", "a0G")? == "a08"
+    assert between("b125", "b129")? == "b127"
+    assert between("a0", "a1V")? == "a1"
+    assert between("Zz", "a01")? == "a0"
+    assert between("", "a0V")? == "a0"
+    assert between("", "b999")? == "b99"
+    assert between("aV", "aV0V")? == "aV0G"
+
+    let smallest = "A${repeated("0", 26u64)}"
+    assert between("", "${smallest}1")? == "${smallest}0V"
+    let smallest_rejected: bool = try { between("", smallest)?; false } catch { Error.InvalidKey => true }
+    assert smallest_rejected
+
+    assert between("${repeated("z", 26u64)}y", "")? == repeated("z", 27u64)
+    assert between(repeated("z", 27u64), "")? == "${repeated("z", 27u64)}V"
+
+    let trailing_zero: bool = try { between("a00", "")?; false } catch { Error.InvalidKey => true }
+    assert trailing_zero
+    let trailing_zero2: bool = try { between("a00", "a1")?; false } catch { Error.InvalidKey => true }
+    assert trailing_zero2
+}
+
+test "fracdex n-keys vectors" {
+    assert joined(between_n("", "", 5u64)?) == "a0 a1 a2 a3 a4"
+    assert joined(between_n("a4", "", 10u64)?) == "a5 a6 a7 a8 a9 aA aB aC aD aE"
+    assert joined(between_n("", "a0", 5u64)?) == "Zv Zw Zx Zy Zz"
+    assert joined(between_n("a0", "a2", 20u64)?) == "a04 a08 a0G a0K a0O a0V a0Z a0d a0l a0t a1 a14 a18 a1G a1O a1V a1Z a1d a1l a1t"
+}
+
+test "between-n orders evenly" {
+    let keys = between_n("a1", "a2", 3u64)?
+    assert keys.len() == 3u64
+    let prev = "a1"
+    for k in keys {
+        assert prev < k && k < "a2".clone()
+        prev = k.clone()
+    }
+}
+
+test "valid bounds" {
+    assert valid("a0") && valid("Zz") && valid("a1V")
+    for bad in ["", "0a", "a!", repeated("a", MaxKeyLen + 1u64)] {
+        assert !valid(bad)
+    }
+}
+
+test "get-set round trip" {
+    let empty: Map<str, str> = Map.new()
+    let custom = set(empty, "a1")?
+    assert get(custom) == .Some("a1")
+    assert get(empty) == .None
+    let rejected: bool = try { set(empty, "0bad")?; false } catch { Error.InvalidKey => true }
+    assert rejected
+}
+
+test "get rejects malformed" {
+    for raw in ["\"0bad\"", "42", "\"\"", "[\"a0\"]"] {
+        assert get(raw_map(Key, raw)) == .None
+    }
+}
+
+test "legacy position" {
+    let custom = raw_map(LegacyKey, "{\"position\":3,\"other\":true}")
+    assert legacy_position(custom) == .Some(3i64)
+    let empty: Map<str, str> = Map.new()
+    assert legacy_position(empty) == .None
+    let bad = raw_map(LegacyKey, "{\"position\":\"x\"}")
+    assert legacy_position(bad) == .None
+}
+
+test "less ordering" {
+    let keyed = Item { key: "a1", has_key: true, pos: 0i64, has_pos: false, name: "", id: "b" }
+    let keyed_earlier = Item { key: "a0", has_key: true, pos: 0i64, has_pos: false, name: "", id: "c" }
+    let unkeyed = Item { key: "", has_key: false, pos: 1i64, has_pos: true, name: "", id: "a" }
+    let unkeyed_later = Item { key: "", has_key: false, pos: 5i64, has_pos: true, name: "", id: "d" }
+
+    assert less(keyed_earlier, keyed)
+    assert less(keyed, unkeyed)
+    assert less(unkeyed, unkeyed_later)
+    // Equal fractional keys fall back to the stable id.
+    let a = Item { key: "a1", has_key: true, pos: 0i64, has_pos: false, name: "", id: "x" }
+    let b = Item { key: "a1", has_key: true, pos: 0i64, has_pos: false, name: "", id: "y" }
+    assert less(a, b) && !less(b, a)
+}
+
+test "order-at round trip" {
+    let empty: Map<str, str> = Map.new()
+    let custom0 = set(empty, "a1")?
+    let custom = set_at(custom0, 1700000000123i64)
+    assert get_at(custom) == .Some(1700000000123i64)
+    assert get_at(empty) == .None
+    let bad = raw_map(AtKey, "\"x\"")
+    assert get_at(bad) == .None
+}
+
+test "newer wins" {
+    // A strictly higher timestamp wins.
+    assert newer(200i64, 100i64, true)
+    assert !newer(100i64, 200i64, true)
+    // An equal (or unknown-time) edit never replaces a local order.
+    assert !newer(100i64, 100i64, true)
+    assert !newer(0i64, 0i64, true)
+    // An unknown local order always yields to the remote one.
+    assert newer(0i64, 0i64, false)
+}

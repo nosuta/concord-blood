@@ -1,9 +1,1286 @@
-// Community list. Ported from ../concord-go/pkg/communitylist/ in
-// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+// Community List. Ported from ../concord-go/pkg/communitylist/communitylist.go.
+//
+// CORD-02 §8: a member's self-encrypted Community List — the
+// memberships a key holds, synced across that key's devices and
+// clients. Each fragment is an addressable kind 33302 event,
+// NIP-44-encrypted to its own author and signed by them, with the
+// fragment index in the `d` tag. The plaintext document carries
+// membership snapshots and tombstones. Every 32-byte value in the
+// named fields is unpadded base64url at any depth; unknown fields
+// are round-tripped verbatim so a client never destroys key
+// material it does not understand.
+//
+// Wire-level and I/O-free: encodes, decodes, and merges fragments;
+// relay interaction and key storage belong to callers. JSON handling
+// is a small raw-preserving scanner plus a canonical renderer
+// (sorted keys, Go encoding/json map order), so unknown fields and
+// key material survive byte-for-byte.
 namespace concord.communitylist
 
-pub fn scaffold_marker() -> str { "concord.communitylist" }
+/// The addressable Community List event kind.
+pub const KindCommunityList: nostr.Kind = nostr.Kind { v: 33302u16 }
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.communitylist"
+/// The NIP-01 ceiling every fragment must stay under.
+pub const MaxEventSize: u64 = 65536u64
+
+/// The reference implementation's comfortable packing target, well
+/// below the ceiling a relay may enforce.
+pub const TargetFragmentSize: u64 = 57344u64
+
+/// Malformed list data (Go: ErrList, ErrNotList).
+@derive(Eq, Show)
+pub enum Error {
+    List,
+    NotList,
+}
+
+// ---- Document model (Go: Channel, Snapshot, Entry, Tombstone, Fragment) ----
+
+/// One Channel's key material inside a snapshot.
+@derive(Eq)
+pub struct Channel {
+    pub id: [u8; 32],
+    pub key: [u8; 32],
+    pub epoch: u64,
+    pub name: str,
+    /// Unknown channel fields, preserved verbatim (raw JSON texts).
+    pub custom: Map<str, str>,
+}
+
+/// The bundle's membership subset: everything needed to rejoin a
+/// Community at one epoch.
+@derive(Eq)
+pub struct Snapshot {
+    pub owner: [u8; 32],
+    pub owner_salt: [u8; 32],
+    pub community_root: [u8; 32],
+    pub root_epoch: u64,
+    /// Rev orders same-epoch writes (CORD-02 §8): absent/0 on a
+    /// fresh snapshot, one past the copy read whenever its content
+    /// changes. A value above 2^53−1 reads as 0.
+    pub rev: u64,
+    /// Absent for a legacy, pre-split community.
+    pub control_pk: Option<[u8; 32]>,
+    pub control_root: Option<[u8; 32]>,
+    pub channels: Vec<Channel>,
+    pub relays: Vec<str>,
+    pub name: str,
+    /// Present only on a standalone snapshot (a dissolution
+    /// payload); an embedded snapshot inherits its entry's.
+    pub community_id: Option<[u8; 32]>,
+    /// Unknown snapshot fields, preserved verbatim.
+    pub custom: Map<str, str>,
+}
+
+/// One membership with its earliest (seed) and latest (current) key
+/// snapshots.
+@derive(Eq)
+pub struct Entry {
+    pub community_id: [u8; 32],
+    pub seed: Option<Snapshot>,
+    pub current: Snapshot,
+    pub added_at: i64,
+    /// Unknown entry fields, preserved verbatim.
+    pub custom: Map<str, str>,
+}
+
+/// Retires a membership permanently.
+@derive(Eq)
+pub struct Tombstone {
+    pub community_id: [u8; 32],
+    pub removed_at: i64,
+    /// Unknown tombstone fields, preserved verbatim.
+    pub custom: Map<str, str>,
+}
+
+/// One fragment of a List, or a merged aggregate. Index and
+/// CreatedAt are runtime provenance set when a fragment is opened
+/// from its event; they are not part of the encrypted document.
+@derive(Eq)
+pub struct Fragment {
+    pub frags: i64,
+    pub entries: Vec<Entry>,
+    pub tombstones: Vec<Tombstone>,
+    /// Unknown fragment-level fields, preserved verbatim. They
+    /// belong to the List, not the fragment (CORD-02 §8).
+    pub custom: Map<str, str>,
+    pub index: i64,
+    pub created_at: nostr.Timestamp,
+}
+
+pub fn Fragment.new() -> Fragment {
+    Fragment {
+        frags: 0i64,
+        entries: [],
+        tombstones: [],
+        custom: Map.new(),
+        index: 0i64,
+        created_at: nostr.Timestamp { secs: 0i64 },
+    }
+}
+
+pub fn Snapshot.new() -> Snapshot {
+    Snapshot {
+        owner: [0u8; 32],
+        owner_salt: [0u8; 32],
+        community_root: [0u8; 32],
+        root_epoch: 0u64,
+        rev: 0u64,
+        control_pk: .None,
+        control_root: .None,
+        channels: [],
+        relays: [],
+        name: "".clone(),
+        community_id: .None,
+        custom: Map.new(),
+    }
+}
+
+// ---- base64url helpers (Go: b64/unb64, RawURLEncoding) ----
+
+priv fn b64(v: [u8; 32]) -> str {
+    let bytes: [u8] = v
+    let out: Vec<u8> = []
+    for _ in 0..43u64 { out.push(0u8) }
+    let _n = std.enc.base64_encode_into(bytes, std.enc.Base64.UrlNoPad, mut out.view_of_mut())
+    str_of(out)
+}
+
+priv fn unb64(s: str) -> [u8; 32] fails { Error } {
+    let b: [u8] = s
+    if b.len() % 4u64 == 1u64 { fail .List }
+    for c in b {
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+        if !ok { fail .List }
+    }
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec(b, std.enc.Base64.UrlNoPad)? } catch {
+        _ => fail .List,
+    }
+    if decoded.len() != 32u64 { fail .List }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = decoded[i] }
+    out
+}
+
+priv fn unb64_opt(s: str) -> Option<[u8; 32]> fails { Error } {
+    if s.len() == 0u64 { return .None }
+    .Some(unb64(s)?)
+}
+
+// ---- Raw-preserving JSON scanner ----
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn str_of(bytes: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in bytes { out.push_byte(c) }
+    bytes_to_owned_str(out)
+}
+
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+priv fn slice(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn skip_ws(b: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_string(b: Vec<u8>, start: u64) -> Option<u64> {
+    let i = start + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c < 0x20u8 { return .None }
+        if c == 34u8 { return .Some(i + 1u64) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_value(b: Vec<u8>, start: u64) -> Option<u64> {
+    if start >= b.len() { return .None }
+    let c = b[start]
+    if c == 34u8 { return scan_string(b, start) }
+    if c == 123u8 || c == 91u8 {
+        let depth = 0i64
+        let i = start
+        while i < b.len() {
+            let ch = b[i]
+            if ch == 34u8 {
+                let .Some(next) = scan_string(b, i) else { return .None }
+                i = next
+                continue
+            }
+            if ch == 123u8 || ch == 91u8 { depth += 1i64 }
+            if ch == 125u8 || ch == 93u8 {
+                depth -= 1i64
+                if depth == 0i64 { return .Some(i + 1u64) }
+                if depth < 0i64 { return .None }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == start { return .None }
+    .Some(i)
+}
+
+priv fn at_end(b: Vec<u8>, i: u64) -> bool {
+    skip_ws(b, i) >= b.len()
+}
+
+/// Parses a JSON object into raw field texts (Go: map[string]json.RawMessage
+/// unmarshal; duplicate keys last-wins, trailing garbage rejected).
+priv fn scan_object(text: str) -> Option<Map<str, str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 123u8 { return .None }
+    let out: Map<str, str> = Map.new()
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 125u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() || b[pos] != 34u8 { return .None }
+        let .Some(key_end) = scan_string(b, pos) else { return .None }
+        let key_raw = slice(text, pos, key_end)
+        let .Some(key) = decode_str(key_raw) else { return .None }
+        pos = skip_ws(b, key_end)
+        if pos >= b.len() || b[pos] != 58u8 { return .None }
+        let vstart = skip_ws(b, pos + 1u64)
+        let .Some(vend) = scan_value(b, vstart) else { return .None }
+        out.insert(key, slice(text, vstart, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 125u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+/// Splits a JSON array into raw element texts.
+priv fn scan_array(text: str) -> Option<Vec<str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 91u8 { return .None }
+    let out: Vec<str> = []
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 93u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() { return .None }
+        let .Some(vend) = scan_value(b, pos) else { return .None }
+        out.push(slice(text, pos, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 93u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn decode_str(raw: str) -> Option<str> {
+    try { .Some(std.json.decode<str>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn decode_u64(raw: str) -> Option<u64> {
+    try { .Some(std.json.decode<u64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn decode_i64(raw: str) -> Option<i64> {
+    try { .Some(std.json.decode<i64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn req_string(raw: Map<str, str>, key: str) -> str fails { Error } {
+    let .Some(view) = raw.get_view(key) else { fail .List }
+    let .Some(s) = decode_str(view.clone()) else { fail .List }
+    s
+}
+
+priv fn opt_string(raw: Map<str, str>, key: str) -> Option<str> fails { Error } {
+    match raw.get_view(key) {
+        .Some(view) => {
+            let .Some(s) = decode_str(view.clone()) else { fail .List }
+            .Some(s)
+        }
+        .None => .None,
+    }
+}
+
+priv fn req_u64(raw: Map<str, str>, key: str) -> u64 fails { Error } {
+    let .Some(view) = raw.get_view(key) else { fail .List }
+    let .Some(n) = decode_u64(view.clone()) else { fail .List }
+    n
+}
+
+priv fn req_i64(raw: Map<str, str>, key: str) -> i64 fails { Error } {
+    let .Some(view) = raw.get_view(key) else { fail .List }
+    let .Some(n) = decode_i64(view.clone()) else { fail .List }
+    n
+}
+
+/// Splits known keys out of a decoded object (Go: extras).
+priv fn extras(raw: Map<str, str>, known: Vec<str>) -> Map<str, str> {
+    let out = raw.clone()
+    for k in known {
+        let _removed = out.remove(k)
+    }
+    out
+}
+
+priv fn quote_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn sorted_keys(fields: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in fields.keys_view() { keys.push(k.clone()) }
+    // Insertion sort (byte order; field counts are small).
+    let i = 1u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let j = i
+        while j > 0u64 && keys[j - 1u64] > key {
+            keys[j] = keys[j - 1u64].clone()
+            j -= 1u64
+        }
+        keys[j] = key
+        i += 1u64
+    }
+    keys
+}
+
+/// Renders a raw field map as canonical JSON (Go: marshalObject,
+/// encoding/json sorts map keys).
+priv fn render_object(fields: Map<str, str>) -> str {
+    let out = "{"
+    let first = true
+    for k in sorted_keys(fields) {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(k))
+        out.push(":")
+        match fields.get_view(k) {
+            .Some(raw) => out.push(raw),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn render_string_array(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for s in items {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(s))
+    }
+    out.push("]")
+    out
+}
+
+// ---- Canonical rendering (Go: canonical()/MarshalJSON per type) ----
+
+priv fn channel_fields(c: Channel) -> Map<str, str> {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("id".clone(), quote_str(b64(c.id)))
+    fields.insert("key".clone(), quote_str(b64(c.key)))
+    fields.insert("epoch".clone(), "${c.epoch}")
+    if c.name.len() > 0u64 {
+        fields.insert("name".clone(), quote_str(c.name))
+    }
+    for k in c.custom.keys_view() {
+        match c.custom.get_view(k) {
+            .Some(v) => fields.insert(k.clone(), v.to_owned()),
+            .None => {}
+        }
+    }
+    fields
+}
+
+priv fn snapshot_fields(s: Snapshot) -> Map<str, str> {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("owner".clone(), quote_str(b64(s.owner)))
+    fields.insert("owner_salt".clone(), quote_str(b64(s.owner_salt)))
+    fields.insert("community_root".clone(), quote_str(b64(s.community_root)))
+    fields.insert("root_epoch".clone(), "${s.root_epoch}")
+    // Go renders a nil Relays slice as null; an empty Vec here stands
+    // for that zero value.
+    let relays_raw = if s.relays.len() == 0u64 { "null".clone() } else { render_string_array(s.relays) }
+    fields.insert("relays".clone(), relays_raw)
+    if s.rev != 0u64 {
+        fields.insert("rev".clone(), "${s.rev}")
+    }
+    if s.control_pk is .Some(pk) {
+        fields.insert("control_pk".clone(), quote_str(b64(pk)))
+    }
+    if s.control_root is .Some(root) {
+        fields.insert("control_root".clone(), quote_str(b64(root)))
+    }
+    if s.channels.len() > 0u64 {
+        let arr = "["
+        let first = true
+        for ch in s.channels {
+            if first {
+                first = false
+            } else {
+                arr.push(",")
+            }
+            arr.push(render_object(channel_fields(ch.clone())))
+        }
+        arr.push("]")
+        fields.insert("channels".clone(), arr)
+    }
+    if s.name.len() > 0u64 {
+        fields.insert("name".clone(), quote_str(s.name))
+    }
+    if s.community_id is .Some(cid) {
+        fields.insert("community_id".clone(), quote_str(b64(cid)))
+    }
+    for k in s.custom.keys_view() {
+        match s.custom.get_view(k) {
+            .Some(v) => fields.insert(k.clone(), v.to_owned()),
+            .None => {}
+        }
+    }
+    fields
+}
+
+/// The deterministic serialization used for the merge tie-break
+/// (Go: Snapshot.Canonical).
+pub fn Snapshot.canonical(s: Snapshot) -> str {
+    render_object(snapshot_fields(s.clone()))
+}
+
+priv fn entry_fields(e: Entry) -> Map<str, str> {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("community_id".clone(), quote_str(b64(e.community_id)))
+    fields.insert("current".clone(), render_object(snapshot_fields(e.current.clone())))
+    fields.insert("added_at".clone(), "${e.added_at}")
+    if e.seed is .Some(seed) {
+        fields.insert("seed".clone(), render_object(snapshot_fields(seed.clone())))
+    }
+    for k in e.custom.keys_view() {
+        match e.custom.get_view(k) {
+            .Some(v) => fields.insert(k.clone(), v.to_owned()),
+            .None => {}
+        }
+    }
+    fields
+}
+
+priv fn tombstone_fields(t: Tombstone) -> Map<str, str> {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("community_id".clone(), quote_str(b64(t.community_id)))
+    fields.insert("removed_at".clone(), "${t.removed_at}")
+    for k in t.custom.keys_view() {
+        match t.custom.get_view(k) {
+            .Some(v) => fields.insert(k.clone(), v.to_owned()),
+            .None => {}
+        }
+    }
+    fields
+}
+
+/// Renders a fragment's encrypted-document plaintext (Go:
+/// Fragment.Marshal; normalizes first, as Go does).
+pub fn marshal_fragment(f: Fragment) -> str {
+    let n = normalize(f)
+    let fields: Map<str, str> = Map.new()
+    fields.insert("frags".clone(), "${n.frags}")
+    if n.entries.len() > 0u64 {
+        let arr = "["
+        let first = true
+        for e in n.entries {
+            if first {
+                first = false
+            } else {
+                arr.push(",")
+            }
+            arr.push(render_object(entry_fields(e.clone())))
+        }
+        arr.push("]")
+        fields.insert("entries".clone(), arr)
+    }
+    if n.tombstones.len() > 0u64 {
+        let arr = "["
+        let first = true
+        for t in n.tombstones {
+            if first {
+                first = false
+            } else {
+                arr.push(",")
+            }
+            arr.push(render_object(tombstone_fields(t.clone())))
+        }
+        arr.push("]")
+        fields.insert("tombstones".clone(), arr)
+    }
+    for k in n.custom.keys_view() {
+        match n.custom.get_view(k) {
+            .Some(v) => fields.insert(k.clone(), v.to_owned()),
+            .None => {}
+        }
+    }
+    render_object(fields)
+}
+
+// ---- Parsing (Go: UnmarshalJSON per type, ParseFragment) ----
+
+priv fn parse_channel(text: str) -> Channel fails { Error } {
+    let .Some(raw) = scan_object(text) else { fail .List }
+    let id_s = req_string(raw, "id")?
+    let key_s = req_string(raw, "key")?
+    let epoch = req_u64(raw, "epoch")?
+    let name = opt_string(raw, "name")? ?? "".clone()
+    Channel {
+        id: unb64(id_s)?,
+        key: unb64(key_s)?,
+        epoch: epoch,
+        name: name,
+        custom: extras(raw, ["id".clone(), "key".clone(), "epoch".clone(), "name".clone()]),
+    }
+}
+
+priv fn parse_snapshot_text(text: str) -> Snapshot fails { Error } {
+    let .Some(raw) = scan_object(text) else { fail .List }
+    let snap = Snapshot.new()
+    snap.owner = unb64(req_string(raw, "owner")?)?
+    snap.owner_salt = unb64(req_string(raw, "owner_salt")?)?
+    snap.community_root = unb64(req_string(raw, "community_root")?)?
+    snap.root_epoch = req_u64(raw, "root_epoch")?
+    match raw.get_view("rev") {
+        .Some(view) => {
+            let .Some(n) = decode_u64(view.clone()) else { fail .List }
+            snap.rev = if n > 9007199254740991u64 { 0u64 } else { n }
+        }
+        .None => {}
+    }
+    match raw.get_view("control_pk") {
+        .Some(view) => {
+            let .Some(s) = decode_str(view.clone()) else { fail .List }
+            snap.control_pk = unb64_opt(s)?
+        }
+        .None => {}
+    }
+    match raw.get_view("control_root") {
+        .Some(view) => {
+            let .Some(s) = decode_str(view.clone()) else { fail .List }
+            snap.control_root = unb64_opt(s)?
+        }
+        .None => {}
+    }
+    match raw.get_view("community_id") {
+        .Some(view) => {
+            let .Some(s) = decode_str(view.clone()) else { fail .List }
+            snap.community_id = unb64_opt(s)?
+        }
+        .None => {}
+    }
+    match raw.get_view("channels") {
+        .Some(view) => {
+            let .Some(elems) = scan_array(view.clone()) else { fail .List }
+            let channels: Vec<Channel> = []
+            for elem in elems { channels.push(parse_channel(elem)?) }
+            snap.channels = channels
+        }
+        .None => {}
+    }
+    match raw.get_view("relays") {
+        .Some(view) => {
+            let trimmed = view.clone()
+            if trimmed != "null" {
+                let .Some(elems) = scan_array(trimmed) else { fail .List }
+                let relays: Vec<str> = []
+                for elem in elems {
+                    let .Some(s) = decode_str(elem) else { fail .List }
+                    relays.push(s)
+                }
+                snap.relays = relays
+            }
+        }
+        .None => {}
+    }
+    snap.name = opt_string(raw, "name")? ?? "".clone()
+    snap.custom = extras(raw, [
+        "owner".clone(), "owner_salt".clone(), "community_root".clone(),
+        "root_epoch".clone(), "rev".clone(), "control_pk".clone(),
+        "control_root".clone(), "channels".clone(), "relays".clone(),
+        "name".clone(), "community_id".clone(),
+    ])
+    snap
+}
+
+/// Binds a standalone snapshot to a community (Go:
+/// Snapshot.WithCommunityID).
+pub fn Snapshot.with_community_id(s: Snapshot, id: [u8; 32]) -> Snapshot {
+    let out = s.clone()
+    out.community_id = .Some(id)
+    out
+}
+
+priv fn parse_entry_text(text: str) -> Entry fails { Error } {
+    let .Some(raw) = scan_object(text) else { fail .List }
+    let cid_s = req_string(raw, "community_id")?
+    let .Some(current_view) = raw.get_view("current") else { fail .List }
+    let current = parse_snapshot_text(current_view.clone())?
+    let seed: Option<Snapshot> = match raw.get_view("seed") {
+        .Some(view) => .Some(parse_snapshot_text(view.clone())?),
+        .None => .None,
+    }
+    let added_at = req_i64(raw, "added_at")?
+    Entry {
+        community_id: unb64(cid_s)?,
+        seed: seed,
+        current: current,
+        added_at: added_at,
+        custom: extras(raw, ["community_id".clone(), "current".clone(), "seed".clone(), "added_at".clone()]),
+    }
+}
+
+priv fn parse_tombstone_text(text: str) -> Tombstone fails { Error } {
+    let .Some(raw) = scan_object(text) else { fail .List }
+    let cid_s = req_string(raw, "community_id")?
+    let removed_at = req_i64(raw, "removed_at")?
+    Tombstone {
+        community_id: unb64(cid_s)?,
+        removed_at: removed_at,
+        custom: extras(raw, ["community_id".clone(), "removed_at".clone()]),
+    }
+}
+
+/// Decodes a fragment plaintext (Go: ParseFragment).
+pub fn parse_fragment(text: str) -> Fragment fails { Error } {
+    let .Some(raw) = scan_object(text) else { fail .List }
+    let frags = req_i64(raw, "frags")?
+    if frags < 0i64 { fail .List }
+    let fragment = Fragment.new()
+    fragment.frags = frags
+    match raw.get_view("entries") {
+        .Some(view) => {
+            let .Some(elems) = scan_array(view.clone()) else { fail .List }
+            let entries: Vec<Entry> = []
+            for elem in elems { entries.push(parse_entry_text(elem)?) }
+            fragment.entries = entries
+        }
+        .None => {}
+    }
+    match raw.get_view("tombstones") {
+        .Some(view) => {
+            let .Some(elems) = scan_array(view.clone()) else { fail .List }
+            let tombstones: Vec<Tombstone> = []
+            for elem in elems { tombstones.push(parse_tombstone_text(elem)?) }
+            fragment.tombstones = tombstones
+        }
+        .None => {}
+    }
+    fragment.custom = extras(raw, ["frags".clone(), "entries".clone(), "tombstones".clone()])
+    fragment
+}
+
+// ---- Merge (Go: Merge, Normalize, mergeEntry, higher/lower) ----
+
+priv fn less32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eq32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn max64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn sort_entries(entries: Vec<Entry>) -> Vec<Entry> {
+    let out = entries.clone()
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && less32(key.community_id, out[j - 1u64].community_id) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn sort_tombstones(tombstones: Vec<Tombstone>) -> Vec<Tombstone> {
+    let out = tombstones.clone()
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && less32(key.community_id, out[j - 1u64].community_id) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn same_snapshot(a: Snapshot, b: Snapshot) -> bool {
+    a.canonical() == b.canonical()
+}
+
+/// Reports whether two snapshots carry the same state, ignoring
+/// their revision numbers (Go: Snapshot.SameContent).
+pub fn Snapshot.same_content(s: Snapshot, other: Snapshot) -> bool {
+    let a = s.clone()
+    let b = other.clone()
+    a.rev = 0u64
+    b.rev = 0u64
+    same_snapshot(a, b)
+}
+
+priv fn lower_canonical(a: Snapshot, b: Snapshot) -> Snapshot {
+    if a.canonical() <= b.canonical() { a.clone() } else { b.clone() }
+}
+
+/// The snapshot with the higher root_epoch (then higher rev),
+/// breaking a tie on the lexicographically lowest canonical bytes
+/// (Go: higher; unexported there, exercised via Merge here).
+priv fn higher(a: Snapshot, b: Snapshot) -> Snapshot {
+    if a.root_epoch != b.root_epoch {
+        if a.root_epoch > b.root_epoch { return a.clone() }
+        return b.clone()
+    }
+    if a.rev != b.rev {
+        if a.rev > b.rev { return a.clone() }
+        return b.clone()
+    }
+    lower_canonical(a, b)
+}
+
+priv fn lower(a: Snapshot, b: Snapshot) -> Snapshot {
+    if a.root_epoch != b.root_epoch {
+        if a.root_epoch < b.root_epoch { return a.clone() }
+        return b.clone()
+    }
+    if a.rev != b.rev {
+        if a.rev < b.rev { return a.clone() }
+        return b.clone()
+    }
+    lower_canonical(a, b)
+}
+
+priv fn merge_extras(newer: Map<str, str>, older: Map<str, str>) -> Map<str, str> {
+    // Go mergeExtras(b.Custom, a.Custom): older first, newer wins
+    // per key.
+    let out = older.clone()
+    for k in newer.keys_view() {
+        match newer.get_view(k) {
+            .Some(v) => out.insert(k.clone(), v.to_owned()),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn normalize_entry(e: Entry) -> Entry {
+    let .Some(seed0) = e.seed else { return e.clone() }
+    let seed = seed0.clone()
+    seed.name = e.current.name.clone()
+    seed.relays = e.current.relays.clone()
+    for ch in mut seed.channels {
+        let found_name = ""
+        for current_ch in e.current.channels {
+            if eq32(current_ch.id, ch.id) {
+                found_name = current_ch.name.clone()
+            }
+        }
+        ch.name = found_name
+    }
+    let out = e.clone()
+    if same_snapshot(seed, e.current) {
+        out.seed = .None
+    } else {
+        out.seed = .Some(seed)
+    }
+    out
+}
+
+priv fn merge_entry(a: Entry, b: Entry) -> Entry {
+    // b is the later fragment's entry in merge order.
+    let out = Entry {
+        community_id: a.community_id,
+        seed: .None,
+        current: higher(a.current.clone(), b.current.clone()),
+        added_at: max64(a.added_at, b.added_at),
+        custom: Map.new(),
+    }
+    let seed_a = match a.seed {
+        .Some(s) => s.clone(),
+        .None => a.current.clone(),
+    }
+    let seed_b = match b.seed {
+        .Some(s) => s.clone(),
+        .None => b.current.clone(),
+    }
+    let low = lower(seed_a, seed_b)
+    if !same_snapshot(low.clone(), out.current.clone()) {
+        out.seed = .Some(low)
+    }
+    // Entry custom is client-owned mutable metadata: the newer
+    // fragment wins wholesale, so a merged entry never mixes fields
+    // that only make sense together.
+    out.custom = merge_extras(b.custom.clone(), a.custom.clone())
+    out
+}
+
+/// Canonicalizes a fragment before it is encoded (Go:
+/// Fragment.Normalize): drops entries retired by a tombstone,
+/// rewrites each seed's cosmetic fields from current, removes a
+/// seed equal to current, and orders entries and tombstones by id.
+pub fn normalize(f: Fragment) -> Fragment {
+    let removed_ids: Vec<[u8; 32]> = []
+    let removed_ats: Vec<i64> = []
+    for t in f.tombstones {
+        let idx = 0u64
+        let found = false
+        while idx < removed_ids.len() {
+            if eq32(removed_ids[idx], t.community_id) {
+                found = true
+                if t.removed_at > removed_ats[idx] {
+                    removed_ats[idx] = t.removed_at
+                }
+            }
+            idx += 1u64
+        }
+        if !found {
+            removed_ids.push(t.community_id)
+            removed_ats.push(t.removed_at)
+        }
+    }
+    let entries: Vec<Entry> = []
+    for e in f.entries {
+        let retire_at: Option<i64> = .None
+        let ridx = 0u64
+        while ridx < removed_ids.len() {
+            if eq32(removed_ids[ridx], e.community_id) {
+                retire_at = .Some(removed_ats[ridx])
+            }
+            ridx += 1u64
+        }
+        match retire_at {
+            .Some(at) => if e.added_at <= at { continue },
+            .None => {}
+        }
+        entries.push(normalize_entry(e.clone()))
+    }
+    let out = f.clone()
+    out.entries = sort_entries(entries)
+    out.tombstones = sort_tombstones(out.tombstones)
+    out
+}
+
+/// Unions fragments into one normalized aggregate (Go: Merge).
+/// Memberships present in more than one fragment merge once; seed
+/// keeps the lower epoch and current the higher, with an epoch tie
+/// broken by the lexicographically lowest canonical snapshot bytes.
+/// Tombstones keep the newest removed_at. Frags is resolved by
+/// creation time (newest wins, larger on a tie).
+pub fn merge(fragments: Vec<Fragment>) -> Fragment {
+    if fragments.len() == 0u64 { return Fragment.new() }
+
+    // Stable insertion sort by (created_at, index).
+    let ordered = fragments.clone()
+    let i = 1u64
+    while i < ordered.len() {
+        let key = ordered[i].clone()
+        let j = i
+        while j > 0u64 && frag_after(ordered[j - 1u64].clone(), key.clone()) {
+            ordered[j] = ordered[j - 1u64].clone()
+            j -= 1u64
+        }
+        ordered[j] = key
+        i += 1u64
+    }
+
+    let out = Fragment.new()
+    let chosen_frags = 0i64
+    let chosen_age = -1i64
+    for f in ordered.clone() {
+        if f.created_at.secs > chosen_age || (f.created_at.secs == chosen_age && f.frags > chosen_frags) {
+            chosen_age = f.created_at.secs
+            chosen_frags = f.frags
+        }
+        // Fragment-level unknown fields belong to the List: lowest
+        // index wins.
+        for k in f.custom.keys_view() {
+            match f.custom.get_view(k) {
+                .Some(v) => {
+                    if !out.custom.contains(k) {
+                        out.custom.insert(k.clone(), v.to_owned())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out.frags = chosen_frags
+    // The aggregate is as new as its newest fragment.
+    out.created_at = nostr.Timestamp { secs: chosen_age }
+    if out.custom.len() == 0u64 {
+        out.custom = Map.new()
+    }
+
+    // Entries keyed by community id (association list; sorted by id
+    // at the end, as Go's map-then-sort).
+    let entry_ids: Vec<[u8; 32]> = []
+    let entry_vals: Vec<Entry> = []
+    for f in ordered.clone() {
+        for e in f.entries {
+            let idx = find_id(entry_ids, e.community_id)
+            match idx {
+                .Some(pos) => {
+                    entry_vals[pos] = merge_entry(entry_vals[pos].clone(), e.clone())
+                }
+                .None => {
+                    entry_ids.push(e.community_id)
+                    entry_vals.push(e.clone())
+                }
+            }
+        }
+    }
+    let tomb_ids: Vec<[u8; 32]> = []
+    let tomb_vals: Vec<Tombstone> = []
+    for f in ordered {
+        for t in f.tombstones {
+            let idx = find_id(tomb_ids, t.community_id)
+            match idx {
+                .Some(pos) => {
+                    if t.removed_at > tomb_vals[pos].removed_at {
+                        tomb_vals[pos] = t.clone()
+                    }
+                }
+                .None => {
+                    tomb_ids.push(t.community_id)
+                    tomb_vals.push(t.clone())
+                }
+            }
+        }
+    }
+
+    let kept_entries: Vec<Entry> = []
+    let i = 0u64
+    while i < entry_ids.len() {
+        let cid = entry_ids[i]
+        let entry = entry_vals[i].clone()
+        let tomb_at: Option<i64> = .None
+        let ti = find_id(tomb_ids, cid)
+        if ti is .Some(pos) {
+            tomb_at = .Some(tomb_vals[pos].removed_at)
+        }
+        let retired = match tomb_at {
+            .Some(at) => entry.added_at <= at,
+            .None => false,
+        }
+        if !retired {
+            kept_entries.push(normalize_entry(entry))
+        }
+        i += 1u64
+    }
+    out.entries = sort_entries(kept_entries)
+    out.tombstones = sort_tombstones(tomb_vals)
+    out.index = 0i64
+    out
+}
+
+priv fn frag_after(a: Fragment, b: Fragment) -> bool {
+    // True when a orders strictly after b by (created_at, index).
+    if a.created_at.secs != b.created_at.secs {
+        return a.created_at.secs > b.created_at.secs
+    }
+    a.index > b.index
+}
+
+priv fn find_id(ids: Vec<[u8; 32]>, id: [u8; 32]) -> Option<u64> {
+    let i = 0u64
+    while i < ids.len() {
+        if eq32(ids[i], id) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Splits memberships and tombstones into fragments no larger than
+/// TargetFragmentSize, preserving order and setting Frags and
+/// Index on each. A single membership larger than the target still
+/// gets its own fragment, so EncodeEvent can reject it if it truly
+/// exceeds MaxEventSize. Returns empty when there is nothing to
+/// publish (Go: Pack).
+pub fn pack(entries: Vec<Entry>, tombstones: Vec<Tombstone>) -> Vec<Fragment> {
+    let fragments: Vec<Fragment> = []
+    let current = Fragment.new()
+
+    for e in entries {
+        current.entries.push(e.clone())
+        if current.entries.len() > 1u64 && marshal_fragment(current.clone()).len() > TargetFragmentSize {
+            let last = current.entries[current.entries.len() - 1u64].clone()
+            let kept: Vec<Entry> = []
+            let ki = 0u64
+            while ki < current.entries.len() - 1u64 {
+                kept.push(current.entries[ki].clone())
+                ki += 1u64
+            }
+            current.entries = kept
+            if current.entries.len() > 0u64 || current.tombstones.len() > 0u64 {
+                fragments.push(current.clone())
+            }
+            current = Fragment.new()
+            current.entries.push(last)
+        }
+    }
+    for t in tombstones {
+        current.tombstones.push(t.clone())
+        if current.tombstones.len() > 1u64 && marshal_fragment(current.clone()).len() > TargetFragmentSize {
+            let last = current.tombstones[current.tombstones.len() - 1u64].clone()
+            let kept: Vec<Tombstone> = []
+            let ki = 0u64
+            while ki < current.tombstones.len() - 1u64 {
+                kept.push(current.tombstones[ki].clone())
+                ki += 1u64
+            }
+            current.tombstones = kept
+            if current.entries.len() > 0u64 || current.tombstones.len() > 0u64 {
+                fragments.push(current.clone())
+            }
+            current = Fragment.new()
+            current.tombstones.push(last)
+        }
+    }
+    if current.entries.len() > 0u64 || current.tombstones.len() > 0u64 {
+        fragments.push(current.clone())
+    }
+    let i = 0u64
+    while i < fragments.len() {
+        fragments[i].frags = fragments.len().to_i64()
+        fragments[i].index = i.to_i64()
+        i += 1u64
+    }
+    fragments
+}
+
+// ---- Event codec (Go: EncodeEvent, OpenEvent, keyer variants) ----
+
+priv fn self_conversation_key(sk: nostr.SecretKey) -> [u8; 32] needs { nostr.Shim } fails { nostr.nip44.Nip44Error } {
+    nostr.nip44.generate_conversation_key(sk.public_key(), sk)?
+}
+
+priv fn parse_index(s: str) -> Option<i64> {
+    // strconv.Atoi semantics: optional sign, digits, no spaces.
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    let negative = false
+    let start = 0u64
+    if b[0u64] == 45u8 {
+        negative = true
+        start = 1u64
+    } else if b[0u64] == 43u8 {
+        start = 1u64
+    }
+    if start >= b.len() { return .None }
+    let mag: u64 = 0u64
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if mag > (std.u64.MAX - d) / 10u64 { return .None }
+        mag = mag * 10u64 + d
+        i += 1u64
+    }
+    if negative {
+        if mag == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+        if mag > 9223372036854775808u64 { return .None }
+        return .Some(-(mag.to_i64()))
+    }
+    if mag > std.i64.MAX.to_u64() { return .None }
+    .Some(mag.to_i64())
+}
+
+priv fn fragment_index(evt: nostr.Event) -> i64 fails { Error } {
+    let index = -1i64
+    for tag in evt.tags.items {
+        if tag.items.len() == 2u64 && tag.items[0u64] == "d" {
+            let .Some(n) = parse_index(tag.items[1].clone()) else { fail .NotList }
+            if n < 0i64 { fail .NotList }
+            index = n
+        }
+    }
+    if index < 0i64 { fail .NotList }
+    index
+}
+
+/// Renders one fragment as a kind 33302 event, encrypted to the
+/// author and signed by them, with the fragment index in the `d`
+/// tag (Go: EncodeEvent).
+pub fn encode_event(f: Fragment, index: i64, sk: nostr.SecretKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if index < 0i64 { fail .List }
+    let conv_key = self_conversation_key(sk)?
+    let plaintext = marshal_fragment(f)
+    let ciphertext = nostr.nip44.encrypt(plaintext, conv_key, .None)?
+    let ev = nostr.Event.new()
+    ev.kind = KindCommunityList
+    ev.pubkey = sk.public_key()
+    ev.created_at = created_at
+    ev.content = ciphertext
+    ev.tags = nostr.Tags { items: [nostr.Tag { items: ["d", "${index}"] }] }
+    ev.sign(sk)?
+    let encoded = ev.to_json()
+    if encoded.len() > MaxEventSize { fail .List }
+    ev
+}
+
+/// Verifies and decrypts one fragment event, returning the fragment
+/// and its index (Go: OpenEvent).
+pub fn open_event(ev: nostr.Event, sk: nostr.SecretKey) -> (Fragment, i64) needs { nostr.Shim } fails { Error, nostr.nip44.Nip44Error } {
+    if ev.kind != KindCommunityList || !ev.verify_id_and_signature() || ev.pubkey != sk.public_key() {
+        fail .NotList
+    }
+    let index = fragment_index(ev)?
+    let conv_key = self_conversation_key(sk)?
+    let plaintext = nostr.nip44.decrypt(ev.content, conv_key)?
+    let fragment = parse_fragment(plaintext)?
+    fragment.index = index
+    fragment.created_at = ev.created_at
+    (fragment, index)
+}
+
+/// OpenEvent for a signer holding no raw secret (Go:
+/// OpenEventKeyer; nostr.KeySigner stands in for Go's Keyer).
+pub fn open_event_keyer(ev: nostr.Event, signer: nostr.KeySigner) -> (Fragment, i64) needs { nostr.Shim } fails { Error, nostr.nip44.Nip44Error } {
+    let pubkey = signer.public_key()
+    if ev.kind != KindCommunityList || !ev.verify_id_and_signature() || ev.pubkey != pubkey {
+        fail .NotList
+    }
+    let index = fragment_index(ev)?
+    let plaintext = signer.decrypt(ev.content, pubkey)?
+    let fragment = parse_fragment(plaintext)?
+    fragment.index = index
+    fragment.created_at = ev.created_at
+    (fragment, index)
+}
+
+/// EncodeEvent for a signer holding no raw secret (Go:
+/// EncodeEventKeyer).
+pub fn encode_event_keyer(f: Fragment, index: i64, signer: nostr.KeySigner, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if index < 0i64 { fail .List }
+    let pubkey = signer.public_key()
+    let plaintext = marshal_fragment(f)
+    let ciphertext = signer.encrypt(plaintext, pubkey)?
+    let ev = nostr.Event.new()
+    ev.kind = KindCommunityList
+    ev.pubkey = pubkey
+    ev.created_at = created_at
+    ev.content = ciphertext
+    ev.tags = nostr.Tags { items: [nostr.Tag { items: ["d", "${index}"] }] }
+    signer.sign_event(mut ev)?
+    let encoded = ev.to_json()
+    if encoded.len() > MaxEventSize { fail .List }
+    ev
+}
+
+/// Reports whether a fragment set covers every index below frags,
+/// which is when a client holds the whole List (CORD-02 §8)
+/// (Go: Complete).
+pub fn complete(fragments: Vec<Fragment>) -> bool {
+    if fragments.len() == 0u64 { return false }
+    let frags = 0i64
+    for f in fragments.clone() {
+        if f.index + 1i64 > frags { frags = f.index + 1i64 }
+        if f.frags > frags { frags = f.frags }
+    }
+    if frags == 0i64 { return false }
+    let seen: Vec<bool> = []
+    let i = 0i64
+    while i < frags {
+        seen.push(false)
+        i += 1i64
+    }
+    for f in fragments {
+        if f.index >= 0i64 && f.index < frags {
+            seen[f.index.to_u64()] = true
+        }
+    }
+    for ok in seen {
+        if !ok { return false }
+    }
+    true
 }

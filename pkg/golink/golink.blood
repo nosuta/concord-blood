@@ -1,9 +1,238 @@
-// GoLink. Ported from ../concord-go/pkg/golink/ in Phase 2
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+// Go links. Ported from ../concord-go/pkg/golink/golink.go.
+//
+// Parses and builds the shareable "go" links used to point at a
+// Concord community, channel, or message. The payload lives in the
+// URL fragment so a browser never sends it to a server:
+//
+//	<base>/go#c/<community>[/<channel>[/<message>]]
+//	<base>/go#m/<message>
+//
+// The format is app-level, not part of the CORD protocol, so any base
+// URL is accepted. URL decomposition is hand-rolled to mirror Go's
+// net/url.Parse for the shapes this package accepts (scheme/host/
+// path/fragment split, scheme lowercased, fragment after the first
+// '#', query dropped from the path).
 namespace concord.golink
 
-pub fn scaffold_marker() -> str { "concord.golink" }
+/// A URL or fragment that is not a well-formed go link (Go: ErrLink).
+@derive(Eq, Show)
+pub enum Error { Malformed }
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.golink"
+/// One parsed go link. DM links carry only a message id; community,
+/// channel, and channel-message links carry a community id and
+/// optional deeper ids (Go: Link, with nostr.ID ids).
+@derive(Eq)
+pub struct Link {
+    pub community: nostr.ID,
+    pub channel: Option<nostr.ID>,
+    pub message: Option<nostr.ID>,
+    /// True for the `#m/<message>` form, where community is zero.
+    pub dm: bool,
+}
+
+priv fn find_byte(s: str, byte: u8) -> u64 {
+    let b: [u8] = s
+    std.bytes.find_byte(b, 0u64, b.len(), byte)
+}
+
+priv fn slice(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn trim_right_slashes(s: str) -> str {
+    let out = s
+    while out.ends_with("/") {
+        out = out[0..out.len() - 1u64]
+    }
+    out.clone()
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    bytes_to_owned_str(out)
+}
+
+priv fn valid_scheme(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b: [u8] = s
+    let first = b[0u64]
+    let alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !alpha { return false }
+    for c in b {
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Splits `head` (the part before '#') after the authority: returns
+/// (host, path-without-query). Caller guarantees "://" was present.
+priv fn split_host_path(head: str, scheme_len: u64) -> (str, str) {
+    let rest = slice(head, scheme_len + 1u64, head.len())
+    let after = slice(rest, 2u64, rest.len())
+    let slash = find_byte(after, 47u8)
+    let quest = find_byte(after, 63u8)
+    let auth_end = if slash < quest { slash } else { quest }
+    let authority = slice(after, 0u64, auth_end)
+    // Host is the authority after any userinfo '@'.
+    let host_start = 0u64
+    let i = authority.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b: [u8] = authority
+        if b[i] == 64u8 {
+            host_start = i + 1u64
+            break
+        }
+    }
+    let host = slice(authority, host_start, authority.len())
+    let tail = slice(after, auth_end, after.len())
+    let q = find_byte(tail, 63u8)
+    let path = if q < tail.len() { slice(tail, 0u64, q) } else { tail }
+    (host, path)
+}
+
+/// Parses a go link URL. Accepts any http(s) origin whose path ends
+/// in /go (including a subpath deployment), plus Vector's
+/// vector://go#… and <origin>/#go/… shapes (Go: Parse).
+pub fn parse(raw: str) -> Link fails { Error } {
+    let s = raw.trim()
+    let hash = find_byte(s, 35u8)
+    let head = if hash < s.len() { slice(s, 0u64, hash) } else { s.clone() }
+    let fragment = if hash < s.len() { slice(s, hash + 1u64, s.len()) } else { "".clone() }
+
+    let colon = find_byte(head, 58u8)
+    let slash = find_byte(head, 47u8)
+    let quest = find_byte(head, 63u8)
+    let scheme = ""
+    if colon < head.len() && colon < slash && colon < quest {
+        let cand = slice(head, 0u64, colon)
+        if valid_scheme(cand) { scheme = lower_ascii(cand) }
+    }
+
+    let slashes = head.len() > colon + 3u64 && slice(head, colon + 1u64, colon + 3u64) == "//"
+    if (scheme == "http" || scheme == "https") && slashes {
+        let (host, path) = split_host_path(head, colon)
+        if host.len() == 0u64 { fail .Malformed }
+        let trimmed = trim_right_slashes(path)
+        if trimmed == "/go" || trimmed.ends_with("/go") {
+            return parse_payload(fragment)?
+        }
+        if fragment.starts_with("go/") {
+            return parse_payload(slice(fragment, 3u64, fragment.len()))?
+        }
+        fail .Malformed
+    }
+    if scheme.len() > 0u64 && slashes {
+        let (host, path) = split_host_path(head, colon)
+        if host == "go" && (path.len() == 0u64 || path == "/") {
+            return parse_payload(fragment)?
+        }
+    }
+    fail .Malformed
+}
+
+priv fn parse_id(raw: str) -> nostr.ID fails { Error } {
+    try { nostr.ID.from_hex(raw)? } catch {
+        std.Malformed { .. } => fail .Malformed,
+    }
+}
+
+/// Parses the fragment payload (`c/…` or `m/…`) of a go link
+/// (Go: ParsePayload).
+pub fn parse_payload(payload: str) -> Link fails { Error } {
+    let trimmed = trim_right_slashes(payload)
+    if trimmed.len() == 0u64 { fail .Malformed }
+    let parts = trimmed.split("/")
+    match parts[0].clone() {
+        "c" => {
+            if parts.len() < 2u64 || parts.len() > 4u64 { fail .Malformed }
+            let community = parse_id(parts[1].clone())?
+            let link = Link { community: community, channel: .None, message: .None, dm: false }
+            if parts.len() >= 3u64 {
+                link.channel = .Some(parse_id(parts[2].clone())?)
+            }
+            if parts.len() == 4u64 {
+                link.message = .Some(parse_id(parts[3].clone())?)
+            }
+            link
+        }
+        "m" => {
+            if parts.len() != 2u64 { fail .Malformed }
+            let message = parse_id(parts[1].clone())?
+            Link { community: nostr.ZeroID, channel: .None, message: .Some(message), dm: true }
+        }
+        _ => fail .Malformed,
+    }
+}
+
+/// Reports whether `raw` is a well-formed go link. Frontends use it
+/// to skip link previews: the fragment names a local object, so
+/// fetching the URL would only leak that someone opened it.
+pub fn is_url(raw: str) -> bool {
+    try { parse(raw)?; true } catch { Error.Malformed => false }
+}
+
+/// Renders the fragment payload without the leading '#' (Go: Payload).
+pub fn Link.payload(l: Link) -> str {
+    if l.dm {
+        match l.message {
+            .Some(m) => "m/${m.hex()}",
+            .None => "m/".clone(),
+        }
+    } else {
+        let out = "c/${l.community.hex()}"
+        if l.channel is .Some(channel) {
+            out.push("/${channel.hex()}")
+            if l.message is .Some(message) {
+                out.push("/${message.hex()}")
+            }
+        }
+        out
+    }
+}
+
+/// Renders the shareable link under `base`. Any query or fragment on
+/// `base` is dropped, and a trailing slash is not doubled. An empty
+/// base yields the root-relative form `/go#<payload>` (Go: URL).
+pub fn Link.url(l: Link, base: str) -> str {
+    let trimmed = base.trim()
+    let q = find_byte(trimmed, 63u8)
+    let h = find_byte(trimmed, 35u8)
+    let cut = if q < h { q } else { h }
+    let no_query = if cut < trimmed.len() { slice(trimmed, 0u64, cut) } else { trimmed }
+    let cleaned = trim_right_slashes(no_query)
+    "${cleaned}/go#${l.payload()}"
+}
+
+/// Builds a community link under `base` (Go: CommunityURL).
+pub fn community_url(base: str, community: nostr.ID) -> str {
+    Link { community: community, channel: .None, message: .None, dm: false }.url(base)
+}
+
+/// Builds a channel link under `base` (Go: ChannelURL).
+pub fn channel_url(base: str, community: nostr.ID, channel: nostr.ID) -> str {
+    Link { community: community, channel: .Some(channel), message: .None, dm: false }.url(base)
+}
+
+/// Builds a channel-message link under `base` (Go: ChannelMessageURL).
+pub fn channel_message_url(base: str, community: nostr.ID, channel: nostr.ID, message: nostr.ID) -> str {
+    Link { community: community, channel: .Some(channel), message: .Some(message), dm: false }.url(base)
+}
+
+/// Builds a DM-message link under `base` (Go: DirectMessageURL).
+pub fn direct_message_url(base: str, message: nostr.ID) -> str {
+    Link { community: nostr.ZeroID, channel: .None, message: .Some(message), dm: true }.url(base)
+}
+
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of())
+    }
 }

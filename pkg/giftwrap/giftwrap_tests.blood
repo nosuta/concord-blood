@@ -1,0 +1,269 @@
+// Ported from ../concord-go/pkg/giftwrap/giftwrap_test.go.
+namespace concord.giftwrap
+
+priv fn secret_from_seed(seed: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { bytes[i] = seed }
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn author_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+// Deterministic group-like keyset from a seed byte (Go: testGroup).
+priv fn test_group(seed: u8) -> (nostr.SecretKey, nostr.PubKey, [u8; 32]) needs { nostr.Shim } fails { nostr.nip44.Nip44Error } {
+    let sk = secret_from_seed(seed)
+    let pk = sk.public_key()
+    let conv = nostr.nip44.generate_conversation_key(pk, sk)?
+    (sk, pk, conv)
+}
+
+priv fn rumor_event(kind: u16, author: nostr.SecretKey, content: str, created_at: i64, tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.Kind { v: kind }
+    evt.pubkey = author.public_key()
+    evt.content = content.clone()
+    evt.created_at = nostr.Timestamp { secs: created_at }
+    evt.tags = nostr.Tags { items: tags.clone() }
+    evt
+}
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "open wrap accepts compaction timestamp" {
+    // CORD-06: a compaction re-wraps a signed seal into a new epoch, so
+    // the wrap's created_at legitimately differs from the seal's.
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (sk, pk, conv) = test_group(0x42u8)?
+        let author = author_key(0x11u8)
+        let rumor = rumor_event(9u16, author, "compacted", 1686840217i64, [])
+        let seal = build_seal(KindSealEncrypted, rumor, author, conv)?
+        let wrap = wrap_seal(seal, group_adapter(pk, move sk, conv), nostr.Tags { items: [] })?
+        // Re-wrap at a later time, as a compaction would. Blood
+        // ownership is explicit: rebuild the deterministic signer key.
+        let wrap2 = wrap.clone()
+        wrap2.created_at = nostr.Timestamp { secs: seal.created_at.secs + 3600i64 }
+        wrap2.id = wrap2.get_id()
+        wrap2.sign(secret_from_seed(0x42u8))?
+        let view = ReadView { address: pk, conv_key: conv }
+        let opened = open_wrap(wrap2, view)?
+        assert opened.created_at == seal.created_at
+    }
+}
+
+test "stream wrap round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (sk, pk, conv) = test_group(0x42u8)?
+        let author = author_key(0x11u8)
+        let rumor = rumor_event(9u16, author, "Hey chat!", 1686840217i64, [])
+        let seal = build_seal(KindSealEncrypted, rumor, author, conv)?
+        let wrap = wrap_seal(seal, group_adapter(pk, move sk, conv), nostr.Tags { items: [] })?
+
+        // CORD-01 shape: fixed author = stream pubkey, one ephemeral p tag.
+        assert wrap.pubkey == pk
+        assert wrap.kind == KindStreamWrap
+        let ps = wrap.tags.find("p") ?? nostr.Tag { items: [] }
+        assert ps.items.len() >= 2u64 && ps.items[1] != ""
+        assert wrap.tags.items.len() == 1u64
+
+        let view = ReadView { address: pk, conv_key: conv }
+        let opened = open_wrap(wrap, view)?
+        assert opened.kind == KindSealEncrypted
+        assert opened.verify_signature()
+
+        // Encrypted seal: opening the rumor needs the same key.
+        let plain = nostr.nip44.decrypt(opened.content, conv)?
+        let inner = nostr.Event.from_json(plain)?
+        assert inner.content == "Hey chat!" && inner.kind.v == 9u16
+        assert inner.pubkey == author.public_key()
+    }
+}
+
+test "plaintext seal verbatim" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (sk, pk, conv) = test_group(0x43u8)?
+        let author = author_key(0x12u8)
+        let tags: Vec<nostr.Tag> = [nostr.Tag { items: ["vsk", "0"] }]
+        let rumor = rumor_event(3308u16, author, "{\"name\":\"Vector\"}", 1700000000i64, tags)
+        let seal = build_seal(KindSealPlaintext, rumor, author, conv)?
+
+        // Plaintext seal content is the rumor serialized verbatim.
+        assert seal.content.contains("\"kind\":3308")
+        assert seal.content.contains("\"content\":\"{\\\"name\\\":\\\"Vector\\\"}\"")
+
+        let wrap = wrap_seal(seal, group_adapter(pk, move sk, conv), nostr.Tags { items: [] })?
+        let view = ReadView { address: pk, conv_key: conv }
+        let opened = open_wrap(wrap, view)?
+        assert opened.content == seal.content
+    }
+}
+
+test "rewrap plaintext" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (_sk, _pk, _conv) = test_group(0x44u8)?
+        let author = author_key(0x13u8)
+        let eid = repeated("ab", 32u64)
+        let tags: Vec<nostr.Tag> = [
+            nostr.Tag { items: ["vsk", "10"] },
+            nostr.Tag { items: ["eid", eid] },
+        ]
+        let rumor = rumor_event(3308u16, author, "", 1700000001i64, tags)
+        let seal = build_seal(KindSealPlaintext, rumor, author, _conv)?
+
+        // Re-wrap into a different epoch's stream.
+        let (sk2, pk2, conv2) = test_group(0x45u8)?
+        let rewrapped = rewrap_plaintext(seal, group_adapter(pk2, move sk2, conv2))?
+
+        let view2 = ReadView { address: pk2, conv_key: conv2 }
+        let opened = open_wrap(rewrapped, view2)?
+        assert opened.content == seal.content
+        assert opened.created_at == seal.created_at
+    }
+}
+
+test "open wrap rejects foreign address" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (sk, pk, conv) = test_group(0x46u8)?
+        let author = author_key(0x14u8)
+        let rumor = rumor_event(9u16, author, "x", 1i64, [])
+        let seal = build_seal(KindSealEncrypted, rumor, author, conv)?
+        let wrap = wrap_seal(seal, group_adapter(pk, move sk, conv), nostr.Tags { items: [] })?
+
+        let (_other_sk, other_pk, other_conv) = test_group(0x47u8)?
+        let view = ReadView { address: other_pk, conv_key: other_conv }
+        let rejected: bool = try { open_wrap(wrap, view)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "build seal rejects author mismatch" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (author, _pk, conv) = test_group(0x31u8)?
+        let (_other_sk, other, _other_conv) = test_group(0x32u8)?
+        let rumor = rumor_event(9u16, author_key(0x15u8), "test", 1i64, [])
+        // Point the rumor at the other key's pubkey.
+        let rumor2 = rumor.clone()
+        rumor2.pubkey = other
+        let rejected: bool = try { build_seal(KindSealEncrypted, rumor2, author, conv)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "read write key separation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (writer, address, _conv) = test_group(0x51u8)?
+        let (_sk2, _pk2, read_conv) = test_group(0x52u8)?
+        let (author, pubkey, _conv3) = test_group(0x53u8)?
+        let rumor = rumor_event(3308u16, author, "{}", 1i64, [])
+        assert rumor.pubkey == pubkey
+        let seal = build_seal(KindSealPlaintext, rumor, author, read_conv)?
+        let wrap = wrap_seal(seal, group_adapter(address, move writer, read_conv), nostr.Tags { items: [] })?
+        let view = ReadView { address: address, conv_key: read_conv }
+        let _opened = open_wrap(wrap, view)?
+    }
+}
+
+test "envelope validation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (key_sk, address, conv) = test_group(0x54u8)?
+        let (author, pubkey, _conv2) = test_group(0x55u8)?
+        let rumor = rumor_event(9u16, author, "hello", 1i64, [])
+        assert rumor.pubkey == pubkey
+        let seal = build_seal(KindSealEncrypted, rumor, author, conv)?
+        let wrap = wrap_seal(seal, group_adapter(address, move key_sk, conv), nostr.Tags { items: [] })?
+        let view = ReadView { address: address, conv_key: conv }
+
+        let changed_id = wrap.clone()
+        let id_bytes = changed_id.id.bytes
+        id_bytes[0u64] = id_bytes[0u64] ^ 1u8
+        changed_id.id = nostr.ID { bytes: id_bytes }
+        let rejected_id: bool = try { open_wrap(changed_id, view)?; false } catch { _ => true }
+        assert rejected_id
+
+        let changed_sig = wrap.clone()
+        let sig_bytes = changed_sig.sig.bytes
+        sig_bytes[0u64] = sig_bytes[0u64] ^ 1u8
+        changed_sig.sig = nostr.Sig { bytes: sig_bytes }
+        let rejected_sig: bool = try { open_wrap(changed_sig, view)?; false } catch { _ => true }
+        assert rejected_sig
+
+        let changed_content = wrap.clone()
+        changed_content.content.push("x")
+        let rejected_content: bool = try { open_wrap(changed_content, view)?; false } catch { _ => true }
+        assert rejected_content
+
+        let changed_kind = wrap.clone()
+        changed_kind.kind = nostr.Kind { v: 1u16 }
+        let rejected_kind: bool = try { open_wrap(changed_kind, view)?; false } catch { _ => true }
+        assert rejected_kind
+
+        // A seal with a tampered id is rejected at wrap time. The seal
+        // is rebuilt from the deterministic author key (Blood SecretKey
+        // is move-only), then its id byte is flipped.
+        let seal2 = build_seal(KindSealEncrypted, rumor, secret_from_seed(0x55u8), conv)?
+        let seal_bad = seal2.clone()
+        let seal_id_bytes = seal_bad.id.bytes
+        seal_id_bytes[0u64] = seal_id_bytes[0u64] ^ 1u8
+        seal_bad.id = nostr.ID { bytes: seal_id_bytes }
+        let (key_sk2, _addr2, _conv3) = test_group(0x54u8)?
+        let rejected_seal: bool = try { wrap_seal(seal_bad, group_adapter(address, move key_sk2, conv), nostr.Tags { items: [] })?; false } catch { _ => true }
+        assert rejected_seal
+    }
+}
+
+test "plaintext size uses encoded rumor" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (author, pubkey, conv) = test_group(0x56u8)?
+        let big = repeated("x", concord.wire.MaxPlaintextSize)
+        let rumor = rumor_event(9u16, author, big, 1i64, [])
+        assert rumor.pubkey == pubkey
+
+        let rejected_enc: bool = try { build_seal(KindSealEncrypted, rumor, author, conv)?; false } catch { _ => true }
+        assert rejected_enc
+        let rejected_plain: bool = try { build_seal(KindSealPlaintext, rumor, author, conv)?; false } catch { _ => true }
+        assert rejected_plain
+
+        let small = rumor_event(9u16, author, "small", 1i64, [])
+        let seal = build_seal(KindSealPlaintext, small, author, conv)?
+        let opened = open_rumor(seal, conv)?
+        assert opened.sig == nostr.ZeroSig && opened.check_id()
+    }
+}
+
+test "wrap tag validation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (key_sk, address, conv) = test_group(0x57u8)?
+        let rumor = rumor_event(9u16, key_sk, "hello", 1i64, [])
+        let seal = build_seal(KindSealEncrypted, rumor.clone(), key_sk, conv)?
+        let dup_extra = nostr.Tags { items: [nostr.Tag { items: ["p", address.hex()] }] }
+        let rejected_dup: bool = try { wrap_seal(seal, group_adapter(address, move key_sk, conv), dup_extra)?; false } catch { _ => true }
+        assert rejected_dup
+
+        let p = repeated("ab", 32u64)
+        let upper = repeated("AB", 32u64)
+        let bad_cases: Vec<nostr.Tags> = [
+            nostr.Tags { items: [] },
+            nostr.Tags { items: [nostr.Tag { items: ["p", p.clone()] }, nostr.Tag { items: ["p", p.clone()] }] },
+            nostr.Tags { items: [nostr.Tag { items: ["p", upper] }] },
+            nostr.Tags { items: [nostr.Tag { items: ["p", p.clone()] }, nostr.Tag { items: ["version", "1"] }] },
+            nostr.Tags { items: [nostr.Tag { items: ["p", p.clone()] }, nostr.Tag { items: ["expiration", "01"] }] },
+        ]
+        for tags in bad_cases {
+            let rejected: bool = try { validate_wrap_tags(tags)?; false } catch { _ => true }
+            assert rejected
+        }
+        let good = nostr.Tags { items: [nostr.Tag { items: ["p", p] }, nostr.Tag { items: ["expiration", "123"] }] }
+        validate_wrap_tags(good)?
+    }
+}
+
+test "ephemeral wrap kind" {
+    assert KindEphemeralWrap.v == 21059u16 && KindSealEncrypted.v == 20013u16 && KindSealPlaintext.v == 20014u16
+}

@@ -1,3 +1,6 @@
 Package {
     name: "concord.communitylist"
+    deps: [
+        Dep { name: "nostr", source: .Path { path: "../../../nostr-blood" }, allow_ffi: true },
+    ]
 }
