@@ -1,0 +1,115 @@
+# concord-blood TODO
+
+Blood replacement for `../concord-go` (~44.1k non-test lines, ~29.9k test
+lines). Depends on `../nostr-blood`. Reference: Go repo behavior, wire
+format, and test vectors. The engine is already I/O-free (structs +
+channels in Go ⇒ `needs`/`provide` services + tasks in Blood), so the
+bulk ports mechanically; the real work is vectors and the `av` question.
+
+## Phase 0 — Scaffolding
+
+- [ ] `package.blood` / workspace with `nostr` as a path dependency on
+      `../nostr-blood`; pinned `toolchain:`.
+- [ ] Layout decision mirroring `../concord-go`: `pkg/*` low-level
+      packages, `client/` facade, `cmd/` shells.
+- [ ] Test-vector strategy: fixtures copied/adapted from `../concord-go`
+      (wire bytes, fold snapshots); Blood `test` blocks + property tests
+      for parsers/folds.
+
+## Phase 1 — `pkg/wire` (gate for everything)
+
+- [ ] Port byte-level conventions: JSON field order, decimal/hex forms,
+      size/timestamp validation — byte-identical to
+      `../concord-go/pkg/wire`.
+- [ ] Gate: every Go wire vector round-trips byte-identically (encode
+      and decode). No other package starts before this passes, because
+      interop depends on it.
+
+## Phase 2 — Low-level protocol packages (pure logic)
+
+- [ ] `pkg/ordering`: port `fracdex` (single-file fractional-index
+      algorithm, `KeyBetween`/`NKeysBetween`).
+- [ ] `pkg/stream`: rumor encoding/decoding + metrics.
+- [ ] `pkg/ephemeral`, `pkg/typing`, `pkg/pins`, `pkg/discover`:
+      small state machines.
+- [ ] `pkg/giftwrap`: seal/open on nostr-blood nip59.
+- [ ] `pkg/invite`, `pkg/join`, `pkg/dm`, `pkg/communitylist`,
+      `pkg/golink`: invite/join-request/DM flows.
+
+## Phase 3 — Crypto-dependent packages
+
+- [ ] `pkg/ckdf`: HKDF derivation (nostr-blood/nip44 helpers) +
+      `ScalarNormalize` — needs secp256k1 scalar tweak/add operations
+      exposed by nostr-blood's C shim (seckey_tweak_add, pubkey tweak,
+      combine). Coordinate the shim extension in ../nostr-blood Phase 3.
+- [ ] `pkg/voice`: CORD-07 call keys, grants, presence, moderation,
+      media framing (protocol logic only — no transport, no SDES media).
+- [ ] `pkg/rekey` + `pkg/community` epoch rekeying on top of ckdf.
+
+## Phase 4 — Store
+
+- [ ] `pkg/store`: Store boundary, `MemStore`, `PutNew`/IDs, `Syncer`,
+      codec — port `storetest` suite first (it defines the contract).
+- [ ] SQLite store on `bsqlite`/`sql.sqlite` (native files). Keep the
+      driver boundary so the web store can swap in later.
+- [ ] Web persistence (later, with blooder): OPFS-backed store via JS
+      host shim (export/import image), mirroring go-wasmsqlite usage in
+      the Go stack.
+
+## Phase 5 — Community fold + client facade
+
+- [ ] `pkg/community`: community state, channels, roles, permissions,
+      compaction/refounding seed paths (CORD-02/06), disappearing
+      messages. Port fold vectors before the fold itself.
+- [ ] `client`: `Client` facade, session, event bus, warm-open caches
+      (persisted fold snapshot, opened rumors, latest watermark).
+      Server-streaming equivalents become scoped Blood tasks; drop the
+      Go `context.Context` parameter threading in favor of task scopes.
+- [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
+      quotes — port in dependency order; Go client tests (~17k lines)
+      are the spec, prioritized by wire-visible behavior.
+
+## Phase 6 — Frontends
+
+- [ ] `cmd/concord-cli`: thin shell (`@derive(cli)`-generated parsing or
+      hand-rolled), SQLite default path `~/.concord/store.db`, `--offline`
+      mode preserved. Keep it thin: no protocol logic in the shell.
+- [ ] `cmd/concord-broker`: blind CORD-07 SFU token broker as a Blood
+      `http` server (TLS termination in front, per Blood's unaudited-TLS
+      guidance).
+- [ ] GUI integration path: consumed via ../blooder handlers (same role
+      concord-go played through godash). No direct GUI dependency here.
+
+## Phase 7 — `av` decision gate (blocks nothing else; decide before Phase 5 ends)
+
+`../concord-go/av` is a separate Go module: headless CORD-07 bot on
+LiveKit server-sdk + Pion WebRTC + Opus. Blood has no WebRTC/LiveKit
+equivalent. Options:
+
+- [ ] **(A) Keep `av` in Go**, tied to the Go concord-go engine (the bot
+      then does not benefit from concord-blood; two engines to maintain).
+- [ ] **(B) Rewrite `av` in Blood over FFI** (e.g. libdatachannel +
+      libopus via `c_sources`/`extern service`): largest single chunk,
+      needs its own spike (DTLS/SRTP/opus encode) before estimating.
+- [ ] **(C) Drop the headless bot** from the Blood stack; voice is
+      frontend-provided (GUI/blooder), broker stays (Phase 6).
+
+Recommendation to evaluate: A short-term, C only if a Blood-native bot
+becomes a product requirement.
+
+## Phase 8 — Interop & parity
+
+- [ ] Cross-implementation checks: communities/events created by the Go
+      CLI fold identically here and vice versa (use the Go repo's live
+      fixture communities via env-provided keys; never commit keys).
+- [ ] Disappearing-message, compaction/refounding, and rekeying edge
+      cases from Go tests all green.
+- [ ] Release/tie-in note: GUI (`../nosuta`) pins concord via blooder;
+      publish tags here first, then bump there (same flow as Go).
+
+## Open questions
+
+- `av`: A / B / C above.
+- `fracdex`: port the algorithm or find a Blood-native equivalent?
+- Web store: OPFS shimming ownership (here vs blooder web host)?
+- Which Go client test subsets are must-pass v1 vs follow-up?
