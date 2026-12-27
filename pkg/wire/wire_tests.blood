@@ -1,0 +1,85 @@
+// Ported from ../concord-go/pkg/wire/wire_test.go. Every Go assertion is
+// ported; ParseMS asserts exact values where Go asserted ranges. The
+// round-trip properties cover MS(), which the Go suite exercises only
+// indirectly through ParseMS (see docs/testing.md).
+namespace concord.wire
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn event_with(secs: i64, tags: Vec<nostr.Tag>) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.created_at = nostr.Timestamp { secs: secs }
+    evt.tags = nostr.Tags { items: tags.clone() }
+    evt
+}
+
+test "normalize hex" {
+    assert normalize_hex(repeated("AB", 32u64))? == repeated("ab", 32u64)
+    for bad in ["", repeated("a", 63u64), repeated("a", 65u64), repeated("z", 64u64)] {
+        let rejected: bool = try { normalize_hex(bad)?; false } catch { Error.InvalidHex => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "canonical numbers" {
+    for value in [0u64, 1u64, 999u64, std.u64.MAX] {
+        assert parse_tag_number(tag_number(value))? == value
+    }
+    for bad in ["", "+1", "-1", "00", "01", " 1", "1.0", "18446744073709551616"] {
+        let rejected: bool = try { parse_tag_number(bad)?; false } catch { Error.NotCanonical => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "tag number round-trip property" {
+    verify.property(seed: 494, trials: 200) { mut t =>
+        let bits = t.draw<u64>()
+        try { parse_tag_number(tag_number(bits))? == bits } catch { _ => false }
+    }
+}
+
+test "parse ms" {
+    assert parse_ms(event_with(2i64, []))? == Millis { v: 2000i64 }
+    assert parse_ms(event_with(2i64, [nostr.Tag { items: ["ms", "0"] }]))? == Millis { v: 2000i64 }
+    assert parse_ms(event_with(2i64, [nostr.Tag { items: ["ms", "999"] }]))? == Millis { v: 2999i64 }
+
+    let missing_value: bool = try { parse_ms(event_with(2i64, [nostr.Tag { items: ["ms"] }]))?; false } catch { Error.InvalidMsTag => true, _ => ? }
+    assert missing_value
+    let too_large: bool = try { parse_ms(event_with(2i64, [nostr.Tag { items: ["ms", "1000"] }]))?; false } catch { Error.InvalidMsTag => true, _ => ? }
+    assert too_large
+    let signed: bool = try { parse_ms(event_with(2i64, [nostr.Tag { items: ["ms", "-1"] }]))?; false } catch { Error.InvalidMsTag => true, _ => ? }
+    assert signed
+    let leading_zero: bool = try { parse_ms(event_with(2i64, [nostr.Tag { items: ["ms", "01"] }]))?; false } catch { Error.InvalidMsTag => true, _ => ? }
+    assert leading_zero
+    let duplicate: bool = try { parse_ms(event_with(2i64, [nostr.Tag { items: ["ms", "1"] }, nostr.Tag { items: ["ms", "2"] }]))?; false } catch { Error.InvalidMsTag => true, _ => ? }
+    assert duplicate
+
+    let negative: bool = try { parse_ms(event_with(-1i64, []))?; false } catch { Error.InvalidTimestamp => true, _ => ? }
+    assert negative
+    let overflow: bool = try { parse_ms(event_with(std.i64.MAX, []))?; false } catch { Error.InvalidTimestamp => true, _ => ? }
+    assert overflow
+}
+
+test "ms tag round-trip" {
+    for t in [0i64, 1i64, 999i64, 1000i64, 2000i64, 2999i64, 1700000000123i64] {
+        assert parse_ms(event_with(t / 1000i64, [ms(Millis { v: t })]))? == Millis { v: t }
+    }
+    assert ms(Millis { v: 2000i64 }).items == ["ms", "0"]
+    assert ms(Millis { v: 2999i64 }).items == ["ms", "999"]
+}
+
+test "size limits" {
+    check_plaintext(MaxPlaintextSize)?
+    let too_large: bool = try { check_plaintext(MaxPlaintextSize + 1u64)?; false } catch { Error.PlaintextTooLarge => true, _ => ? }
+    assert too_large
+
+    let ok: [u8; 65536] = [0u8; 65536]
+    check_event_size(ok)?
+    let big: [u8; 65537] = [0u8; 65537]
+    let over: bool = try { check_event_size(big)?; false } catch { Error.EventTooLarge => true, _ => ? }
+    assert over
+}

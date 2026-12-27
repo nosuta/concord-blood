@@ -3,4 +3,5 @@ Package {
     deps: [
         Dep { name: "nostr", source: .Path { path: "../../../nostr-blood" }, allow_ffi: true },
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

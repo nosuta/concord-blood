@@ -40,12 +40,20 @@ are this repo's gate (see AGENTS.md).
 
 ## Phase 1 — `pkg/wire` (gate for everything)
 
-- [ ] Port byte-level conventions: JSON field order, decimal/hex forms,
+- [x] Port byte-level conventions: JSON field order, decimal/hex forms,
       size/timestamp validation — byte-identical to
-      `../concord-go/pkg/wire`.
-- [ ] Gate: every Go wire vector round-trips byte-identically (encode
-      and decode). No other package starts before this passes, because
-      interop depends on it.
+      `../concord-go/pkg/wire`. Done in `pkg/wire/wire.blood`:
+      `tag_number`/`parse_tag_number` (canonical decimal, overflow
+      rejected), `normalize_hex` (64-char, lowercased), `ms`/`parse_ms`
+      (`Millis` struct; Go's negative-`Millis` wrap preserved), size
+      caps, and an `Error` enum mirroring Go's sentinel errors.
+- [x] Gate: every Go wire vector round-trips byte-identically (encode
+      and decode). `pkg/wire/wire_tests.blood` ports all four Go tests
+      (exact `ParseMS` values where Go asserted ranges; specific
+      `Error` variants where Go compared sentinels) plus a
+      `verify.property` round-trip and an `ms` round-trip covering
+      `MS()`, which Go tests only indirectly. `go test ./pkg/wire/`
+      passes in `../concord-go`; scoped Blood check/test green.
 
 ## Phase 2 — Low-level protocol packages (pure logic)
 

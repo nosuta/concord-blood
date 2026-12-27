@@ -3,8 +3,8 @@
 // packages are composed here. Scaffold only (Phase 0).
 namespace concord.client
 
-pub fn scaffold_wire_kind() -> u16 { concord.wire.scaffold_nostr_kind() }
+pub fn scaffold_marker() -> str { concord.wire.tag_number(1u64) }
 
 test "scaffold: wire dep resolves through client" {
-    assert scaffold_wire_kind() == 1u16
+    assert scaffold_marker() == "1"
 }

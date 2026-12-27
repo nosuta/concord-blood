@@ -105,5 +105,6 @@ Phase 0 scaffolding done: per-package Blood packages under `pkg/`,
 `client/`, and `cmd/` (stubs only), parent workspace at
 `../workspace.blood` with the toolchain pin and the `nostr` path dep
 wired (wire -> nostr proven; client/cli chain on top). Test-vector
-strategy in `docs/testing.md`. `docs/TODO.md` holds the order of work
-and the `av` decision gate.
+strategy in `docs/testing.md`. Phase 1 done: `pkg/wire` ported
+byte-identically to Go (all Go vectors green in both repos). Phase 2
+next. `docs/TODO.md` holds the order of work and the `av` decision gate.
