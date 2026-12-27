@@ -43,10 +43,18 @@ suites define correctness. This repository depends on `../nostr-blood`
 
 ## Dependencies
 
-- **nostr-blood is a sibling Blood package**, consumed via a path dependency
-  (`Dep { name: "nostr", source: .Path { path: "../nostr-blood" } }` in a
-  workspace, exact spelling per `blood guide packages`). Do not vendor or
-  fork its internals here; crypto/transport gaps are fixed in nostr-blood.
+- **nostr-blood is a sibling Blood package**, consumed via a path dependency.
+  Blood resolves `.Path` deps only between members of a workspace declared
+  at the packages' common ancestor, so the workspace is `../workspace.blood`
+  (parent directory, *outside* this repo): members are `concord-blood/pkg/*`,
+  `concord-blood/client`, `concord-blood/cmd/*`, and `nostr-blood`, and the
+  pinned `toolchain:` lives there (root-only in a workspace;
+  `nostr-blood/package.blood` no longer declares one). From a package in
+  `pkg/<x>/` the dep path is `../../../nostr-blood`; `client`/`cmd` depend
+  on workspace members by name (no `source:`). This repo therefore only
+  builds in the sibling layout, beside `../nostr-blood` under one parent.
+  Do not vendor or fork its internals here; crypto/transport gaps are fixed
+  in nostr-blood.
 - **SQLite**: native via `bsqlite` + `sql.sqlite` (Blood packages). The web
   persistence story (OPFS via a JS host shim) is a later phase — see
   `docs/TODO.md`. Keep the `store` boundary driver-agnostic: `MemStore` for
@@ -58,11 +66,19 @@ suites define correctness. This repository depends on `../nostr-blood`
 ## Verify before finishing
 
 ```sh
-blood check
-blood test
+# Scoped per package (this repo's gate):
+blood check concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli concord.broker
+blood test concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli concord.broker
 # Wasm builds need the wasi environment first:
 source ~/.local/wasi-sdk-env.sh
 ```
+
+Plain `blood check` / `blood test` with no targets covers the whole
+parent workspace (`../workspace.blood`), including the separately
+developed `nostr-blood` member; its in-progress changes can
+transiently break plain runs (even at load time). The scoped commands
+above are the gate for this repo; run the plain ones too when the
+sibling tree is green.
 
 - Port test vectors from `../concord-go` alongside the code they cover;
   a package without passing vectors is not done. The Go client test suite
@@ -77,7 +93,7 @@ source ~/.local/wasi-sdk-env.sh
 |---|---|
 | `pkg/wire/` | byte-level wire conventions (public contract) |
 | `pkg/ckdf/` | key derivation (needs secp scalar ops from nostr-blood) |
-| `pkg/community/`, `pkg/stream/`, `pkg/giftwrap/`, `pkg/invite/`, `pkg/join/`, `pkg/rekey/`, `pkg/ephemeral/`, `pkg/pins/`, `pkg/typing/`, `pkg/voice/`, `pkg/dm/`, `pkg/discover/`, `pkg/ordering/` | low-level protocol packages |
+| `pkg/community/`, `pkg/stream/`, `pkg/giftwrap/`, `pkg/invite/`, `pkg/join/`, `pkg/rekey/`, `pkg/ephemeral/`, `pkg/pins/`, `pkg/typing/`, `pkg/voice/`, `pkg/dm/`, `pkg/discover/`, `pkg/ordering/`, `pkg/communitylist/`, `pkg/golink/` | low-level protocol packages |
 | `pkg/store/` | Store boundary, MemStore, SQLite store, syncer |
 | `client/` | engine facade: Client, session, event bus, warm-open caches |
 | `cmd/concord-cli/`, `cmd/concord-broker/` | thin CLI + blind SFU token broker (HTTP) |
@@ -85,5 +101,9 @@ source ~/.local/wasi-sdk-env.sh
 
 ## Status
 
-Scaffolding phase. `docs/TODO.md` holds the order of work and the `av`
-decision gate.
+Phase 0 scaffolding done: per-package Blood packages under `pkg/`,
+`client/`, and `cmd/` (stubs only), parent workspace at
+`../workspace.blood` with the toolchain pin and the `nostr` path dep
+wired (wire -> nostr proven; client/cli chain on top). Test-vector
+strategy in `docs/testing.md`. `docs/TODO.md` holds the order of work
+and the `av` decision gate.

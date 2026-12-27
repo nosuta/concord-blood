@@ -1,0 +1,9 @@
+// DM flows. Ported from ../concord-go/pkg/dm/ in Phase 2
+// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+namespace concord.dm
+
+pub fn scaffold_marker() -> str { "concord.dm" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.dm"
+}

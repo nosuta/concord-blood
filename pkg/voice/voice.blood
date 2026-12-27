@@ -1,0 +1,9 @@
+// Voice protocol logic. Ported from ../concord-go/pkg/voice/ in
+// Phase 3 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+namespace concord.voice
+
+pub fn scaffold_marker() -> str { "concord.voice" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.voice"
+}

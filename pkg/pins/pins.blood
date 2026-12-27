@@ -1,0 +1,9 @@
+// Pins. Ported from ../concord-go/pkg/pins/ in Phase 2
+// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+namespace concord.pins
+
+pub fn scaffold_marker() -> str { "concord.pins" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.pins"
+}

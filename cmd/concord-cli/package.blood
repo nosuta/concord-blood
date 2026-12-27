@@ -1,0 +1,6 @@
+Package {
+    name: "concord.cli"
+    deps: [
+        Dep { name: "concord.client", allow_ffi: true },
+    ]
+}

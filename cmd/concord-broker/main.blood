@@ -1,0 +1,10 @@
+// concord-broker shell. Ported from ../concord-go/cmd/concord-broker/
+// in Phase 6 (see docs/TODO.md). Blind CORD-07 SFU token broker.
+// Scaffold only (Phase 0): no server yet.
+namespace concord.broker
+
+pub fn main() {}
+
+test "scaffold: main runs" {
+    main()
+}

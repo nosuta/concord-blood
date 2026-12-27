@@ -1,0 +1,9 @@
+// Epoch rekeying. Ported from ../concord-go rekey logic in Phase 3
+// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+namespace concord.rekey
+
+pub fn scaffold_marker() -> str { "concord.rekey" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.rekey"
+}

@@ -8,13 +8,35 @@ bulk ports mechanically; the real work is vectors and the `av` question.
 
 ## Phase 0 — Scaffolding
 
-- [ ] `package.blood` / workspace with `nostr` as a path dependency on
-      `../nostr-blood`; pinned `toolchain:`.
-- [ ] Layout decision mirroring `../concord-go`: `pkg/*` low-level
-      packages, `client/` facade, `cmd/` shells.
-- [ ] Test-vector strategy: fixtures copied/adapted from `../concord-go`
-      (wire bytes, fold snapshots); Blood `test` blocks + property tests
-      for parsers/folds.
+- [x] Workspace with `nostr` as a path dependency on `../nostr-blood`;
+      pinned `toolchain:`. Blood resolves `.Path` deps only between
+      members of a workspace declared at the packages' common ancestor,
+      so the workspace lives at `../workspace.blood` (parent of this
+      repo, not part of it) with members `concord-blood/pkg/*`,
+      `concord-blood/client`, `concord-blood/cmd/*`, and `nostr-blood`;
+      the `toolchain: "0.0.25"` pin is there (root-only in a workspace).
+      `nostr-blood/package.blood` dropped its own `toolchain:` row for
+      the same reason. Consequence: this repo only builds in the
+      sibling layout (`concord-blood/` beside `nostr-blood/`).
+- [x] Layout decision mirroring `../concord-go`: `pkg/*` low-level
+      packages, `client/` facade, `cmd/` shells. Each is its own Blood
+      package (`concord.wire`, `concord.ckdf`, ..., `concord.client`,
+      `concord.cli`, `concord.broker`) with a `scaffold_marker` stub
+      until its phase ports it; inter-package deps are declared per
+      package as the port needs them (Phase 0 wires only
+      wire -> nostr -> client/cli to prove the chain).
+- [x] Test-vector strategy: see `docs/testing.md` — vectors inline in
+      sibling `*_tests.blood` beside the code (mirroring Go and
+      nostr-blood; no `testdata/` tree), names mirroring Go test names,
+      byte-exact round-trips for wire-visible behavior, seeded/Tape +
+      `verify` property tests for parsers/folds.
+
+Verified at scaffold time: the scoped per-package `blood check` /
+`blood test` over all 21 concord packages pass (21/21 tests), and a
+plain workspace-wide run also passed including the `nostr-blood`
+member. Plain runs cover that separately-developed member, so its
+in-progress changes can transiently break them; the scoped commands
+are this repo's gate (see AGENTS.md).
 
 ## Phase 1 — `pkg/wire` (gate for everything)
 

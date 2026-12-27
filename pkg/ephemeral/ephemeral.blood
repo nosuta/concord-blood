@@ -1,0 +1,9 @@
+// Ephemeral messages. Ported from ../concord-go/pkg/ephemeral/ in
+// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+namespace concord.ephemeral
+
+pub fn scaffold_marker() -> str { "concord.ephemeral" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.ephemeral"
+}

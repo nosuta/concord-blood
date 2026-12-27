@@ -1,0 +1,9 @@
+// Ordering (fracdex). Ported from ../concord-go/pkg/ordering/ in
+// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+namespace concord.ordering
+
+pub fn scaffold_marker() -> str { "concord.ordering" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.ordering"
+}

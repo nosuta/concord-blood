@@ -1,0 +1,9 @@
+// Discover. Ported from ../concord-go/pkg/discover/ in Phase 2
+// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+namespace concord.discover
+
+pub fn scaffold_marker() -> str { "concord.discover" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.discover"
+}

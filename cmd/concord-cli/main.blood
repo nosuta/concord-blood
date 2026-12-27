@@ -1,0 +1,10 @@
+// concord-cli shell. Ported from ../concord-go/cmd/concord-cli/ in
+// Phase 6 (see docs/TODO.md). Thin process boundary only: protocol
+// work delegates to concord.client. Scaffold only (Phase 0).
+namespace concord.cli
+
+pub fn main() {}
+
+test "scaffold: main runs" {
+    main()
+}

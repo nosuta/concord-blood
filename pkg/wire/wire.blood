@@ -1,0 +1,10 @@
+// Wire conventions. Ported from ../concord-go/pkg/wire/ in Phase 1
+// (see docs/TODO.md). Byte-identical to the Go implementation.
+// Scaffold only (Phase 0): the marker proves the nostr path dep resolves.
+namespace concord.wire
+
+pub fn scaffold_nostr_kind() -> u16 { nostr.Kind { v: 1u16 }.v }
+
+test "scaffold: nostr dep resolves" {
+    assert scaffold_nostr_kind() == 1u16
+}

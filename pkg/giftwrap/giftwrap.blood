@@ -1,0 +1,9 @@
+// Giftwrap seal/open. Ported from ../concord-go/pkg/giftwrap/ in
+// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+namespace concord.giftwrap
+
+pub fn scaffold_marker() -> str { "concord.giftwrap" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.giftwrap"
+}

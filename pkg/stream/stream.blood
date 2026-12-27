@@ -1,0 +1,9 @@
+// Stream / rumor encoding. Ported from ../concord-go/pkg/stream/ in
+// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+namespace concord.stream
+
+pub fn scaffold_marker() -> str { "concord.stream" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.stream"
+}

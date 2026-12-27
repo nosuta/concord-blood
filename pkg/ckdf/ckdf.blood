@@ -1,0 +1,9 @@
+// CKDF key derivation. Ported from ../concord-go/pkg/ckdf/ in Phase 3
+// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+namespace concord.ckdf
+
+pub fn scaffold_marker() -> str { "concord.ckdf" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.ckdf"
+}

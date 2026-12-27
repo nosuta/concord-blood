@@ -1,0 +1,9 @@
+// Store boundary. Ported from ../concord-go/pkg/store/ in Phase 4
+// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+namespace concord.store
+
+pub fn scaffold_marker() -> str { "concord.store" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.store"
+}

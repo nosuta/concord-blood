@@ -1,0 +1,9 @@
+// Community list. Ported from ../concord-go/pkg/communitylist/ in
+// Phase 2 (see docs/TODO.md). Scaffold only (Phase 0): no logic yet.
+namespace concord.communitylist
+
+pub fn scaffold_marker() -> str { "concord.communitylist" }
+
+test "scaffold marker" {
+    assert scaffold_marker() == "concord.communitylist"
+}
