@@ -1,0 +1,168 @@
+// Chat tail probes for unread badges. Ported from
+// ../concord-go/client/tails.go (SyncChatTails,
+// chatProbeSince).
+//
+// Blood adaptation: the pool fetch is per-channel
+// sequential (Blood's Pool has no coalesced multi-filter
+// fetch yet); the since bound and stored-count semantics
+// are the same. No folding and no cursor movement: wraps
+// are stored (and, because Blood store reads serve cached
+// rumors, opened+cached on the way in), so a frontend can
+// run this on a timer without flooding itself with
+// MessageEvents.
+namespace concord.client
+
+/// Bounds how many of a community's newest chat wraps one
+/// tail probe accepts per channel (Go:
+/// DefaultChatTailLimit).
+pub const DefaultChatTailLimit: u64 = 200u64
+
+/// Overlap seconds re-read behind the cached newest
+/// timestamp so same-second late wraps are not skipped
+/// (Go: chatProbeSince's two-minute overlap).
+pub const ChatTailProbeOverlapSecs: i64 = 120i64
+
+priv fn chat_probe_since(s: Session, chat: Vec<PlaneScope>) -> Option<i64> {
+    let since: Option<i64> = .None
+    for sc in chat.clone() {
+        let entry = s.latest_message(sc.channel_id)
+        let at = match entry {
+            .Some(e) => {
+                if !e.cached || e.at.v <= 0i64 {
+                    return .None
+                }
+                e.at.v / 1000i64
+            }
+            .None => return .None,
+        }
+        match since.clone() {
+            .Some(cur) => {
+                if at < cur {
+                    since = .Some(at)
+                }
+            }
+            .None => since = .Some(at),
+        }
+    }
+    match since {
+        .Some(v) => {
+            if v > ChatTailProbeOverlapSecs {
+                .Some(v - ChatTailProbeOverlapSecs)
+            } else if v > 0i64 {
+                .Some(1i64)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn forget_latest_channels(mut s: Session, channels: Vec<[u8; 32]>) -> () {
+    let kept: Vec<LatestMessage> = []
+    for entry in s.latest.clone() {
+        let affected = false
+        for ch in channels.clone() {
+            if entry.channel_id == ch {
+                affected = true
+            }
+        }
+        if !affected {
+            kept.push(entry.clone())
+        }
+    }
+    s.latest = kept
+}
+
+/// Fetches the newest Chat Plane wraps of every held
+/// channel's current epoch and stores the ones this store
+/// lacks (Go: Session.SyncChatTails). One bounded request
+/// per channel, no history backfill, no cursor movement,
+/// no folding, and no MessageEvents. Returns how many
+/// wraps were newly stored. When every channel has a
+/// cached newest timestamp the filters share a since bound
+/// (oldest cached second minus the overlap) so relays
+/// return only what is genuinely new.
+pub fn Session.sync_chat_tails(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, limit: u64, timeout_ms: u64) -> u64 needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let effective_limit = if limit == 0u64 {
+        DefaultChatTailLimit
+    } else {
+        limit
+    }
+    let all_scopes: Option<Vec<PlaneScope>> = try { .Some(s.scopes()?) } catch {
+        _ => .None,
+    }
+    let all_scopes = match all_scopes {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let chat: Vec<PlaneScope> = []
+    for sc in all_scopes.clone() {
+        if sc.plane == concord.community.PlaneChat && sc.has_channel {
+            chat.push(sc.clone())
+        }
+    }
+    if chat.len() == 0u64 {
+        return 0u64
+    }
+    let since = chat_probe_since(s.clone(), chat.clone())
+    let batch: Vec<concord.store.Event> = []
+    let rumors: Vec<concord.store.Rumor> = []
+    let affected: Vec<[u8; 32]> = []
+    let counters = concord.stream.Counters.new()
+    for sc in chat.clone() {
+        let filter = nostr.Filter.new()
+        filter.kinds = .Some([nostr.KindGiftWrap, concord.giftwrap.KindEphemeralWrap])
+        filter.authors = .Some([sc.address])
+        filter.limit = effective_limit.to_i64()
+        match since.clone() {
+            .Some(secs) => filter.since = nostr.Timestamp { secs: secs },
+            .None => {}
+        }
+        let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+            _ => []
+        }
+        let channel_of = sc.channel_id
+        for ev in events.clone() {
+            if ev.pubkey != sc.address || !ev.check_id() {
+                continue
+            }
+            batch.push(concord.store.Event { scope: concord.store.Scope { community: s.community_id, address: ev.pubkey }, event: ev.clone() })
+            // Blood store reads serve cached rumors, so open
+            // what we store and cache it after put_new below
+            // (Go defers opening to LatestMessageAt's scan;
+            // same observable reads).
+            match try_open_scope(sc.clone(), ev.clone(), counters) {
+                .Some(opened) => rumors.push(concord.store.Rumor { scope: concord.store.Scope { community: s.community_id, address: ev.pubkey }, id: ev.id, event: opened.rumor.clone() }),
+                .None => {}
+            }
+            let known = false
+            for existing in affected.clone() {
+                if existing == channel_of {
+                    known = true
+                }
+            }
+            if !known {
+                affected.push(channel_of)
+            }
+        }
+    }
+    if batch.len() == 0u64 {
+        return 0u64
+    }
+    let stored: u64 = try { concord.store.Store.put_new(batch.clone())? } catch {
+        _ => 0u64,
+    }
+    if rumors.len() != 0u64 {
+        let _cached: bool = try { concord.store.Store.put_rumors(rumors.clone())?; true } catch {
+            _ => false,
+        }
+    }
+    if stored == 0u64 {
+        return 0u64
+    }
+    // LatestMessageAt answers from its cache until it is
+    // invalidated, so channels that gained wraps rescan.
+    forget_latest_channels(mut s, affected.clone())
+    stored
+}

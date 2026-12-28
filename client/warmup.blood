@@ -1,0 +1,139 @@
+// Login warm-up: eagerly catch up every membership so the
+// first open paints from the local store. Ported from
+// ../concord-go/client/warmup.go (WarmupCommunities).
+//
+// Blood adaptation: sessions are values, so each phase
+// rewrites the registry session after its sync (Go mutates
+// through pointers). The work runs sequentially: Go's
+// concurrency cap only overlaps relay round-trips, and
+// Blood frontends drive this from one scoped task. The
+// rekey catch-up Go performs inside Sync is the caller's
+// composition step (catch_up_rekeys), as elsewhere.
+namespace concord.client
+
+/// Default cap encoding for WarmupOptions.Concurrency
+/// (Go: DefaultWarmupConcurrency = 4; sequential in Blood).
+pub const DefaultWarmupConcurrency: u64 = 4u64
+
+/// Default cap on channel newest-page pulls per membership
+/// (Go: DefaultWarmupChannels = 200).
+pub const DefaultWarmupChannels: u64 = 200u64
+
+/// Bounds Client.warmup_communities (Go: WarmupOptions).
+/// Zero fields take the defaults.
+pub struct WarmupOptions {
+    /// Retained for parity; Blood runs sequentially.
+    pub concurrency: u64,
+    /// Caps channel pulls per membership.
+    pub max_channels: u64,
+    /// Skips the Community List refresh first.
+    pub skip_list: bool,
+    /// Skips the per-channel newest-page pull (state sweep only).
+    pub skip_channels: bool,
+    /// Limits the warm-up to one community; zero warms every
+    /// restored membership.
+    pub only: [u8; 32],
+}
+
+/// The default warm-up options (Go: WarmupOptions{}).
+pub fn default_warmup_options() -> WarmupOptions {
+    WarmupOptions {
+        concurrency: 0u64,
+        max_channels: 0u64,
+        skip_list: false,
+        skip_channels: false,
+        only: [0u8; 32],
+    }
+}
+
+/// What a login warm-up accomplished (Go: WarmupResult).
+/// Every field is best-effort: a dead relay or an
+/// undecryptable channel is skipped, never fatal.
+pub struct WarmupResult {
+    /// Memberships whose state planes were swept.
+    pub communities: u64,
+    /// Channels whose newest page was pulled.
+    pub channels: u64,
+    /// Decryptable chat wraps stored across those channels.
+    pub messages: u64,
+}
+
+/// Eagerly catches up every membership of account (Go:
+/// Client.WarmupCommunities): the Community List refresh
+/// (unless skipped), then each membership's state planes,
+/// then the newest page of every channel (unless skipped),
+/// capped per membership. Fails NoAccount for an
+/// unregistered account.
+pub fn Client.warmup_communities(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, opts: WarmupOptions, now: concord.wire.Millis, timeout_ms: u64) -> WarmupResult needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error } {
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    let max_channels = if opts.max_channels == 0u64 {
+        DefaultWarmupChannels
+    } else {
+        opts.max_channels
+    }
+    if !opts.skip_list {
+        let _opened: Vec<[u8; 32]> = c.sync_community_list(mut pool, config.clone(), account, signer.clone(), now, timeout_ms)
+    }
+    let sessions_all = ordered_account_sessions(c.clone(), account)
+    let sessions: Vec<Session> = []
+    for sess in sessions_all.clone() {
+        if opts.only == [0u8; 32] || sess.community_id == opts.only {
+            sessions.push(sess.clone())
+        }
+    }
+    let result = WarmupResult { communities: 0u64, channels: 0u64, messages: 0u64 }
+    if sessions.len() == 0u64 {
+        return result
+    }
+    result.communities = sessions.len()
+    // Phase 1: sweep and fold every membership's state
+    // planes, persisting the opened-rumor cache.
+    for sess in sessions.clone() {
+        let work = sess.clone()
+        let synced: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(work.sync_state(mut pool, work.relays.clone(), config.clone(), timeout_ms, now)?) } catch {
+            _ => .None,
+        }
+        match synced {
+            .Some(_r) => list_replace_session(mut c, account, sess.community_id, work.clone()),
+            .None => {}
+        }
+    }
+    if opts.skip_channels {
+        return result
+    }
+    // Phase 2: pull the newest page of every channel,
+    // capped per membership. Channels are known only after
+    // phase 1's fold.
+    let refreshed = ordered_account_sessions(c.clone(), account)
+    for sess in refreshed.clone() {
+        if opts.only != [0u8; 32] && sess.community_id != opts.only {
+            continue
+        }
+        let work = sess.clone()
+        let channels = work.channels()
+        let take = if channels.len() > max_channels {
+            max_channels
+        } else {
+            channels.len()
+        }
+        let i = 0u64
+        while i < take {
+            let ch_id = channels[i].id
+            let res: Option<SyncResult> = try { let (r, _evs) = work.sync_channel(mut pool, work.relays.clone(), config.clone(), ch_id, timeout_ms, now)?; .Some(r) } catch {
+                _ => .None,
+            }
+            match res {
+                .Some(r) => {
+                    result.channels += 1u64
+                    result.messages += r.stored
+                    list_replace_session(mut c, account, sess.community_id, work.clone())
+                }
+                .None => {}
+            }
+            i += 1u64
+        }
+    }
+    result
+}

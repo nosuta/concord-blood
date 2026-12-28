@@ -487,8 +487,7 @@ under option (B).
       preserving private items). Reference fetches landed
       (`client/fetch.blood` FetchNaddr/FetchNevent/PreviewInvite).
       Test-only gaps where
-      the implementation exists: sync chat tails, warmup sweeps,
-      writer scopes, live-group coalescing (Blood subscribes
+      the implementation exists: writer scopes, live-group coalescing (Blood subscribes
       per-scope), liveSince, opened-cache fold, latest-message
       persisted watermark (Blood rescans the store instead),
       profile index bounds, channel-overwrite/kick/grant key

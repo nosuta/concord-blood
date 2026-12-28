@@ -1,0 +1,231 @@
+// Warm-up and chat-tail tests: sync_chat_tails gates and
+// live tail storage, warmup gates, and a live login
+// warm-up (state sweep + channel pulls). Adapted from Go's
+// tails_test.go and warmup_test.go vectors.
+namespace concord.client
+
+priv fn wu_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn wu_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn wu_signer(sk: nostr.SecretKey) -> nostr.KeySigner {
+    let copy = nostr.SecretKey.from_slice(sk.bytes()) ?? nostr.SecretKey.zero()
+    nostr.KeySigner.new(move copy)
+}
+
+test "sync chat tails without channels stores nothing" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner_pub = wu_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let pool = nostr.transport.Pool.new()
+            let stored = s.sync_chat_tails(mut pool, [], wu_config(), 0u64, 100u64)
+            pool.close("test")
+            assert stored == 0u64
+        }
+    }
+}
+
+test "warmup gates unknown account and empty memberships" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = wu_key(1u8)
+            let owner_pub = owner.public_key()
+            let c = new_client(default_config())?
+            let stranger = wu_key(9u8).public_key()
+            let signer = wu_signer(owner.clone())
+            let _added = c.add_account(move owner)?
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let pool = nostr.transport.Pool.new()
+            let unknown: bool = try { c.warmup_communities(mut pool, wu_config(), stranger, signer.clone(), default_warmup_options(), now, 100u64)?; false } catch {
+                Error.NoAccount => true,
+                _ => false,
+            }
+            assert unknown
+            let mut_opts = default_warmup_options()
+            mut_opts.skip_list = true
+            let result: Option<WarmupResult> = try { .Some(c.warmup_communities(mut pool, wu_config(), owner_pub, signer.clone(), mut_opts.clone(), now, 100u64)?) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            match result {
+                .Some(r) => {
+                    assert r.communities == 0u64
+                    assert r.channels == 0u64
+                    assert r.messages == 0u64
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+// Live tails + warmup (opt-in via BLOOD_LIVE_RELAY).
+test "live sync chat tails stores newest wraps once" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = wu_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = new_session(owner_pub, access.clone(), [relay.clone()], [], [], concord.wire.Millis { v: 1000000i64 })?
+            s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+            let signer = wu_signer(owner.clone())
+            let pool = nostr.transport.Pool.new()
+            let t0 = concord.wire.Millis { v: 1700000000000i64 }
+            let sent1: Option<(nostr.Event, nostr.Event)> = try { let (w, r, _e) = s.send_message_rumor(mut pool, [relay.clone()], wu_config(), cid, "one".clone(), t0, signer.clone(), 20000u64)?; .Some((w, r)) } catch {
+                _ => .None,
+            }
+            let sent2: Option<(nostr.Event, nostr.Event)> = try { let (w, r, _e) = s.send_message_rumor(mut pool, [relay.clone()], wu_config(), cid, "two".clone(), concord.wire.Millis { v: 1700000001000i64 }, signer.clone(), 20000u64)?; .Some((w, r)) } catch {
+                _ => .None,
+            }
+            let sends_ok = sent1.clone().is_some() && sent2.clone().is_some()
+            // Drop the wraps locally: the relay is now the
+            // only source, as after a fresh install.
+            let scope_opt: Option<concord.store.Scope> = try { .Some(s.chat_scope(cid)?) } catch {
+                _ => .None,
+            }
+            match scope_opt.clone() {
+                .Some(scope) => {
+                    match sent1.clone() {
+                        .Some((w1, _r1)) => {
+                            let _d: bool = try { concord.store.Store.delete(scope.clone(), w1.id)?; true } catch {
+                                _ => false,
+                            }
+                        }
+                        .None => {}
+                    }
+                    match sent2.clone() {
+                        .Some((w2, _r2)) => {
+                            let _d: bool = try { concord.store.Store.delete(scope.clone(), w2.id)?; true } catch {
+                                _ => false,
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let tails1: u64 = s.sync_chat_tails(mut pool, [relay.clone()], wu_config(), 0u64, 20000u64)
+            let latest: Option<concord.wire.Millis> = try { s.latest_message_at(cid, concord.wire.Millis { v: 1700000002000i64 })? } catch {
+                _ => .None,
+            }
+            let tails2: u64 = s.sync_chat_tails(mut pool, [relay.clone()], wu_config(), 0u64, 20000u64)
+            pool.close("test")
+            assert sends_ok
+            assert tails1 == 2u64
+            assert tails2 == 0u64
+            match latest {
+                .Some(at) => assert at.v == 1700000001000i64,
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "live warmup sweeps state and pulls channels" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = wu_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let at = concord.wire.Millis { v: 1700000000000i64 }
+            let signer = wu_signer(owner.clone())
+            // Device A: create, genesis, one message.
+            let a = new_client(default_config())?
+            let _added_a = a.add_account(move owner)?
+            let opts = CommunityOptions { relays: [relay.clone()], channels: [] }
+            let created: bool = try { a.create_community(owner_pub, opts.clone(), at)? } catch {
+                _ => false,
+            }
+            let a_session = match a.session_for(owner_pub, cid) {
+                .Some(s) => s,
+                .None => return,
+            }
+            let b = new_client(default_config())?
+            let _added_b = b.add_account(move wu_key(1u8))?
+            let pool = nostr.transport.Pool.new()
+            let genesis: Option<concord.community.Channel> = try { let (ch, _e) = a_session.publish_genesis(mut pool, [relay.clone()], wu_config(), "Testville".clone(), at, wu_key(1u8), 20000u64)?; .Some(ch) } catch {
+                _ => .None,
+            }
+            let general_id: [u8; 32] = match genesis.clone() {
+                .Some(ch) => ch.id,
+                .None => [0u8; 32],
+            }
+            let sent: Option<nostr.Event> = try { let (w, _r, _e) = a_session.send_message_rumor(mut pool, [relay.clone()], wu_config(), general_id, "warm".clone(), concord.wire.Millis { v: 1700000001000i64 }, signer.clone(), 20000u64)?; .Some(w) } catch {
+                _ => .None,
+            }
+            // Device B: same store, restore, then warm up.
+            // Drop the message wrap so the channel pull must
+            // re-store it from the relay.
+            let scope_opt: Option<concord.store.Scope> = try { .Some(a_session.chat_scope(general_id)?) } catch {
+                _ => .None,
+            }
+            match scope_opt.clone() {
+                .Some(scope) => {
+                    match sent.clone() {
+                        .Some(w) => {
+                            let _d: bool = try { concord.store.Store.delete(scope.clone(), w.id)?; true } catch {
+                                _ => false,
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let restored: u64 = try { b.restore(concord.wire.Millis { v: 1700000002000i64 })? } catch {
+                _ => 0u64,
+            }
+            let warm_opts = WarmupOptions { concurrency: 0u64, max_channels: 0u64, skip_list: true, skip_channels: false, only: [0u8; 32] }
+            let warmed: Option<WarmupResult> = try { .Some(b.warmup_communities(mut pool, wu_config(), owner_pub, signer.clone(), warm_opts.clone(), concord.wire.Millis { v: 1700000002000i64 }, 20000u64)?) } catch {
+                _ => .None,
+            }
+            let state_only_opts = WarmupOptions { concurrency: 0u64, max_channels: 0u64, skip_list: true, skip_channels: true, only: [0u8; 32] }
+            let state_only: Option<WarmupResult> = try { .Some(b.warmup_communities(mut pool, wu_config(), owner_pub, signer.clone(), state_only_opts.clone(), concord.wire.Millis { v: 1700000003000i64 }, 20000u64)?) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            assert created
+            assert genesis.clone().is_some()
+            assert sent.clone().is_some()
+            assert restored == 1u64
+            match warmed {
+                .Some(result) => {
+                    assert result.communities == 1u64
+                    assert result.channels >= 1u64
+                    assert result.messages >= 1u64
+                }
+                .None => { assert false },
+            }
+            match state_only {
+                .Some(result) => {
+                    assert result.communities == 1u64
+                    assert result.channels == 0u64
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}
