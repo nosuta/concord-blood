@@ -1,0 +1,319 @@
+// Raw JSON scanning and shared helpers for the join codecs
+// (the same raw-preserving scanner discipline as elsewhere in
+// this repo: unknown fields ride through verbatim, CORD-02 §6).
+namespace concord.join
+
+/// Join-lane rejections (Go: ErrPublicCard, ErrNoJoinLane,
+/// ErrStaleInbox, ErrRequest, ErrDecision, ErrWrap,
+/// ErrExpiredWrap, ErrFutureRumor).
+@derive(Eq, Show)
+pub enum Error {
+    PublicCard,
+    NoJoinLane,
+    StaleInbox,
+    Request,
+    Decision,
+    Wrap,
+    ExpiredWrap,
+    FutureRumor,
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn skip_ws(b: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_string_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    let i = start + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c < 0x20u8 { return .None }
+        if c == 34u8 { return .Some(i + 1u64) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_value_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    if start >= b.len() { return .None }
+    let c = b[start]
+    if c == 34u8 { return scan_string_end(b, start) }
+    if c == 123u8 || c == 91u8 {
+        let depth = 0i64
+        let i = start
+        while i < b.len() {
+            let ch = b[i]
+            if ch == 34u8 {
+                let .Some(next) = scan_string_end(b, i) else { return .None }
+                i = next
+                continue
+            }
+            if ch == 123u8 || ch == 91u8 { depth += 1i64 }
+            if ch == 125u8 || ch == 93u8 {
+                depth -= 1i64
+                if depth == 0i64 { return .Some(i + 1u64) }
+                if depth < 0i64 { return .None }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == start { return .None }
+    .Some(i)
+}
+
+priv fn at_end(b: Vec<u8>, i: u64) -> bool {
+    skip_ws(b, i) >= b.len()
+}
+
+/// Parses a JSON object into raw field texts (duplicate keys
+/// last-wins, trailing garbage rejected).
+priv fn scan_object(text: str) -> Option<Map<str, str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 123u8 { return .None }
+    let out: Map<str, str> = Map.new()
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 125u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() || b[pos] != 34u8 { return .None }
+        let .Some(key_end) = scan_string_end(b, pos) else { return .None }
+        let key_raw = slice_str(text, pos, key_end)
+        let .Some(key) = decode_str(key_raw) else { return .None }
+        pos = skip_ws(b, key_end)
+        if pos >= b.len() || b[pos] != 58u8 { return .None }
+        let vstart = skip_ws(b, pos + 1u64)
+        let .Some(vend) = scan_value_end(b, vstart) else { return .None }
+        out.insert(key, slice_str(text, vstart, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && pos < b.len() && b[pos] == 125u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+/// Splits a JSON array into raw element texts.
+priv fn scan_array(text: str) -> Option<Vec<str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 91u8 { return .None }
+    let out: Vec<str> = []
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 93u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() { return .None }
+        let .Some(vend) = scan_value_end(b, pos) else { return .None }
+        out.push(slice_str(text, pos, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 93u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn decode_str(raw: str) -> Option<str> {
+    try { .Some(std.json.decode<str>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+/// The raw text of a field, cloned out of the map.
+priv fn field_raw(fields: Map<str, str>, key: str) -> Option<str> {
+    match fields.get_view(key) {
+        .Some(view) => .Some(view.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn quote_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+pub fn hex_of(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+/// Strict 64-char lowercase hex (Go: parseHex32Lower).
+pub fn parse_hex32_lower(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64u64 { return .None }
+    let b: [u8] = s
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return .None }
+    }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = decoded[i] }
+    .Some(out)
+}
+
+/// Strict lowercase pubkey hex with curve-point validation
+/// (Go: parsePubKeyLower).
+pub fn parse_pubkey_lower(s: str) -> Option<nostr.PubKey> needs { nostr.Shim } {
+    if s.len() != 64u64 { return .None }
+    let b: [u8] = s
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return .None }
+    }
+    let pk: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(s)?) } catch {
+        _ => .None,
+    }
+    match pk {
+        .Some(p) => {
+            if p == nostr.ZeroPK { .None } else { .Some(p) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn sorted_keys_of(fields: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in fields.keys_view() {
+        keys.push(k.clone())
+    }
+    let i = 1u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let j = i
+        while j > 0u64 && keys[j - 1u64].clone() > key {
+            keys[j] = keys[j - 1u64].clone()
+            j -= 1u64
+        }
+        keys[j] = key
+        i += 1u64
+    }
+    keys
+}
+
+priv fn render_sorted_object(fields: Map<str, str>) -> str {
+    let out = "{"
+    let first = true
+    for k in sorted_keys_of(fields.clone()) {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(k.clone()))
+        out.push(":")
+        match fields.get_view(k.clone()) {
+            .Some(raw) => out.push(raw.to_owned()),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn unknown_fields_of(fields: Map<str, str>, known: Vec<str>) -> Map<str, str> {
+    let out = fields.clone()
+    for k in known.clone() {
+        let _removed = out.remove(k)
+    }
+    out
+}
+
+priv fn string_array_of(items: Vec<str>) -> str {
+    let out = "[".clone()
+    let first = true
+    for item in items.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(item.clone()))
+    }
+    out.push("]")
+    out
+}
+
+/// A string field, Go's takeString shape: absent reads as None,
+/// present-but-not-a-string fails with `err`.
+pub fn take_string_field(fields: Map<str, str>, key: str, err: Error) -> Option<str> fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return .None
+            }
+            let .Some(s) = decode_str(raw) else { fail err }
+            .Some(s)
+        }
+        .None => .None,
+    }
+}
+
+/// An integer field, Go's takeInt shape.
+pub fn take_int_field(fields: Map<str, str>, key: str, err: Error) -> Option<i64> fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return .None
+            }
+            let parsed: Option<i64> = try { .Some(std.json.decode<i64>(raw)?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => .Some(n),
+                .None => fail err,
+            }
+        }
+        .None => .None,
+    }
+}

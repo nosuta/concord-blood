@@ -1,0 +1,484 @@
+// Public cards and join descriptors. Ported from
+// ../concord-go/pkg/join/card.go.
+namespace concord.join
+
+/// Wire kinds from CORD-09 Appendix B / §1-§3 (Go:
+/// KindPublicCard, KindJoinRequest, KindJoinDecision).
+pub const KindPublicCard: nostr.Kind = nostr.Kind { v: 33303u16 }
+pub const KindJoinRequest: nostr.Kind = nostr.Kind { v: 3316u16 }
+pub const KindJoinDecision: nostr.Kind = nostr.Kind { v: 3317u16 }
+
+/// The only valid values of Request.Op (Go: OpRequest, OpWithdraw).
+pub const OpRequest: str = "request"
+pub const OpWithdraw: str = "withdraw"
+
+/// Decision values (Go: DecisionApproved, DecisionDeclined).
+pub const DecisionApproved: str = "approved"
+pub const DecisionDeclined: str = "declined"
+
+/// Bounds from CORD-09 §1-§3 (Go: MaxCardName, MaxCardDescription,
+/// MaxInboxRelays, MaxRelayURLLength, MaxRequestBytes,
+/// MaxDecisionBytes, MaxRequestDisplayName, MaxRequestNote,
+/// MaxDecisionReason, MaxRequestRelayHints).
+pub const MaxCardName: u64 = 64u64
+pub const MaxCardDescription: u64 = 10000u64
+pub const MaxInboxRelays: u64 = 5u64
+pub const MaxRelayURLLength: u64 = 256u64
+pub const MaxRequestBytes: u64 = 2048u64
+pub const MaxDecisionBytes: u64 = 1024u64
+pub const MaxRequestDisplayName: u64 = 64u64
+pub const MaxRequestNote: u64 = 512u64
+pub const MaxDecisionReason: u64 = 256u64
+pub const MaxRequestRelayHints: u64 = 5u64
+
+/// Whether s is a well-formed wss:// relay URL within the
+/// CORD-09 length cap (Go: ValidRelayURL). Go parses with
+/// net/url; Blood checks the same observable shape: wss scheme,
+/// non-empty host, no whitespace/control bytes anywhere.
+pub fn valid_relay_url(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > MaxRelayURLLength {
+        return false
+    }
+    let b = bytes_of(s.clone())
+    if b[0u64] == 32u8 || b[b.len() - 1u64] == 32u8 || b[0u64] == 9u8 || b[b.len() - 1u64] == 9u8 {
+        return false
+    }
+    for c in b.clone() {
+        if c <= 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    if s.len() <= 6u64 {
+        return false
+    }
+    if s[0u64..6u64].clone() != "wss://" {
+        return false
+    }
+    // Host runs to the first path/query/fragment delimiter.
+    let host_end: u64 = 6u64
+    while host_end < b.len() && b[host_end] != 47u8 && b[host_end] != 63u8 && b[host_end] != 35u8 {
+        host_end += 1u64
+    }
+    host_end > 6u64
+}
+
+/// Keeps the first five distinct, well-formed wss:// URLs in
+/// order, ignoring malformed entries (CORD-09 §1)
+/// (Go: SanitizeInboxRelays).
+pub fn sanitize_inbox_relays(relays: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for relay in relays.clone() {
+        if !valid_relay_url(relay.clone()) {
+            continue
+        }
+        let dup = false
+        for seen in out.clone() {
+            if seen == relay { dup = true }
+        }
+        if dup {
+            continue
+        }
+        out.push(relay.clone())
+        if out.len() == MaxInboxRelays {
+            break
+        }
+    }
+    out
+}
+
+/// The optional `join` object of a Public Card. Only mode
+/// "request" is defined; other mode values are reserved and
+/// preserved for round-tripping without activating the request
+/// lane (Go: JoinDescriptor).
+@derive(Eq)
+pub struct JoinDescriptor {
+    pub mode: str,
+    pub inbox: nostr.PubKey,
+    pub inbox_relays: Vec<str>,
+    /// Fields this revision does not interpret, so a future
+    /// discovery extension survives a read/re-encode (CORD-02 §6).
+    pub extra: Map<str, str>,
+}
+
+priv fn card_field_keys() -> Vec<str> {
+    ["community_id".clone(), "owner_salt".clone(), "name".clone(), "description".clone(), "join".clone()]
+}
+
+priv fn join_field_keys() -> Vec<str> {
+    ["mode".clone(), "inbox".clone(), "inbox_relays".clone()]
+}
+
+/// Whether this descriptor advertises the CORD-09 request join
+/// lane (Go: JoinDescriptor.RequestMode).
+pub fn JoinDescriptor.request_mode(d: JoinDescriptor) -> bool {
+    d.mode == OpRequest
+}
+
+/// Renders the descriptor, preserving unknown fields
+/// (Go: JoinDescriptor.MarshalJSON).
+pub fn JoinDescriptor.encode(d: JoinDescriptor) -> str needs { nostr.Shim } fails { Error } {
+    d.validate()?
+    let out = "{\"mode\":"
+    out.push(quote_str(d.mode.clone()))
+    if d.mode == OpRequest {
+        out.push(",\"inbox\":")
+        out.push(quote_str(d.inbox.hex()))
+        out.push(",\"inbox_relays\":")
+        out.push(string_array_of(d.inbox_relays.clone()))
+    }
+    for k in sorted_keys_of(d.extra.clone()) {
+        let known = false
+        for known_key in join_field_keys() {
+            if k == known_key { known = true }
+        }
+        if known {
+            continue
+        }
+        out.push(",")
+        out.push(quote_str(k.clone()))
+        out.push(":")
+        match d.extra.get_view(k.clone()) {
+            .Some(raw) => out.push(raw.to_owned()),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Parses one `join` object (Go: ParseJoinDescriptor).
+pub fn parse_join_descriptor(text: str) -> JoinDescriptor needs { nostr.Shim } fails { Error } {
+    let .Some(fields) = scan_object(text) else { fail .PublicCard }
+    let mode = match take_string_field(fields.clone(), "mode", Error.PublicCard)? {
+        .Some(s) => s,
+        .None => fail .PublicCard,
+    }
+    if mode.len() == 0u64 {
+        fail .PublicCard
+    }
+    let out = JoinDescriptor {
+        mode: mode.clone(),
+        inbox: nostr.ZeroPK,
+        inbox_relays: [],
+        extra: Map.new(),
+    }
+    if mode != OpRequest {
+        // Reserved mode: preserve every field other than the mode
+        // itself.
+        out.extra = unknown_fields_of(fields.clone(), ["mode".clone()])
+        return out
+    }
+    let inbox_text = match take_string_field(fields.clone(), "inbox", Error.PublicCard)? {
+        .Some(s) => s,
+        .None => fail .PublicCard,
+    }
+    let inbox = match parse_pubkey_lower(inbox_text) {
+        .Some(pk) => pk,
+        .None => fail .PublicCard,
+    }
+    let relays_raw = match field_raw(fields.clone(), "inbox_relays") {
+        .Some(r) => r,
+        .None => fail .PublicCard,
+    }
+    if relays_raw == "null" {
+        fail .PublicCard
+    }
+    let .Some(items) = scan_array(relays_raw) else { fail .PublicCard }
+    let relays: Vec<str> = []
+    for item in items {
+        let .Some(s) = decode_str(item) else { fail .PublicCard }
+        relays.push(s)
+    }
+    let sanitized = sanitize_inbox_relays(relays.clone())
+    if sanitized.len() == 0u64 {
+        fail .PublicCard
+    }
+    out.inbox = inbox
+    out.inbox_relays = sanitized
+    out.extra = unknown_fields_of(fields.clone(), join_field_keys())
+    out
+}
+
+/// Enforces the CORD-09 §1 descriptor rules
+/// (Go: JoinDescriptor.Validate).
+pub fn JoinDescriptor.validate(d: JoinDescriptor) -> () needs { nostr.Shim } fails { Error } {
+    if d.mode.len() == 0u64 {
+        fail .PublicCard
+    }
+    if d.mode != OpRequest {
+        return () // reserved mode, preserved but inactive
+    }
+    if d.inbox == nostr.ZeroPK {
+        fail .PublicCard
+    }
+    match parse_pubkey_lower(d.inbox.hex()) {
+        .Some(_) => {}
+        .None => fail .PublicCard,
+    }
+    if d.inbox_relays.len() == 0u64 || d.inbox_relays.len() > MaxInboxRelays {
+        fail .PublicCard
+    }
+    let seen: Vec<str> = []
+    for relay in d.inbox_relays.clone() {
+        if !valid_relay_url(relay.clone()) {
+            fail .PublicCard
+        }
+        let dup = false
+        for seen_relay in seen.clone() {
+            if seen_relay == relay { dup = true }
+        }
+        if dup {
+            fail .PublicCard
+        }
+        seen.push(relay.clone())
+    }
+}
+
+/// The owner-signed CORD-09 §1 Public Card content. Owner and
+/// CreatedAt are event metadata filled by open_public_card; they
+/// are not part of the content JSON (Go: PublicCard).
+@derive(Eq)
+pub struct PublicCard {
+    pub community_id: [u8; 32],
+    pub owner_salt: [u8; 32],
+    pub name: str,
+    pub description: str,
+    pub join: Option<JoinDescriptor>,
+    /// Unknown top-level content fields (CORD-02 §6).
+    pub extra: Map<str, str>,
+    pub owner: nostr.PubKey,
+    pub created_at: nostr.Timestamp,
+}
+
+/// Validates and renders the card content JSON
+/// (Go: PublicCard.Encode).
+pub fn PublicCard.encode(c: PublicCard) -> str needs { nostr.Shim } fails { Error } {
+    if c.owner != nostr.ZeroPK {
+        c.validate()?
+    } else {
+        c.validate_fields()?
+    }
+    let out = "{\"community_id\":"
+    out.push(quote_str(hex_of(c.community_id)))
+    out.push(",\"owner_salt\":")
+    out.push(quote_str(hex_of(c.owner_salt)))
+    if c.name.len() != 0u64 {
+        out.push(",\"name\":")
+        out.push(quote_str(c.name.clone()))
+    }
+    if c.description.len() != 0u64 {
+        out.push(",\"description\":")
+        out.push(quote_str(c.description.clone()))
+    }
+    match c.join.clone() {
+        .Some(desc) => {
+            out.push(",\"join\":")
+            out.push(desc.encode()?)
+        }
+        .None => {}
+    }
+    for k in sorted_keys_of(c.extra.clone()) {
+        let known = false
+        for known_key in card_field_keys() {
+            if k == known_key { known = true }
+        }
+        if known {
+            continue
+        }
+        out.push(",")
+        out.push(quote_str(k.clone()))
+        out.push(":")
+        match c.extra.get_view(k.clone()) {
+            .Some(raw) => out.push(raw.to_owned()),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Checks the card's owner proof and structural limits. Owner
+/// must be set (open_public_card fills it from the signed event)
+/// (Go: PublicCard.Validate).
+pub fn PublicCard.validate(c: PublicCard) -> () needs { nostr.Shim } fails { Error } {
+    if c.owner == nostr.ZeroPK {
+        fail .PublicCard
+    }
+    match parse_pubkey_lower(c.owner.hex()) {
+        .Some(_) => {}
+        .None => fail .PublicCard,
+    }
+    if c.community_id != concord.community.community_id(c.owner, c.owner_salt) {
+        fail .PublicCard
+    }
+    c.validate_fields()?
+}
+
+priv fn PublicCard.validate_fields(c: PublicCard) -> () needs { nostr.Shim } fails { Error } {
+    if c.name.len() > MaxCardName {
+        fail .PublicCard
+    }
+    if c.description.len() > MaxCardDescription {
+        fail .PublicCard
+    }
+    match c.join.clone() {
+        .Some(desc) => desc.validate()?,
+        .None => {}
+    }
+}
+
+/// Returns the request join descriptor when the card advertises
+/// one (Go: PublicCard.RequestLane).
+pub fn PublicCard.request_lane(c: PublicCard) -> Option<JoinDescriptor> needs { nostr.Shim } {
+    match c.join.clone() {
+        .Some(desc) => {
+            if desc.mode != OpRequest {
+                return .None
+            }
+            let valid: bool = try { desc.validate()?; true } catch {
+                _ => false,
+            }
+            if valid {
+                .Some(desc)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_card_content(text: str, owner: nostr.PubKey) -> PublicCard needs { nostr.Shim } fails { Error } {
+    let .Some(fields) = scan_object(text) else { fail .PublicCard }
+    let id_text = match take_string_field(fields.clone(), "community_id", Error.PublicCard)? {
+        .Some(s) => s,
+        .None => fail .PublicCard,
+    }
+    let community_id = match parse_hex32_lower(id_text) {
+        .Some(id) => id,
+        .None => fail .PublicCard,
+    }
+    let salt_text = match take_string_field(fields.clone(), "owner_salt", Error.PublicCard)? {
+        .Some(s) => s,
+        .None => fail .PublicCard,
+    }
+    let owner_salt = match parse_hex32_lower(salt_text) {
+        .Some(id) => id,
+        .None => fail .PublicCard,
+    }
+    let card = PublicCard {
+        community_id: community_id,
+        owner_salt: owner_salt,
+        name: "".clone(),
+        description: "".clone(),
+        join: .None,
+        extra: Map.new(),
+        owner: owner,
+        created_at: nostr.Timestamp { secs: 0i64 },
+    }
+    match take_string_field(fields.clone(), "name", Error.PublicCard)? {
+        .Some(s) => card.name = s,
+        .None => {}
+    }
+    match take_string_field(fields.clone(), "description", Error.PublicCard)? {
+        .Some(s) => card.description = s,
+        .None => {}
+    }
+    match field_raw(fields.clone(), "join") {
+        .Some(raw) => {
+            if raw != "null" {
+                card.join = .Some(parse_join_descriptor(raw)?)
+            }
+        }
+        .None => {}
+    }
+    card.extra = unknown_fields_of(fields.clone(), card_field_keys())
+    if owner != nostr.ZeroPK {
+        card.validate()?
+    } else {
+        card.validate_fields()?
+    }
+    card
+}
+
+/// Parses card content for owner and verifies the owner proof
+/// (Go: ParsePublicCard).
+pub fn parse_public_card(text: str, owner: nostr.PubKey) -> PublicCard needs { nostr.Shim } fails { Error } {
+    if owner == nostr.ZeroPK {
+        fail .PublicCard
+    }
+    parse_card_content(text, owner)?
+}
+
+/// Signs and renders the kind-33303 addressable event for a card.
+/// The owner is card.owner (or, when zero, the signer's pubkey)
+/// (Go: PublicCardEvent).
+pub fn public_card_event(card: PublicCard, signer: nostr.SecretKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.wire.Error, std.os.Errno, std.Malformed } {
+    let pub_key = signer.public_key()
+    let card = card.clone()
+    if card.owner == nostr.ZeroPK {
+        card.owner = pub_key
+    } else if card.owner != pub_key {
+        fail .PublicCard
+    }
+    if created_at.secs < 0i64 {
+        fail .PublicCard
+    }
+    let content = card.encode()?
+    let ev = nostr.Event.new()
+    ev.kind = KindPublicCard
+    ev.pubkey = pub_key
+    ev.created_at = created_at
+    ev.content = content
+    ev.tags = nostr.Tags { items: [nostr.Tag { items: ["d".clone(), hex_of(card.community_id)] }] }
+    ev.sign(signer)?
+    let encoded = ev.to_json()
+    let encoded_bytes: [u8] = encoded
+    let size_ok: bool = try {
+        concord.wire.check_event_size(encoded_bytes)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !size_ok { fail .PublicCard }
+    ev
+}
+
+/// Verifies a Public Card event: kind 33303, a valid id and
+/// signature, exactly one 64-hex d tag equal to the content
+/// community_id, and the owner proof. It returns the validated
+/// card with Owner and CreatedAt set (Go: OpenPublicCard).
+pub fn open_public_card(ev: nostr.Event) -> PublicCard needs { nostr.Shim } fails { Error } {
+    if ev.kind != KindPublicCard || !ev.verify_id_and_signature() {
+        fail .PublicCard
+    }
+    let d_tag: Option<str> = .None
+    let count = 0u64
+    for tag in ev.tags.items.clone() {
+        if tag.items.len() >= 1u64 && tag.items[0u64] == "d" {
+            count += 1u64
+            if tag.items.len() == 2u64 {
+                d_tag = .Some(tag.items[1u64].clone())
+            }
+        }
+    }
+    if count != 1u64 {
+        fail .PublicCard
+    }
+    let d_text = match d_tag {
+        .Some(s) => s,
+        .None => fail .PublicCard,
+    }
+    let d = match parse_hex32_lower(d_text) {
+        .Some(id) => id,
+        .None => fail .PublicCard,
+    }
+    let card = parse_card_content(ev.content.clone(), ev.pubkey)?
+    if card.community_id != d {
+        fail .PublicCard
+    }
+    let out = card.clone()
+    out.owner = ev.pubkey
+    out.created_at = ev.created_at
+    out
+}

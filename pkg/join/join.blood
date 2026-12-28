@@ -1,9 +1,0 @@
-// Join requests. Ported from ../concord-go/pkg/join/ in Phase 2
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
-namespace concord.join
-
-pub fn scaffold_marker() -> str { "concord.join" }
-
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.join"
-}

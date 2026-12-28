@@ -129,7 +129,7 @@ roles, locators, planes, entities, channel, banlist, registry,
 media incl. manual arbitrary-nonce AES-GCM, timer, history); the
 fold is next in slices (Roster v1 + Fold chain + State landed
 Roles v2 DAG landed,
-disappearing-message enforcement remains), and `join` unblocks on
+disappearing-message enforcement remains), and `join` landed on
 it (`pins`, voice KeysFor/Room, rekey RollAccess/Vac, discover,
 and the invite link/bundle layers already landed on the
 foundation). `docs/TODO.md` holds the

@@ -1,0 +1,229 @@
+// Join decisions. Ported from
+// ../concord-go/pkg/join/decision.go.
+namespace concord.join
+
+/// One CORD-09 §5 Join Decision: a reviewer-authored coordination
+/// record delivered to the Join Inbox, not a Control Plane
+/// edition. At/RumorID are metadata from the opened rumor, not
+/// part of the content JSON (Go: Decision).
+@derive(Eq)
+pub struct Decision {
+    pub community_id: [u8; 32],
+    pub request_id: [u8; 32],
+    pub applicant: nostr.PubKey,
+    pub actor: nostr.PubKey,
+    pub decision: str,
+    pub reason: str,
+    pub root_epoch: u64,
+    pub request_expires_at: concord.wire.Millis,
+    pub at: concord.wire.Millis,
+    pub rumor_id: nostr.ID,
+}
+
+/// Validates the structural fields and renders the decision JSON
+/// (Go: Decision.Encode).
+pub fn Decision.encode(d: Decision) -> str needs { nostr.Shim } fails { Error } {
+    d.validate()?
+    let out = "{\"community_id\":"
+    out.push(quote_str(hex_of(d.community_id)))
+    out.push(",\"request_id\":")
+    out.push(quote_str(hex_of(d.request_id)))
+    out.push(",\"applicant\":")
+    out.push(quote_str(d.applicant.hex()))
+    out.push(",\"actor\":")
+    out.push(quote_str(d.actor.hex()))
+    out.push(",\"decision\":")
+    out.push(quote_str(d.decision.clone()))
+    if d.reason.len() != 0u64 {
+        out.push(",\"reason\":")
+        out.push(quote_str(d.reason.clone()))
+    }
+    out.push(",\"root_epoch\":${d.root_epoch}")
+    out.push(",\"request_expires_at\":${d.request_expires_at.v}")
+    out.push("}")
+    out
+}
+
+/// Checks the structural fields and bounds (excluding the
+/// rumor-time request_expires_at window, which validate_at
+/// enforces) (Go: Decision.Validate).
+pub fn Decision.validate(d: Decision) -> () needs { nostr.Shim } fails { Error } {
+    match parse_pubkey_lower(d.applicant.hex()) {
+        .Some(_) => {}
+        .None => fail .Decision,
+    }
+    match parse_pubkey_lower(d.actor.hex()) {
+        .Some(_) => {}
+        .None => fail .Decision,
+    }
+    if d.decision != DecisionApproved && d.decision != DecisionDeclined {
+        fail .Decision
+    }
+    if d.reason.len() > MaxDecisionReason {
+        fail .Decision
+    }
+    if d.request_expires_at.v <= 0i64 {
+        fail .Decision
+    }
+}
+
+/// Enforces the CORD-09 §5 window: request_expires_at MUST be
+/// later than the Decision rumor's millisecond time and no more
+/// than 30 days after it (Go: Decision.ValidateAt).
+pub fn Decision.validate_at(d: Decision, at: concord.wire.Millis) -> () needs { nostr.Shim } fails { Error } {
+    d.validate()?
+    if at.v < 0i64 {
+        fail .Decision
+    }
+    if d.request_expires_at.v <= at.v {
+        fail .Decision
+    }
+    if d.request_expires_at.v > at.v + MaxRequestLifetime.v {
+        fail .Decision
+    }
+}
+
+/// Parses a bounded Join Decision JSON payload and validates it
+/// against its rumor time (Go: ParseDecision).
+pub fn parse_decision(text: str, at: concord.wire.Millis) -> Decision needs { nostr.Shim } fails { Error } {
+    if text.len() > MaxDecisionBytes {
+        fail .Decision
+    }
+    let .Some(fields) = scan_object(text) else { fail .Decision }
+    match field_raw(fields.clone(), "root_epoch") {
+        .Some(_) => {}
+        .None => fail .Decision,
+    }
+    let community_text = match take_string_field(fields.clone(), "community_id", Error.Decision)? {
+        .Some(s) => s,
+        .None => fail .Decision,
+    }
+    let community_id = match parse_hex32_lower(community_text) {
+        .Some(id) => id,
+        .None => fail .Decision,
+    }
+    let request_text = match take_string_field(fields.clone(), "request_id", Error.Decision)? {
+        .Some(s) => s,
+        .None => fail .Decision,
+    }
+    let request_id = match parse_hex32_lower(request_text) {
+        .Some(id) => id,
+        .None => fail .Decision,
+    }
+    let applicant_text = match take_string_field(fields.clone(), "applicant", Error.Decision)? {
+        .Some(s) => s,
+        .None => fail .Decision,
+    }
+    let applicant = match parse_pubkey_lower(applicant_text) {
+        .Some(pk) => pk,
+        .None => fail .Decision,
+    }
+    let actor_text = match take_string_field(fields.clone(), "actor", Error.Decision)? {
+        .Some(s) => s,
+        .None => fail .Decision,
+    }
+    let actor = match parse_pubkey_lower(actor_text) {
+        .Some(pk) => pk,
+        .None => fail .Decision,
+    }
+    let decision_text = match take_string_field(fields.clone(), "decision", Error.Decision)? {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let reason = match take_string_field(fields.clone(), "reason", Error.Decision)? {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let root_epoch_raw = snap_req_u64_join(fields.clone(), "root_epoch")?
+    let expires_raw = match take_int_field(fields.clone(), "request_expires_at", Error.Decision)? {
+        .Some(n) => n,
+        .None => 0i64,
+    }
+    let dec = Decision {
+        community_id: community_id,
+        request_id: request_id,
+        applicant: applicant,
+        actor: actor,
+        decision: decision_text,
+        reason: reason,
+        root_epoch: root_epoch_raw,
+        request_expires_at: concord.wire.Millis { v: expires_raw },
+        at: at,
+        rumor_id: nostr.ZeroID,
+    }
+    dec.validate_at(at)?
+    dec
+}
+
+priv fn snap_req_u64_join(fields: Map<str, str>, key: str) -> u64 fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return 0u64
+            }
+            let .Some(n) = decode_u64_local(raw) else { fail .Decision }
+            n
+        }
+        .None => 0u64,
+    }
+}
+
+priv fn decode_u64_local(raw: str) -> Option<u64> {
+    try { .Some(std.json.decode<u64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+/// Builds the unsigned kind-3317 rumor for dec at at
+/// (Go: DecisionRumor).
+pub fn decision_rumor(dec: Decision, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    dec.validate_at(at)?
+    let content = dec.encode()?
+    let rumor = nostr.Event.new()
+    rumor.kind = KindJoinDecision
+    rumor.pubkey = dec.actor
+    rumor.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    rumor.content = content
+    rumor.tags = nostr.Tags { items: [concord.wire.ms(at)] }
+    rumor.id = rumor.get_id()
+    rumor
+}
+
+/// Builds the kind-3317 Join Decision rumor and giftwraps it to
+/// inbox with the reviewer's signer. expiration, when non-zero,
+/// adds the outer NIP-40 expiration tag (unix seconds)
+/// (Go: WrapDecision).
+pub fn wrap_decision(dec_in: Decision, signer: nostr.SecretKey, inbox: nostr.PubKey, expiration: nostr.Timestamp, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let actor_pub = signer.public_key()
+    let dec = dec_in.clone()
+    if dec.actor == nostr.ZeroPK {
+        dec.actor = actor_pub
+    } else if dec.actor != actor_pub {
+        fail .Decision
+    }
+    let rumor = decision_rumor(dec.clone(), at)?
+    wrap_rumor(rumor, signer_copy_of_req(signer), inbox, KindJoinDecision, expiration)?
+}
+
+/// Opens and verifies a Join Decision wrap addressed to the Join
+/// Inbox of community_id. It validates the Decision's own fields
+/// and time window; Roster authority, current epoch and request
+/// matching are evaluated by the inbox fold and the caller
+/// (Go: OpenDecision).
+pub fn open_decision(wrap: nostr.Event, inbox_secret: nostr.SecretKey, community_id: [u8; 32], now: concord.wire.Millis) -> Decision needs { nostr.Shim } fails { Error } {
+    let expected_inbox = inbox_secret.public_key()
+    let rumor = open_join_wrap(wrap, inbox_secret, expected_inbox, KindJoinDecision, now)?
+    let at: concord.wire.Millis = try { rumor_at(rumor.clone())? } catch {
+        _ => fail .Decision,
+    }
+    let dec = parse_decision(rumor.content.clone(), at)?
+    if dec.actor != rumor.pubkey {
+        fail .Decision
+    }
+    if dec.community_id != community_id {
+        fail .Decision
+    }
+    let out = dec.clone()
+    out.rumor_id = rumor.id
+    out
+}

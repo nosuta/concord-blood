@@ -1,0 +1,259 @@
+// Join requests. Ported from
+// ../concord-go/pkg/join/request.go.
+namespace concord.join
+
+/// One CORD-09 §3 Join Request or withdrawal rumor payload. Op
+/// is OpRequest or OpWithdraw; a withdrawal carries only
+/// CommunityID, Applicant, RequestID, and Op (Go: Request).
+/// At/RumorID are metadata from the opened rumor, not part of
+/// the content JSON.
+@derive(Eq)
+pub struct Request {
+    pub community_id: [u8; 32],
+    pub applicant: nostr.PubKey,
+    pub request_id: [u8; 32],
+    pub op: str,
+    pub expires_at: concord.wire.Millis,
+    pub display_name: str,
+    pub note: str,
+    pub relay_hints: Vec<str>,
+    pub at: concord.wire.Millis,
+    pub rumor_id: nostr.ID,
+}
+
+/// Returns a fresh random 32-byte request identifier
+/// (Go: NewRequestID).
+pub fn new_request_id() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let v = std.sys.Random.bytes(32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+/// Validates the structural fields and renders the request JSON
+/// (Go: Request.Encode).
+pub fn Request.encode(r: Request) -> str needs { nostr.Shim } fails { Error } {
+    r.validate()?
+    let out = "{\"community_id\":"
+    out.push(quote_str(hex_of(r.community_id)))
+    out.push(",\"applicant\":")
+    out.push(quote_str(r.applicant.hex()))
+    out.push(",\"request_id\":")
+    out.push(quote_str(hex_of(r.request_id)))
+    out.push(",\"op\":")
+    out.push(quote_str(r.op.clone()))
+    if r.op == OpRequest {
+        out.push(",\"expires_at\":${r.expires_at.v}")
+        if r.display_name.len() != 0u64 {
+            out.push(",\"display_name\":")
+            out.push(quote_str(r.display_name.clone()))
+        }
+        if r.note.len() != 0u64 {
+            out.push(",\"note\":")
+            out.push(quote_str(r.note.clone()))
+        }
+        if r.relay_hints.len() != 0u64 {
+            out.push(",\"relay_hints\":")
+            out.push(string_array_of(r.relay_hints.clone()))
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Checks the structural fields and bounds (excluding the
+/// rumor-time expiry window, which validate_at enforces)
+/// (Go: Request.Validate).
+pub fn Request.validate(r: Request) -> () needs { nostr.Shim } fails { Error } {
+    if r.op != OpRequest && r.op != OpWithdraw {
+        fail .Request
+    }
+    match parse_pubkey_lower(r.applicant.hex()) {
+        .Some(_) => {}
+        .None => fail .Request,
+    }
+    if r.op == OpWithdraw {
+        if r.expires_at.v != 0i64 || r.display_name.len() != 0u64 || r.note.len() != 0u64 || r.relay_hints.len() != 0u64 {
+            fail .Request
+        }
+        return ()
+    }
+    if r.expires_at.v <= 0i64 {
+        fail .Request
+    }
+    if r.display_name.len() > MaxRequestDisplayName {
+        fail .Request
+    }
+    if r.note.len() > MaxRequestNote {
+        fail .Request
+    }
+    if r.relay_hints.len() > MaxRequestRelayHints {
+        fail .Request
+    }
+    let seen: Vec<str> = []
+    for hint in r.relay_hints.clone() {
+        if !valid_relay_url(hint.clone()) {
+            fail .Request
+        }
+        let dup = false
+        for seen_hint in seen.clone() {
+            if seen_hint == hint { dup = true }
+        }
+        if dup {
+            fail .Request
+        }
+        seen.push(hint.clone())
+    }
+}
+
+/// Enforces the CORD-09 §3 expiry window relative to the rumor
+/// time: for a request, expires_at MUST be later than at and no
+/// more than 30 days after it (Go: Request.ValidateAt).
+pub fn Request.validate_at(r: Request, at: concord.wire.Millis) -> () needs { nostr.Shim } fails { Error } {
+    r.validate()?
+    if at.v < 0i64 {
+        fail .Request
+    }
+    if r.op != OpRequest {
+        return ()
+    }
+    if r.expires_at.v <= at.v {
+        fail .Request
+    }
+    if r.expires_at.v > at.v + MaxRequestLifetime.v {
+        fail .Request
+    }
+}
+
+/// Parses a bounded Join Request/withdrawal JSON payload and
+/// validates it against its rumor time (Go: ParseRequest).
+pub fn parse_request(text: str, at: concord.wire.Millis) -> Request needs { nostr.Shim } fails { Error } {
+    if text.len() > MaxRequestBytes {
+        fail .Request
+    }
+    let .Some(fields) = scan_object(text) else { fail .Request }
+    let community_text = match take_string_field(fields.clone(), "community_id", Error.Request)? {
+        .Some(s) => s,
+        .None => fail .Request,
+    }
+    let community_id = match parse_hex32_lower(community_text) {
+        .Some(id) => id,
+        .None => fail .Request,
+    }
+    let applicant_text = match take_string_field(fields.clone(), "applicant", Error.Request)? {
+        .Some(s) => s,
+        .None => fail .Request,
+    }
+    let applicant = match parse_pubkey_lower(applicant_text) {
+        .Some(pk) => pk,
+        .None => fail .Request,
+    }
+    let request_text = match take_string_field(fields.clone(), "request_id", Error.Request)? {
+        .Some(s) => s,
+        .None => fail .Request,
+    }
+    let request_id = match parse_hex32_lower(request_text) {
+        .Some(id) => id,
+        .None => fail .Request,
+    }
+    let hints: Vec<str> = match field_raw(fields.clone(), "relay_hints") {
+        .Some(raw) => {
+            if raw == "null" {
+                []
+            } else {
+                let .Some(items) = scan_array(raw) else { fail .Request }
+                let out: Vec<str> = []
+                for item in items {
+                    let .Some(s) = decode_str(item) else { fail .Request }
+                    out.push(s)
+                }
+                out
+            }
+        }
+        .None => [],
+    }
+    let display_name = match take_string_field(fields.clone(), "display_name", Error.Request)? {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let note = match take_string_field(fields.clone(), "note", Error.Request)? {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let op = match take_string_field(fields.clone(), "op", Error.Request)? {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let expires_at_raw = take_int_field(fields.clone(), "expires_at", Error.Request)?
+    let request = Request {
+        community_id: community_id,
+        applicant: applicant,
+        request_id: request_id,
+        op: op,
+        expires_at: concord.wire.Millis { v: match expires_at_raw { .Some(n) => n, .None => 0i64 } },
+        display_name: display_name,
+        note: note,
+        relay_hints: hints,
+        at: at,
+        rumor_id: nostr.ZeroID,
+    }
+    request.validate_at(at)?
+    request
+}
+
+/// Builds the unsigned kind-3316 rumor for req at at. The caller
+/// seals and wraps it with wrap_request (Go: RequestRumor).
+pub fn request_rumor(req: Request, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    req.validate_at(at)?
+    let content = req.encode()?
+    let rumor = nostr.Event.new()
+    rumor.kind = KindJoinRequest
+    rumor.pubkey = req.applicant
+    rumor.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    rumor.content = content
+    rumor.tags = nostr.Tags { items: [concord.wire.ms(at)] }
+    rumor.id = rumor.get_id()
+    rumor
+}
+
+/// Builds the kind-3316 Join Request/withdrawal rumor and
+/// giftwraps it to inbox with the applicant's signer.
+/// expiration, when non-zero, adds the outer NIP-40 expiration
+/// tag (unix seconds) (Go: WrapRequest).
+pub fn wrap_request(req_in: Request, signer: nostr.SecretKey, inbox: nostr.PubKey, expiration: nostr.Timestamp, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let applicant = signer.public_key()
+    let req = req_in.clone()
+    if req.applicant == nostr.ZeroPK {
+        req.applicant = applicant
+    } else if req.applicant != applicant {
+        fail .Request
+    }
+    let rumor = request_rumor(req.clone(), at)?
+    wrap_rumor(rumor, signer_copy_of_req(signer), inbox, KindJoinRequest, expiration)?
+}
+
+priv fn signer_copy_of_req(secret: nostr.SecretKey) -> nostr.KeySigner {
+    nostr.KeySigner.new(move nostr.SecretKey.from_slice(secret.bytes()) ?? nostr.SecretKey.zero())
+}
+
+/// Opens and verifies a Join Request/withdrawal wrap addressed to
+/// the Join Inbox of community_id. inbox_secret is the derived
+/// Inbox secret; now is the reader's clock for the future-date
+/// bound and outer expiration (Go: OpenRequest).
+pub fn open_request(wrap: nostr.Event, inbox_secret: nostr.SecretKey, community_id: [u8; 32], now: concord.wire.Millis) -> Request needs { nostr.Shim } fails { Error } {
+    let expected_inbox = inbox_secret.public_key()
+    let rumor = open_join_wrap(wrap, inbox_secret, expected_inbox, KindJoinRequest, now)?
+    let at: concord.wire.Millis = try { rumor_at(rumor.clone())? } catch {
+        _ => fail .Request,
+    }
+    let req = parse_request(rumor.content.clone(), at)?
+    if req.applicant != rumor.pubkey {
+        fail .Request
+    }
+    if req.community_id != community_id {
+        fail .Request
+    }
+    let out = req.clone()
+    out.rumor_id = rumor.id
+    out
+}

@@ -1,0 +1,214 @@
+// Join gift wraps. Ported from
+// ../concord-go/pkg/join/wrap.go.
+//
+// The wrap is built inline (mirroring nostr-blood's
+// nip59.gift_wrap) because the k tag — and the optional NIP-40
+// expiration — must be present before the wrap is signed and
+// nostr-blood's gift_wrap takes no pre-sign modify hook.
+namespace concord.join
+
+/// The Guestbook future-date allowance (CORD-02 §5): a rumor
+/// dated more than one hour ahead of the reader's clock is
+/// ignored (Go: MaxFutureSkew).
+pub const MaxFutureSkew: concord.wire.Millis = concord.wire.Millis { v: 3600000i64 }
+
+/// The 30-day ceiling for a request's expires_at and a Decision's
+/// request_expires_at relative to its rumor time (CORD-09 §3, §5)
+/// (Go: MaxRequestLifetime).
+pub const MaxRequestLifetime: concord.wire.Millis = concord.wire.Millis { v: 2592000000i64 }
+
+/// The 7-day expiry clients SHOULD choose
+/// (Go: RecommendedRequestLifetime).
+pub const RecommendedRequestLifetime: concord.wire.Millis = concord.wire.Millis { v: 604800000i64 }
+
+priv fn randomized_past() -> nostr.Timestamp needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let v = std.sys.Random.bytes(8u64)?
+    let n: u64 = 0u64
+    for b in v {
+        n = (n << 8u64) | b.to_u64()
+    }
+    let offset = ((n % 600u64) * 60u64).to_i64()
+    nostr.Timestamp { secs: nostr.Timestamp.now().secs - offset }
+}
+
+/// Builds a NIP-59 gift wrap for a CORD-09 rumor addressed to the
+/// Join Inbox, with the outer k tag and an optional NIP-40
+/// expiration tag (Go: wrapRumor).
+pub fn wrap_rumor(rumor: nostr.Event, signer: nostr.KeySigner, inbox: nostr.PubKey, kind: nostr.Kind, expiration: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if inbox == nostr.ZeroPK {
+        fail .Wrap
+    }
+    if expiration.secs < 0i64 {
+        fail .Wrap
+    }
+    let pub_key = signer.public_key()
+    if rumor.pubkey != pub_key {
+        fail .Wrap
+    }
+    let rumor_owned = rumor.clone()
+    rumor_owned.sig = nostr.ZeroSig
+    rumor_owned.id = rumor_owned.get_id()
+    let seal_ct = signer.encrypt(rumor_owned.to_json(), inbox)?
+    let seal = nostr.Event.new()
+    seal.kind = nostr.KindSeal
+    seal.content = seal_ct
+    seal.created_at = randomized_past()?
+    seal.tags = nostr.Tags { items: [] }
+    signer.sign_event(mut seal)?
+    let nonce_sk = nostr.SecretKey.generate()?
+    let temp_ck = nostr.nip44.generate_conversation_key(inbox, nonce_sk)?
+    let gw_ct = nostr.nip44.encrypt(seal.to_json(), temp_ck, .None)?
+    let gw = nostr.Event.new()
+    gw.kind = nostr.KindGiftWrap
+    gw.content = gw_ct
+    gw.created_at = randomized_past()?
+    gw.tags = nostr.Tags { items: [nostr.Tag { items: ["p".clone(), inbox.hex()] }] }
+    gw.tags.items.push(nostr.Tag { items: ["k".clone(), concord.wire.tag_number(kind.v.to_u64())] })
+    if expiration.secs > 0i64 {
+        gw.tags.items.push(nostr.Tag { items: ["expiration".clone(), concord.wire.tag_number(expiration.secs.to_u64())] })
+    }
+    gw.sign(nonce_sk)?
+    nonce_sk.wipe()
+    let encoded = gw.to_json()
+    let encoded_bytes: [u8] = encoded
+    let size_ok: bool = try {
+        concord.wire.check_event_size(encoded_bytes)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !size_ok { fail .Wrap }
+    gw
+}
+
+/// Verifies a kind-1059 gift wrap addressed to expected_inbox for
+/// the expected inner rumor kind, decrypts its seal and rumor
+/// with inbox_secret, and returns the unsigned rumor with its
+/// computed id. It checks the outer wrap and seal signatures, the
+/// p/k tags, the seal kind (13), the optional NIP-40 expiration,
+/// and the future-date bound (Go: openJoinWrap).
+pub fn open_join_wrap(wrap: nostr.Event, inbox_secret: nostr.SecretKey, expected_inbox: nostr.PubKey, want_kind: nostr.Kind, now: concord.wire.Millis) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    if wrap.kind != nostr.KindGiftWrap {
+        fail .Wrap
+    }
+    if !wrap.verify_id_and_signature() {
+        fail .Wrap
+    }
+    let p_count = 0u64
+    let k_count = 0u64
+    let exp_count = 0u64
+    let expiration: i64 = 0i64
+    for tag in wrap.tags.items.clone() {
+        if tag.items.len() == 0u64 {
+            fail .Wrap
+        }
+        if tag.items[0u64] == "p" {
+            if tag.items.len() != 2u64 || tag.items[1u64] != expected_inbox.hex() {
+                fail .Wrap
+            }
+            p_count += 1u64
+        } else if tag.items[0u64] == "k" {
+            if tag.items.len() != 2u64 || tag.items[1u64] != concord.wire.tag_number(want_kind.v.to_u64()) {
+                fail .Wrap
+            }
+            k_count += 1u64
+        } else if tag.items[0u64] == "expiration" {
+            if tag.items.len() != 2u64 {
+                fail .Wrap
+            }
+            let parsed: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => {
+                    if n == 0u64 || n > 9223372036854775u64 {
+                        fail .Wrap
+                    }
+                    expiration = n.to_i64()
+                }
+                .None => fail .Wrap,
+            }
+            exp_count += 1u64
+        }
+    }
+    if p_count != 1u64 || k_count != 1u64 || exp_count > 1u64 {
+        fail .Wrap
+    }
+    if expiration > 0i64 && now.v >= expiration * 1000i64 {
+        fail .ExpiredWrap
+    }
+    let secret_bytes = inbox_secret.bytes()
+    let secret_zero = true
+    for b in secret_bytes {
+        if b != 0u8 { secret_zero = false }
+    }
+    if secret_zero {
+        fail .Wrap
+    }
+    let outer_conv: [u8; 32] = try { nostr.nip44.generate_conversation_key(wrap.pubkey, inbox_secret)? } catch {
+        _ => fail .Wrap,
+    }
+    let seal_plain: str = try { nostr.nip44.decrypt(wrap.content.clone(), outer_conv)? } catch {
+        _ => fail .Wrap,
+    }
+    let size_ok: bool = try {
+        concord.wire.check_plaintext(seal_plain.len())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !size_ok { fail .Wrap }
+    let seal: nostr.Event = try { nostr.Event.from_json(seal_plain)? } catch {
+        _ => fail .Wrap,
+    }
+    if seal.kind != nostr.KindSeal || seal.tags.items.len() != 0u64 || !seal.verify_id_and_signature() {
+        fail .Wrap
+    }
+    let seal_conv: [u8; 32] = try { nostr.nip44.generate_conversation_key(seal.pubkey, inbox_secret)? } catch {
+        _ => fail .Wrap,
+    }
+    let rumor_plain: str = try { nostr.nip44.decrypt(seal.content.clone(), seal_conv)? } catch {
+        _ => fail .Wrap,
+    }
+    let size_ok2: bool = try {
+        concord.wire.check_plaintext(rumor_plain.len())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !size_ok2 { fail .Wrap }
+    let rumor_parsed: nostr.Event = try { nostr.Event.from_json(rumor_plain)? } catch {
+        _ => fail .Wrap,
+    }
+    if rumor_parsed.kind != want_kind {
+        fail .Wrap
+    }
+    if rumor_parsed.pubkey != seal.pubkey {
+        fail .Wrap
+    }
+    let sig_nonzero = false
+    for b in rumor_parsed.sig.bytes {
+        if b != 0u8 { sig_nonzero = true }
+    }
+    if sig_nonzero {
+        fail .Wrap
+    }
+    let rumor = rumor_parsed.clone()
+    rumor.id = rumor.get_id()
+    let at: concord.wire.Millis = try { concord.wire.parse_ms(rumor.clone())? } catch {
+        _ => fail .Wrap,
+    }
+    if at.v > now.v + MaxFutureSkew.v {
+        fail .FutureRumor
+    }
+    rumor
+}
+
+/// The millisecond timestamp of a rumor (Go: rumorAt).
+pub fn rumor_at(rumor: nostr.Event) -> concord.wire.Millis fails { Error, concord.wire.Error } {
+    let at = concord.wire.parse_ms(rumor.clone())?
+    if at.v > 0i64 && rumor.created_at.secs < 0i64 {
+        fail .Request
+    }
+    at
+}

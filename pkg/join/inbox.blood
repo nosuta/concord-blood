@@ -1,0 +1,464 @@
+// The Join Inbox fold. Ported from
+// ../concord-go/pkg/join/inbox.go.
+//
+// Inbox accumulates valid Join Requests, withdrawals, and
+// Decisions opened from one Community's Join Inbox. It performs
+// the deterministic dedupe and conflict resolution rules of
+// CORD-09 §3 and §5; Roster authority and the current Banlist
+// are evaluated at View time so a role change or ban applies
+// without grandfathering. Storage is by applicant+request_id
+// vectors (Go's maps), preserving the same conflict rules.
+namespace concord.join
+
+/// Practical ceilings for the relay-local review queue
+/// (CORD-09 §8) (Go: MaxTrackedRequests, MaxTrackedDecisions,
+/// MaxTrackedWithdrawals).
+pub const MaxTrackedRequests: u64 = 1024u64
+pub const MaxTrackedDecisions: u64 = 4096u64
+pub const MaxTrackedWithdrawals: u64 = 1024u64
+
+/// Folded status values of one Join Request (CORD-09 §5)
+/// (Go: Outcome).
+pub const OutcomePending: str = "pending"
+pub const OutcomeApproved: str = "approved"
+pub const OutcomeDeclined: str = "declined"
+pub const OutcomeExpired: str = "expired"
+pub const OutcomeWithdrawn: str = "withdrawn"
+pub const OutcomeBanned: str = "banned"
+
+/// Identifies one request independently of conflicting rumors:
+/// the applicant plus the request's random id
+/// (Go: RequestKey).
+@derive(Eq)
+pub struct RequestKey {
+    pub applicant: nostr.PubKey,
+    pub request_id: [u8; 32],
+}
+
+/// Identifies the conflict group for Join Decisions
+/// (CORD-09 §5) (Go: DecisionKey).
+@derive(Eq)
+pub struct DecisionKey {
+    pub actor: nostr.PubKey,
+    pub request_id: [u8; 32],
+    pub applicant: nostr.PubKey,
+    pub root_epoch: u64,
+}
+
+/// One folded Join Request with its outcome and canonical live
+/// Decisions for display/audit (Go: RequestView).
+@derive(Eq)
+pub struct RequestView {
+    pub request: Request,
+    pub outcome: str,
+    pub decisions: Vec<Decision>,
+}
+
+/// The result of folding an Inbox for one reader at one instant
+/// (Go: InboxView). Audit holds valid Decisions without a matching
+/// request: they are audit history only and must never trigger a
+/// Direct Invite (CORD-09 §5).
+@derive(Eq)
+pub struct InboxView {
+    pub requests: Vec<RequestView>,
+    pub audit: Vec<Decision>,
+}
+
+/// A withdrawal tombstone record (Go: withdrawRecord).
+@derive(Eq)
+pub struct WithdrawRecord {
+    pub key: RequestKey,
+    pub at: concord.wire.Millis,
+    pub rumor_id: nostr.ID,
+}
+
+/// The Join Inbox accumulator (Go: Inbox).
+pub struct Inbox {
+    pub requests: Vec<Request>,
+    pub withdrawals: Vec<WithdrawRecord>,
+    pub decisions: Vec<Decision>,
+    pub decision_ids: Vec<nostr.ID>,
+}
+
+/// Returns an empty Inbox accumulator (Go: NewInbox).
+pub fn new_inbox() -> Inbox {
+    Inbox { requests: [], withdrawals: [], decisions: [], decision_ids: [] }
+}
+
+/// The dedupe key for a request or withdrawal
+/// (Go: RequestKeyOf).
+pub fn request_key_of(req: Request) -> RequestKey {
+    RequestKey { applicant: req.applicant, request_id: req.request_id }
+}
+
+priv fn id_less(a: nostr.ID, b: nostr.ID) -> bool {
+    a.hex() < b.hex()
+}
+
+/// Whether candidate should replace current under CORD-09's
+/// lower-rumor-id canonical tiebreak. A zero id is treated as
+/// absent (Go: betterID).
+pub fn better_id(candidate: nostr.ID, current: nostr.ID) -> bool {
+    if candidate == nostr.ZeroID {
+        return false
+    }
+    if current == nostr.ZeroID {
+        return true
+    }
+    id_less(candidate, current)
+}
+
+priv fn inbox_request_index(i: Inbox, key: RequestKey) -> Option<u64> {
+    let idx = 0u64
+    while idx < i.requests.len() {
+        if request_key_of(i.requests[idx].clone()) == key {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+priv fn inbox_withdrawal_index(i: Inbox, key: RequestKey) -> Option<u64> {
+    let idx = 0u64
+    while idx < i.withdrawals.len() {
+        if i.withdrawals[idx].key == key {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Folds one parsed request or withdrawal. Returns true when the
+/// inbox state changed. A lower rumor id wins among conflicting
+/// op "request" opens for the same (applicant, request_id); a
+/// withdrawal is a terminal tombstone regardless of arrival
+/// order (Go: Inbox.AddRequest).
+pub fn Inbox.add_request(mut i: Inbox, req: Request) -> bool needs { nostr.Shim } {
+    let valid: bool = try { req.validate()?; true } catch {
+        _ => false,
+    }
+    if !valid {
+        return false
+    }
+    let key = request_key_of(req.clone())
+    if req.op == OpWithdraw {
+        match inbox_withdrawal_index(i.clone(), key) {
+            .Some(idx) => {
+                if !better_id(req.rumor_id, i.withdrawals[idx].rumor_id) {
+                    return false
+                }
+                i.withdrawals[idx] = WithdrawRecord { key: key, at: req.at, rumor_id: req.rumor_id }
+            }
+            .None => i.withdrawals.push(WithdrawRecord { key: key, at: req.at, rumor_id: req.rumor_id }),
+        }
+        i.prune_withdrawals()
+        return true
+    }
+    match inbox_request_index(i.clone(), key) {
+        .Some(idx) => {
+            if !better_id(req.rumor_id, i.requests[idx].rumor_id) {
+                return false
+            }
+            i.requests[idx] = req.clone()
+        }
+        .None => i.requests.push(req.clone()),
+    }
+    i.prune_requests()
+    true
+}
+
+/// Folds one parsed Join Decision. Duplicate rumor ids are
+/// dropped; conflicting rumors for the same DecisionKey are all
+/// retained until View so the lower id can win display while any
+/// valid approved decision still dominates the outcome
+/// (Go: Inbox.AddDecision).
+pub fn Inbox.add_decision(mut i: Inbox, dec: Decision) -> bool needs { nostr.Shim } {
+    let valid: bool = try { dec.validate()?; true } catch {
+        _ => false,
+    }
+    if !valid {
+        return false
+    }
+    if dec.rumor_id != nostr.ZeroID {
+        for seen in i.decision_ids.clone() {
+            if seen == dec.rumor_id {
+                return false
+            }
+        }
+        i.decision_ids.push(dec.rumor_id)
+    }
+    i.decisions.push(dec.clone())
+    i.prune_decisions()
+    true
+}
+
+/// Adds a request or withdrawal and reports whether it changed
+/// (Go: Inbox.ApplyRequest).
+pub fn Inbox.apply_request(mut i: Inbox, req: Request) -> bool needs { nostr.Shim } {
+    i.add_request(req)
+}
+
+/// Adds a decision and reports whether it changed
+/// (Go: Inbox.ApplyDecision).
+pub fn Inbox.apply_decision(mut i: Inbox, dec: Decision) -> bool needs { nostr.Shim } {
+    i.add_decision(dec)
+}
+
+priv fn inbox_is_withdrawn(i: Inbox, key: RequestKey) -> bool {
+    inbox_withdrawal_index(i, key) is .Some
+}
+
+/// Resolves conflicting Decisions sharing a DecisionKey to the
+/// lower rumor id (CORD-09 §5), without mixing fields from two
+/// rumors (Go: canonicalDecisions).
+pub fn canonical_decisions(decisions: Vec<Decision>) -> Vec<Decision> {
+    if decisions.len() == 0u64 {
+        return []
+    }
+    let chosen: Vec<Decision> = []
+    for dec in decisions.clone() {
+        let key = DecisionKey {
+            actor: dec.actor,
+            request_id: dec.request_id,
+            applicant: dec.applicant,
+            root_epoch: dec.root_epoch,
+        }
+        let existing: Option<u64> = .None
+        let idx = 0u64
+        while idx < chosen.len() {
+            let cur = chosen[idx].clone()
+            let cur_key = DecisionKey { actor: cur.actor, request_id: cur.request_id, applicant: cur.applicant, root_epoch: cur.root_epoch }
+            if cur_key == key {
+                existing = .Some(idx)
+            }
+            idx += 1u64
+        }
+        match existing {
+            .Some(pos) => {
+                if better_id(dec.rumor_id, chosen[pos].rumor_id) {
+                    chosen[pos] = dec.clone()
+                }
+            }
+            .None => chosen.push(dec.clone()),
+        }
+    }
+    sort_decisions(chosen)
+}
+
+priv fn sort_decisions(items_in: Vec<Decision>) -> Vec<Decision> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && decision_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn decision_before(a: Decision, b: Decision) -> bool {
+    if a.actor != b.actor {
+        return a.actor.hex() < b.actor.hex()
+    }
+    if a.at.v != b.at.v {
+        return a.at.v > b.at.v
+    }
+    id_less(a.rumor_id, b.rumor_id)
+}
+
+priv fn request_view_before(a: RequestView, b: RequestView) -> bool {
+    if a.request.at.v != b.request.at.v {
+        return a.request.at.v > b.request.at.v
+    }
+    if a.request.rumor_id != b.request.rumor_id {
+        return id_less(a.request.rumor_id, b.request.rumor_id)
+    }
+    if a.request.request_id != b.request.request_id {
+        return hex_of(a.request.request_id) < hex_of(b.request.request_id)
+    }
+    a.request.applicant.hex() < b.request.applicant.hex()
+}
+
+/// Folds the inbox for now and epoch. banned and authorized are
+/// evaluated at call time (Go: Inbox.View; Go's nil callbacks mean
+/// nobody banned / everybody authorized — Blood callers pass
+/// named fns for those).
+pub fn Inbox.view(i: Inbox, now: concord.wire.Millis, epoch: u64, banned: fn(nostr.PubKey) -> bool, authorized: fn(nostr.PubKey) -> bool) -> InboxView {
+    let valid: Vec<Decision> = []
+    for dec in i.decisions.clone() {
+        if dec.root_epoch != epoch {
+            continue
+        }
+        if now.v > dec.request_expires_at.v {
+            continue
+        }
+        if !authorized(dec.actor) {
+            continue
+        }
+        valid.push(dec.clone())
+    }
+    let audit: Vec<Decision> = []
+    let matched: Vec<(RequestKey, Decision)> = []
+    for dec in valid.clone() {
+        let key = RequestKey { applicant: dec.applicant, request_id: dec.request_id }
+        let rec_idx = inbox_request_index(i.clone(), key)
+        match rec_idx {
+            .Some(idx) => {
+                // A client holding the matching request MUST reject
+                // a Decision whose request_expires_at differs from
+                // the request's expires_at.
+                if dec.request_expires_at.v == i.requests[idx].expires_at.v {
+                    matched.push((key, dec.clone()))
+                }
+            }
+            .None => audit.push(dec.clone()),
+        }
+    }
+    let requests_out: Vec<RequestView> = []
+    for req in i.requests.clone() {
+        let key = request_key_of(req.clone())
+        let decisions: Vec<Decision> = []
+        for (mkey, dec) in matched.clone() {
+            if mkey == key {
+                decisions.push(dec.clone())
+            }
+        }
+        let outcome = if banned(req.applicant) {
+            OutcomeBanned.clone()
+        } else if inbox_is_withdrawn(i.clone(), key) {
+            OutcomeWithdrawn.clone()
+        } else if now.v > req.expires_at.v {
+            OutcomeExpired.clone()
+        } else {
+            let outcome_inner = OutcomePending.clone()
+            let has_declined = false
+            for dec in decisions.clone() {
+                if dec.decision == DecisionApproved {
+                    outcome_inner = OutcomeApproved.clone()
+                    break
+                }
+                if dec.decision == DecisionDeclined {
+                    has_declined = true
+                }
+            }
+            if outcome_inner != OutcomeApproved && has_declined {
+                outcome_inner = OutcomeDeclined.clone()
+            }
+            outcome_inner
+        }
+        requests_out.push(RequestView {
+            request: req.clone(),
+            outcome: outcome,
+            decisions: canonical_decisions(decisions),
+        })
+    }
+    InboxView {
+        requests: sort_request_views(requests_out),
+        audit: canonical_decisions(audit),
+    }
+}
+
+priv fn sort_request_views(items_in: Vec<RequestView>) -> Vec<RequestView> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && request_view_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn Inbox.prune_requests(mut i: Inbox) -> () {
+    while i.requests.len() > MaxTrackedRequests {
+        let drop_idx = 0u64
+        let j = 1u64
+        while j < i.requests.len() {
+            let cur = i.requests[drop_idx].clone()
+            let rec = i.requests[j].clone()
+            if rec.at.v < cur.at.v || (rec.at.v == cur.at.v && id_less(cur.rumor_id, rec.rumor_id)) {
+                drop_idx = j
+            }
+            j += 1u64
+        }
+        let kept: Vec<Request> = []
+        let k = 0u64
+        while k < i.requests.len() {
+            if k != drop_idx {
+                kept.push(i.requests[k].clone())
+            }
+            k += 1u64
+        }
+        i.requests = kept
+    }
+}
+
+priv fn Inbox.prune_withdrawals(mut i: Inbox) -> () {
+    while i.withdrawals.len() > MaxTrackedWithdrawals {
+        let drop_idx = 0u64
+        let j = 1u64
+        while j < i.withdrawals.len() {
+            let cur = i.withdrawals[drop_idx].clone()
+            let rec = i.withdrawals[j].clone()
+            if rec.at.v < cur.at.v || (rec.at.v == cur.at.v && id_less(cur.rumor_id, rec.rumor_id)) {
+                drop_idx = j
+            }
+            j += 1u64
+        }
+        let kept: Vec<WithdrawRecord> = []
+        let k = 0u64
+        while k < i.withdrawals.len() {
+            if k != drop_idx {
+                kept.push(i.withdrawals[k].clone())
+            }
+            k += 1u64
+        }
+        i.withdrawals = kept
+    }
+}
+
+priv fn Inbox.prune_decisions(mut i: Inbox) -> () {
+    while i.decisions.len() > MaxTrackedDecisions {
+        let oldest = 0u64
+        let j = 1u64
+        while j < i.decisions.len() {
+            let a = i.decisions[oldest].clone()
+            let b = i.decisions[j].clone()
+            if b.at.v < a.at.v || (b.at.v == a.at.v && id_less(a.rumor_id, b.rumor_id)) {
+                oldest = j
+            }
+            j += 1u64
+        }
+        let removed = i.decisions[oldest].clone()
+        if removed.rumor_id != nostr.ZeroID {
+            let kept_ids: Vec<nostr.ID> = []
+            for seen in i.decision_ids.clone() {
+                if seen != removed.rumor_id {
+                    kept_ids.push(seen)
+                }
+            }
+            i.decision_ids = kept_ids
+        }
+        let kept: Vec<Decision> = []
+        let k = 0u64
+        while k < i.decisions.len() {
+            if k != oldest {
+                kept.push(i.decisions[k].clone())
+            }
+            k += 1u64
+        }
+        i.decisions = kept
+    }
+}

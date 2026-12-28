@@ -89,7 +89,7 @@ are this repo's gate (see AGENTS.md).
       over `nostr.KeySigner`. Communitylist is a raw-preserving
       JSON scanner + canonical renderer (sorted keys), byte-stable
       round-trips.
-- [ ] `pkg/invite`, `pkg/join`: deferred in Phase 2 — invite needs
+- [x] `pkg/invite`, `pkg/join`: deferred in Phase 2 — invite needs
       `community.CommunityID`/`MediaPointer` (Phase 5) and
       `ckdf.Derive32` (Phase 3); join needs `community.CommunityID`
       (Phase 5). The Phase 5 foundation has since landed (see
@@ -101,7 +101,7 @@ are this repo's gate (see AGENTS.md).
       A.6 `invite_key` vectors, bundle/revocation events, and the
       join rendering) has since landed too. Direct invites landed too (`direct.blood`:
       NIP-59 giftwrap with the k tag signed in, raw-secret and
-      signer variants). The invite list landed too (`invitelist.blood`: entry/tombstone codecs with unknown-field round-trips, coordination-free merge, self-sealed kind-13303 events). `pkg/join` remains.
+      signer variants). The invite list landed too (`invitelist.blood`: entry/tombstone codecs with unknown-field round-trips, coordination-free merge, self-sealed kind-13303 events). `pkg/join` landed too (`join` package: public cards, requests/decisions with gift wraps, and the inbox fold).
 
 ## Phase 3 — Crypto-dependent packages
 

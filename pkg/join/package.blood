@@ -1,3 +1,8 @@
 Package {
     name: "concord.join"
+    deps: [
+        Dep { name: "nostr", source: .Path { path: "../../../nostr-blood" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.wire", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.community", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
 }

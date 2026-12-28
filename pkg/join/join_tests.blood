@@ -1,0 +1,599 @@
+// Ported from ../concord-go/pkg/join/join_test.go.
+namespace concord.join
+
+priv fn test_at() -> concord.wire.Millis {
+    concord.wire.Millis { v: 1700000000000i64 }
+}
+
+priv fn first_byte_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn first_byte_id(first: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0u64] = first
+    out
+}
+
+priv fn has_tag_val(tags: nostr.Tags, name: str, value: str) -> bool {
+    for tag in tags.items.clone() {
+        if tag.items.len() == 2u64 && tag.items[0u64] == name && tag.items[1u64] == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_card(owner_sk: nostr.SecretKey, inbox: nostr.PubKey) -> PublicCard needs { nostr.Shim } {
+    let salt = first_byte_id(0x42u8)
+    let owner = owner_sk.public_key()
+    PublicCard {
+        community_id: concord.community.community_id(owner, salt),
+        owner_salt: salt,
+        name: "Example".clone(),
+        description: "A public card".clone(),
+        join: .Some(JoinDescriptor {
+            mode: OpRequest,
+            inbox: inbox,
+            inbox_relays: ["wss://inbox.example".clone()],
+            extra: Map.new(),
+        }),
+        extra: Map.new(),
+        owner: owner,
+        created_at: nostr.Timestamp { secs: 0i64 },
+    }
+}
+
+test "public card round trip and validation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner_sk = first_byte_key(1u8)
+        let inbox_sk = first_byte_key(2u8)
+        let inbox_pub = inbox_sk.public_key()
+        let card = make_card(owner_sk, inbox_pub)
+        card.extra.insert("future_top".clone(), "{\"x\":1}".clone())
+        let join_desc = match card.join.clone() {
+            .Some(desc) => desc.clone(),
+            .None => JoinDescriptor { mode: "".clone(), inbox: nostr.ZeroPK, inbox_relays: [], extra: Map.new() },
+        }
+        join_desc.extra.insert("future_join".clone(), "true".clone())
+        card.join = .Some(join_desc)
+        let ev = public_card_event(card.clone(), owner_sk, nostr.Timestamp { secs: 1234i64 })?
+        assert ev.kind == KindPublicCard
+        assert ev.created_at.secs == 1234i64
+        assert ev.tags.items.len() == 1u64
+        assert ev.tags.items[0u64].items[0u64] == "d"
+        assert ev.tags.items[0u64].items[1u64] == hex_of(card.community_id)
+        let opened = open_public_card(ev.clone())?
+        assert opened.owner == owner_sk.public_key()
+        assert opened.community_id == card.community_id
+        assert opened.name == card.name
+        assert opened.description == card.description
+        match opened.join.clone() {
+            .Some(desc) => {
+                assert desc.inbox == inbox_pub
+                assert desc.inbox_relays == ["wss://inbox.example".clone()]
+                match desc.extra.get_view("future_join".clone()) {
+                    .Some(raw) => assert raw.to_owned() == "true",
+                    .None => { assert false },
+                }
+            }
+            .None => { assert false },
+        }
+        match opened.extra.get_view("future_top".clone()) {
+            .Some(raw) => assert raw.to_owned() == "{\"x\":1}",
+            .None => { assert false },
+        }
+
+        // A card without join is valid and advertises no request lane.
+        let no_join = make_card(owner_sk, inbox_pub)
+        no_join.join = .None
+        let ev2 = public_card_event(no_join.clone(), owner_sk, nostr.Timestamp { secs: 1234i64 })?
+        let opened2 = open_public_card(ev2)?
+        assert opened2.request_lane() is .None
+
+        // Owner proof failure: a different owner cannot certify.
+        let forged = card.clone()
+        forged.owner = first_byte_key(9u8).public_key()
+        let rejected_forged: bool = try { forged.encode()?; false } catch { Error.PublicCard => true, _ => ? }
+        assert rejected_forged
+        // Tampering with the d tag is rejected.
+        let bad = ev.clone()
+        bad.tags = nostr.Tags { items: [nostr.Tag { items: ["d".clone(), hex_of([0u8; 32])] }] }
+        bad.id = bad.get_id()
+        bad.sign(owner_sk)?
+        let rejected_d: bool = try { open_public_card(bad)?; false } catch { Error.PublicCard => true, _ => ? }
+        assert rejected_d
+        // Tampering with the signature is rejected.
+        let tampered = ev.clone()
+        tampered.content.push(" ")
+        let rejected_tamper: bool = try { open_public_card(tampered)?; false } catch { Error.PublicCard => true, _ => ? }
+        assert rejected_tamper
+    }
+}
+
+test "public card sanitizes inbox relays" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner_sk = first_byte_key(1u8)
+        let owner_pub = owner_sk.public_key()
+        let inbox_pub = first_byte_key(2u8).public_key()
+        let card = make_card(owner_sk, inbox_pub)
+        let content = "{\"community_id\":\"${hex_of(card.community_id)}\",\"owner_salt\":\"${hex_of(card.owner_salt)}\",\"join\":{\"mode\":\"request\",\"inbox\":\"${inbox_pub.hex()}\",\"inbox_relays\":[\"not a url\",\"ws://plain.example\",\"wss://a.example\",\"wss://b.example\",\"wss://c.example\",\"wss://d.example\",\"wss://e.example\",\"wss://f.example\"]}}"
+        let parsed = parse_public_card(content, owner_pub)?
+        let want: Vec<str> = ["wss://a.example".clone(), "wss://b.example".clone(), "wss://c.example".clone(), "wss://d.example".clone(), "wss://e.example".clone()]
+        match parsed.join.clone() {
+            .Some(desc) => assert desc.inbox_relays == want,
+            .None => { assert false },
+        }
+        // All-invalid relay list makes a request-mode descriptor invalid.
+        let bad = "{\"community_id\":\"${hex_of(card.community_id)}\",\"owner_salt\":\"${hex_of(card.owner_salt)}\",\"join\":{\"mode\":\"request\",\"inbox\":\"${inbox_pub.hex()}\",\"inbox_relays\":[\"ws://x\"]}}"
+        let rejected_bad: bool = try { parse_public_card(bad, owner_pub)?; false } catch { Error.PublicCard => true, _ => ? }
+        assert rejected_bad
+        // Unknown join.mode is reserved and round-trips without a lane.
+        let reserved = "{\"community_id\":\"${hex_of(card.community_id)}\",\"owner_salt\":\"${hex_of(card.owner_salt)}\",\"join\":{\"mode\":\"future\",\"x\":1}}"
+        let parsed_reserved = parse_public_card(reserved, owner_pub)?
+        assert parsed_reserved.request_lane() is .None
+        match parsed_reserved.join.clone() {
+            .Some(desc) => {
+                match desc.extra.get_view("x".clone()) {
+                    .Some(raw) => assert raw.to_owned() == "1",
+                    .None => { assert false },
+                }
+                let encoded_desc = desc.encode()?
+                assert encoded_desc.contains("\"x\":1")
+            }
+            .None => { assert false },
+        }
+    }
+}
+
+test "request wrap round trip and validation" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let applicant_sk = first_byte_key(3u8)
+        let inbox_sk = first_byte_key(4u8)
+        let inbox_pub = inbox_sk.public_key()
+        let community_id = first_byte_id(0x11u8)
+        let at = test_at()
+        let req = Request {
+            community_id: community_id,
+            applicant: applicant_sk.public_key(),
+            request_id: first_byte_id(0x22u8),
+            op: OpRequest,
+            expires_at: concord.wire.Millis { v: at.v + RecommendedRequestLifetime.v },
+            display_name: "alice".clone(),
+            note: "Hello!".clone(),
+            relay_hints: ["wss://hint.example".clone()],
+            at: concord.wire.Millis { v: 0i64 },
+            rumor_id: nostr.ZeroID,
+        }
+        let wrap = wrap_request(req.clone(), applicant_sk, inbox_pub, nostr.Timestamp { secs: 2000000000i64 }, at)?
+        assert wrap.kind == nostr.KindGiftWrap
+        assert has_tag_val(wrap.tags.clone(), "k", "3316")
+        assert has_tag_val(wrap.tags.clone(), "p", inbox_pub.hex())
+        assert has_tag_val(wrap.tags.clone(), "expiration", "2000000000")
+        let got = open_request(wrap.clone(), inbox_sk, community_id, at)?
+        assert got.applicant == req.applicant
+        assert got.request_id == req.request_id
+        assert got.op == OpRequest
+        assert got.expires_at.v == req.expires_at.v
+        assert got.display_name == req.display_name
+        assert got.note == req.note
+        assert got.relay_hints == ["wss://hint.example".clone()]
+        assert got.at.v == at.v
+        assert got.rumor_id != nostr.ZeroID
+        let rejected_inbox: bool = try { open_request(wrap.clone(), first_byte_key(9u8), community_id, at)?; false } catch { Error.Wrap => true, _ => ? }
+        assert rejected_inbox
+        let rejected_community: bool = try { open_request(wrap.clone(), inbox_sk, first_byte_id(0x99u8), at)?; false } catch { Error.Request => true, _ => ? }
+        assert rejected_community
+        // Future-dated rumor is ignored beyond one hour of skew.
+        let rejected_future: bool = try { open_request(wrap.clone(), inbox_sk, community_id, concord.wire.Millis { v: at.v - 7200000i64 })?; false } catch { Error.FutureRumor => true, _ => ? }
+        assert rejected_future
+        // An expired outer wrap is dropped.
+        let expired_wrap = wrap_request(req.clone(), applicant_sk, inbox_pub, nostr.Timestamp { secs: at.v / 1000i64 }, at)?
+        let rejected_expired: bool = try { open_request(expired_wrap, inbox_sk, community_id, at)?; false } catch { Error.ExpiredWrap => true, _ => ? }
+        assert rejected_expired
+
+        // Withdrawal carries only the identity fields.
+        let withdraw = Request {
+            community_id: community_id,
+            applicant: applicant_sk.public_key(),
+            request_id: req.request_id,
+            op: OpWithdraw,
+            expires_at: concord.wire.Millis { v: 0i64 },
+            display_name: "".clone(),
+            note: "".clone(),
+            relay_hints: [],
+            at: concord.wire.Millis { v: 0i64 },
+            rumor_id: nostr.ZeroID,
+        }
+        let w_wrap = wrap_request(withdraw.clone(), applicant_sk, inbox_pub, nostr.Timestamp { secs: 0i64 }, concord.wire.Millis { v: at.v + 1000i64 })?
+        let got_withdraw = open_request(w_wrap, inbox_sk, community_id, concord.wire.Millis { v: at.v + 1000i64 })?
+        assert got_withdraw.op == OpWithdraw
+        assert got_withdraw.expires_at.v == 0i64
+        assert got_withdraw.relay_hints.len() == 0u64
+
+        // Window and field validations.
+        let equal_expiry = Request {
+            community_id: community_id,
+            applicant: req.applicant,
+            request_id: req.request_id,
+            op: OpRequest,
+            expires_at: at,
+            display_name: "".clone(),
+            note: "".clone(),
+            relay_hints: [],
+            at: concord.wire.Millis { v: 0i64 },
+            rumor_id: nostr.ZeroID,
+        }
+        let rejected_equal: bool = try { equal_expiry.validate_at(at)?; false } catch { Error.Request => true, _ => ? }
+        assert rejected_equal
+        let long_expiry = equal_expiry.clone()
+        long_expiry.expires_at = concord.wire.Millis { v: at.v + MaxRequestLifetime.v + 1i64 }
+        let rejected_long: bool = try { long_expiry.validate_at(at)?; false } catch { Error.Request => true, _ => ? }
+        assert rejected_long
+        let long_name = equal_expiry.clone()
+        long_name.expires_at = concord.wire.Millis { v: at.v + 1000i64 }
+        long_name.display_name = "".clone()
+        let i = 0u64
+        while i < 65u64 {
+            long_name.display_name.push("x")
+            i += 1u64
+        }
+        let rejected_name: bool = try { long_name.validate()?; false } catch { Error.Request => true, _ => ? }
+        assert rejected_name
+        let bad_hint = equal_expiry.clone()
+        bad_hint.expires_at = concord.wire.Millis { v: at.v + 1000i64 }
+        bad_hint.relay_hints = ["ws://bad".clone()]
+        let rejected_hint: bool = try { bad_hint.validate_at(at)?; false } catch { Error.Request => true, _ => ? }
+        assert rejected_hint
+        let rejected_op: bool = try { parse_request("{\"op\":\"other\"}", at)?; false } catch { Error.Request => true, _ => ? }
+        assert rejected_op
+        let oversized = "".clone()
+        let j = 0u64
+        while j < MaxRequestBytes + 1u64 {
+            oversized.push("x")
+            j += 1u64
+        }
+        let rejected_oversized: bool = try { parse_request(oversized, at)?; false } catch { Error.Request => true, _ => ? }
+        assert rejected_oversized
+        // Repeat open still works.
+        let _again = open_request(wrap.clone(), inbox_sk, community_id, at)?
+    }
+}
+
+test "decision wrap round trip and validation" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let actor_sk = first_byte_key(5u8)
+        let inbox_sk = first_byte_key(6u8)
+        let inbox_pub = inbox_sk.public_key()
+        let community_id = first_byte_id(0x33u8)
+        let at = test_at()
+        let dec = Decision {
+            community_id: community_id,
+            request_id: first_byte_id(0x44u8),
+            applicant: first_byte_key(7u8).public_key(),
+            actor: actor_sk.public_key(),
+            decision: DecisionApproved,
+            reason: "Welcome!".clone(),
+            root_epoch: 2u64,
+            request_expires_at: concord.wire.Millis { v: at.v + RecommendedRequestLifetime.v },
+            at: concord.wire.Millis { v: 0i64 },
+            rumor_id: nostr.ZeroID,
+        }
+        let wrap = wrap_decision(dec.clone(), actor_sk, inbox_pub, nostr.Timestamp { secs: 0i64 }, at)?
+        assert has_tag_val(wrap.tags.clone(), "k", "3317")
+        assert !has_tag_val(wrap.tags.clone(), "expiration", "0")
+        let has_expiration_tag = false
+        for tag in wrap.tags.items.clone() {
+            if tag.items.len() != 0u64 && tag.items[0u64] == "expiration" {
+                has_expiration_tag = true
+            }
+        }
+        assert !has_expiration_tag
+        let got = open_decision(wrap.clone(), inbox_sk, community_id, at)?
+        assert got.actor == dec.actor
+        assert got.applicant == dec.applicant
+        assert got.request_id == dec.request_id
+        assert got.decision == DecisionApproved
+        assert got.reason == dec.reason
+        assert got.root_epoch == 2u64
+        assert got.request_expires_at.v == dec.request_expires_at.v
+        assert got.rumor_id != nostr.ZeroID
+        let rejected_community: bool = try { open_decision(wrap.clone(), inbox_sk, first_byte_id(0x55u8), at)?; false } catch { Error.Decision => true, _ => ? }
+        assert rejected_community
+        dec.validate()?
+        let equal_expiry = Decision {
+            community_id: community_id,
+            request_id: dec.request_id,
+            applicant: dec.applicant,
+            actor: dec.actor,
+            decision: DecisionDeclined,
+            reason: "".clone(),
+            root_epoch: 0u64,
+            request_expires_at: at,
+            at: concord.wire.Millis { v: 0i64 },
+            rumor_id: nostr.ZeroID,
+        }
+        let rejected_equal: bool = try { equal_expiry.validate_at(at)?; false } catch { Error.Decision => true, _ => ? }
+        assert rejected_equal
+        let long_expiry = equal_expiry.clone()
+        long_expiry.request_expires_at = concord.wire.Millis { v: at.v + MaxRequestLifetime.v + 1i64 }
+        let rejected_long: bool = try { long_expiry.validate_at(at)?; false } catch { Error.Decision => true, _ => ? }
+        assert rejected_long
+        let bad_word = equal_expiry.clone()
+        bad_word.decision = "maybe".clone()
+        bad_word.request_expires_at = concord.wire.Millis { v: at.v + 1000i64 }
+        let rejected_word: bool = try { bad_word.validate_at(at)?; false } catch { Error.Decision => true, _ => ? }
+        assert rejected_word
+        let long_reason = equal_expiry.clone()
+        long_reason.request_expires_at = concord.wire.Millis { v: at.v + 1000i64 }
+        long_reason.reason = "".clone()
+        let i = 0u64
+        while i < 257u64 {
+            long_reason.reason.push("x")
+            i += 1u64
+        }
+        let rejected_reason: bool = try { long_reason.validate()?; false } catch { Error.Decision => true, _ => ? }
+        assert rejected_reason
+        let oversized = "".clone()
+        let j = 0u64
+        while j < MaxDecisionBytes + 1u64 {
+            oversized.push("x")
+            j += 1u64
+        }
+        let rejected_oversized: bool = try { parse_decision(oversized, at)?; false } catch { Error.Decision => true, _ => ? }
+        assert rejected_oversized
+        let no_epoch = "{\"community_id\":\"${hex_of(community_id)}\",\"request_id\":\"${hex_of(dec.request_id)}\",\"applicant\":\"${dec.applicant.hex()}\",\"actor\":\"${dec.actor.hex()}\",\"decision\":\"approved\",\"request_expires_at\":${dec.request_expires_at.v}}"
+        let rejected_no_epoch: bool = try { parse_decision(no_epoch, at)?; false } catch { Error.Decision => true, _ => ? }
+        assert rejected_no_epoch
+    }
+}
+
+priv fn request_with_id(applicant: nostr.PubKey, request_id: [u8; 32], note: str, at: concord.wire.Millis) -> Request needs { nostr.Shim } fails { Error } {
+    let req = Request {
+        community_id: first_byte_id(0x01u8),
+        applicant: applicant,
+        request_id: request_id,
+        op: OpRequest,
+        expires_at: concord.wire.Millis { v: at.v + RecommendedRequestLifetime.v },
+        display_name: "".clone(),
+        note: note.clone(),
+        relay_hints: [],
+        at: at,
+        rumor_id: nostr.ZeroID,
+    }
+    let rumor = request_rumor(req.clone(), at)?
+    let out = req.clone()
+    out.rumor_id = rumor.id
+    out
+}
+
+priv fn decision_with_id(actor: nostr.PubKey, req: Request, decision_word: str, at: concord.wire.Millis) -> Decision needs { nostr.Shim } fails { Error } {
+    let dec = Decision {
+        community_id: req.community_id,
+        request_id: req.request_id,
+        applicant: req.applicant,
+        actor: actor,
+        decision: decision_word.clone(),
+        reason: "".clone(),
+        root_epoch: 3u64,
+        request_expires_at: req.expires_at,
+        at: at,
+        rumor_id: nostr.ZeroID,
+    }
+    let rumor = decision_rumor(dec.clone(), at)?
+    let out = dec.clone()
+    out.rumor_id = rumor.id
+    out
+}
+
+priv fn allow_all(_pk: nostr.PubKey) -> bool {
+    true
+}
+
+priv fn deny_all(_pk: nostr.PubKey) -> bool {
+    false
+}
+
+priv fn banned_seed8(pk: nostr.PubKey) -> bool {
+    // first_byte_key(8)'s pubkey bytes (x-coordinate), computed
+    // offline so the callback needs no Shim service.
+    pk.bytes == [0xffu8, 0x3du8, 0x61u8, 0x36u8, 0xffu8, 0xacu8, 0x5bu8, 0x0cu8, 0xbfu8, 0xc6u8, 0xc5u8, 0xc0u8, 0xc3u8, 0x0du8, 0xc0u8, 0x1au8, 0x7eu8, 0xa3u8, 0xd5u8, 0x6cu8, 0x20u8, 0xbdu8, 0x31u8, 0x03u8, 0xb1u8, 0x78u8, 0xe3u8, 0xd3u8, 0xaeu8, 0x18u8, 0x00u8, 0x68u8]
+}
+
+priv fn outcome_for(view: InboxView, request_id: [u8; 32]) -> str {
+    let found = "".clone()
+    for rv in view.requests.clone() {
+        if rv.request.request_id == request_id {
+            found = rv.outcome.clone()
+        }
+    }
+    found
+}
+
+test "inbox outcome precedence" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let applicant = first_byte_key(3u8).public_key()
+        let banned_applicant = first_byte_key(8u8).public_key()
+        let reviewer = first_byte_key(9u8).public_key()
+        let now = concord.wire.Millis { v: test_at().v + 1000i64 }
+
+        let pending = request_with_id(applicant, first_byte_id(1u8), "pending", test_at())?
+        let withdrawn = request_with_id(applicant, first_byte_id(2u8), "withdrawn", test_at())?
+        let withdraw_rumor = request_rumor(Request {
+            community_id: withdrawn.community_id,
+            applicant: applicant,
+            request_id: withdrawn.request_id,
+            op: OpWithdraw,
+            expires_at: concord.wire.Millis { v: 0i64 },
+            display_name: "".clone(),
+            note: "".clone(),
+            relay_hints: [],
+            at: concord.wire.Millis { v: test_at().v + 500i64 },
+            rumor_id: nostr.ZeroID,
+        }, concord.wire.Millis { v: test_at().v + 500i64 })?
+        let withdraw = Request {
+            community_id: withdrawn.community_id,
+            applicant: applicant,
+            request_id: withdrawn.request_id,
+            op: OpWithdraw,
+            expires_at: concord.wire.Millis { v: 0i64 },
+            display_name: "".clone(),
+            note: "".clone(),
+            relay_hints: [],
+            at: concord.wire.Millis { v: test_at().v + 500i64 },
+            rumor_id: withdraw_rumor.id,
+        }
+        let expired = request_with_id(applicant, first_byte_id(3u8), "expired", concord.wire.Millis { v: test_at().v - RecommendedRequestLifetime.v - 10i64 })?
+        let expired = expired.clone()
+        expired.expires_at = concord.wire.Millis { v: test_at().v - 10i64 }
+        let approved = request_with_id(applicant, first_byte_id(4u8), "approved", test_at())?
+        let declined = request_with_id(applicant, first_byte_id(5u8), "declined", test_at())?
+        let banned_req = request_with_id(banned_applicant, first_byte_id(6u8), "banned", test_at())?
+        let audit_req = request_with_id(applicant, first_byte_id(7u8), "audit", test_at())?
+        let audit_dec = decision_with_id(reviewer, audit_req.clone(), DecisionApproved, concord.wire.Millis { v: test_at().v + 100i64 })?
+
+        let inbox = new_inbox()
+        inbox.add_request(pending.clone())
+        inbox.add_request(withdraw.clone())
+        inbox.add_request(withdrawn.clone())
+        inbox.add_request(expired.clone())
+        inbox.add_request(approved.clone())
+        inbox.add_decision(decision_with_id(reviewer, approved.clone(), DecisionDeclined, concord.wire.Millis { v: test_at().v + 100i64 })?)
+        inbox.add_decision(decision_with_id(reviewer, approved.clone(), DecisionApproved, concord.wire.Millis { v: test_at().v + 200i64 })?)
+        inbox.add_request(declined.clone())
+        inbox.add_decision(decision_with_id(reviewer, declined.clone(), DecisionDeclined, concord.wire.Millis { v: test_at().v + 100i64 })?)
+        inbox.add_request(banned_req.clone())
+        inbox.add_decision(decision_with_id(reviewer, banned_req.clone(), DecisionApproved, concord.wire.Millis { v: test_at().v + 100i64 })?)
+        // Withdraw the banned request too; banned still dominates.
+        let b_w_rumor = request_rumor(Request {
+            community_id: banned_req.community_id,
+            applicant: applicant,
+            request_id: banned_req.request_id,
+            op: OpWithdraw,
+            expires_at: concord.wire.Millis { v: 0i64 },
+            display_name: "".clone(),
+            note: "".clone(),
+            relay_hints: [],
+            at: concord.wire.Millis { v: test_at().v + 50i64 },
+            rumor_id: nostr.ZeroID,
+        }, concord.wire.Millis { v: test_at().v + 50i64 })?
+        inbox.add_request(Request {
+            community_id: banned_req.community_id,
+            applicant: applicant,
+            request_id: banned_req.request_id,
+            op: OpWithdraw,
+            expires_at: concord.wire.Millis { v: 0i64 },
+            display_name: "".clone(),
+            note: "".clone(),
+            relay_hints: [],
+            at: concord.wire.Millis { v: test_at().v + 50i64 },
+            rumor_id: b_w_rumor.id,
+        })
+        inbox.add_decision(audit_dec.clone())
+
+        let view = inbox.view(now, 3u64, banned_seed8, allow_all)
+        assert view.requests.len() == 6u64
+        assert outcome_for(view.clone(), first_byte_id(1u8)) == OutcomePending
+        assert outcome_for(view.clone(), first_byte_id(2u8)) == OutcomeWithdrawn
+        assert outcome_for(view.clone(), first_byte_id(3u8)) == OutcomeExpired
+        assert outcome_for(view.clone(), first_byte_id(4u8)) == OutcomeApproved
+        assert outcome_for(view.clone(), first_byte_id(5u8)) == OutcomeDeclined
+        assert outcome_for(view.clone(), first_byte_id(6u8)) == OutcomeBanned
+        assert view.audit.len() == 1u64
+        assert view.audit[0u64].rumor_id == audit_dec.rumor_id
+
+        // Authorization is evaluated at view time: rejecting the
+        // reviewer drops all decisions.
+        let view2 = inbox.view(now, 3u64, banned_seed8, deny_all)
+        for rv in view2.requests.clone() {
+            if rv.request.request_id == first_byte_id(4u8) {
+                assert rv.outcome == OutcomePending
+            }
+            assert rv.decisions.len() == 0u64
+        }
+    }
+}
+
+test "inbox conflict resolution" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let applicant = first_byte_key(3u8).public_key()
+        let reviewer = first_byte_key(9u8).public_key()
+        let request_id = first_byte_id(9u8)
+        let now = concord.wire.Millis { v: test_at().v + 1000i64 }
+
+        // Two conflicting opens for the same (applicant, request_id):
+        // lower rumor id is canonical and fields are never mixed.
+        let a = request_with_id(applicant, request_id, "from-a", test_at())?
+        let b = request_with_id(applicant, request_id, "from-b", concord.wire.Millis { v: test_at().v + 1i64 })?
+        let (low, high) = if id_less(b.rumor_id, a.rumor_id) {
+            (b.clone(), a.clone())
+        } else {
+            (a.clone(), b.clone())
+        }
+        let inbox = new_inbox()
+        inbox.add_request(high.clone())
+        inbox.add_request(low.clone())
+        // Duplicate same rumor id is dropped.
+        assert !inbox.add_request(low.clone())
+
+        // Conflicting decisions for one actor tuple: lower id is
+        // canonical for display, but a valid approved decision
+        // still dominates the outcome.
+        let declined = decision_with_id(reviewer, low.clone(), DecisionDeclined, concord.wire.Millis { v: test_at().v + 100i64 })?
+        let approved = decision_with_id(reviewer, low.clone(), DecisionApproved, concord.wire.Millis { v: test_at().v + 200i64 })?
+        let canonical = if id_less(approved.rumor_id, declined.rumor_id) {
+            approved.clone()
+        } else {
+            declined.clone()
+        }
+        inbox.add_decision(declined.clone())
+        inbox.add_decision(approved.clone())
+
+        let view = inbox.view(now, 3u64, deny_all, allow_all)
+        assert view.requests.len() == 1u64
+        let rv = view.requests[0u64].clone()
+        assert rv.request.note == low.note
+        assert rv.request.rumor_id == low.rumor_id
+        assert rv.outcome == OutcomeApproved
+        assert rv.decisions.len() == 1u64
+        assert rv.decisions[0u64].rumor_id == canonical.rumor_id
+
+        // A decision with mismatched request_expires_at is rejected
+        // when the matching request is held.
+        let mismatch = decision_with_id(reviewer, low.clone(), DecisionApproved, concord.wire.Millis { v: test_at().v + 300i64 })?
+        let mismatch = mismatch.clone()
+        mismatch.request_expires_at = concord.wire.Millis { v: mismatch.request_expires_at.v + 1000i64 }
+        let mismatch_rumor = decision_rumor(mismatch.clone(), mismatch.at)?
+        let mismatch = mismatch.clone()
+        mismatch.rumor_id = mismatch_rumor.id
+        let inbox2 = new_inbox()
+        inbox2.add_request(low.clone())
+        inbox2.add_decision(mismatch.clone())
+        let view2 = inbox2.view(now, 3u64, deny_all, allow_all)
+        assert view2.requests[0u64].outcome == OutcomePending
+        assert view2.requests[0u64].decisions.len() == 0u64
+
+        // Old epoch decisions are inert.
+        let old_epoch = decision_with_id(reviewer, low.clone(), DecisionApproved, concord.wire.Millis { v: test_at().v + 100i64 })?
+        let old_epoch = old_epoch.clone()
+        old_epoch.root_epoch = 2u64
+        let old_rumor = decision_rumor(old_epoch.clone(), old_epoch.at)?
+        let old_epoch = old_epoch.clone()
+        old_epoch.rumor_id = old_rumor.id
+        let inbox3 = new_inbox()
+        inbox3.add_request(low.clone())
+        inbox3.add_decision(old_epoch.clone())
+        let view3 = inbox3.view(now, 3u64, deny_all, allow_all)
+        assert view3.requests[0u64].outcome == OutcomePending
+        assert view3.audit.len() == 0u64
+        // Decision past request_expires_at is dropped.
+        let inbox4 = new_inbox()
+        inbox4.add_request(low.clone())
+        inbox4.add_decision(decision_with_id(reviewer, low.clone(), DecisionApproved, concord.wire.Millis { v: test_at().v + 100i64 })?)
+        let view4 = inbox4.view(concord.wire.Millis { v: low.expires_at.v + 1i64 }, 3u64, deny_all, allow_all)
+        assert view4.requests[0u64].outcome == OutcomeExpired
+        assert view4.requests[0u64].decisions.len() == 0u64
+    }
+}
