@@ -3,10 +3,10 @@
 // ../concord-go/client/leave.go and the local-tombstone
 // helpers in communitylist.go.
 //
-// Deferred: publishing the Community List tombstone to relays
-// (the communitylist sync slice). Local behavior — dropping
-// records and recording the tombstone — matches Go, whose
-// tombstone publish is best-effort and logged on failure.
+// The Community List tombstone publish (personal list to
+// the account's own + stock relays) is best-effort in both
+// leave paths, as in Go: local records drop first, so a
+// rejecting relay can never trap the user in a membership.
 namespace concord.client
 
 /// Blob key for the account's locally recorded leave
@@ -209,9 +209,11 @@ pub fn Client.leave_community(mut c: Client, mut pool: nostr.transport.Pool, con
     let _published: bool = c.publish_community_list_personal(mut pool, config.clone(), account, signer.clone(), at, [tombstone.clone()], timeout_ms)
 }
 
-/// Retires every community membership of account locally
-/// (Go: ForgetAccount, minus the tombstone publish).
-pub fn Client.forget_account(mut c: Client, account: nostr.PubKey, at: concord.wire.Millis) -> () needs { concord.store.Store } fails { Error, concord.store.Error } {
+/// Retires every community membership of account (Go:
+/// ForgetAccount): local records drop first, then the
+/// tombstones publish best-effort so the key's other
+/// devices stop re-adopting them.
+pub fn Client.forget_account(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.store.Error } {
     if !c.has_account(account) {
         fail .NoAccount
     }
@@ -237,7 +239,8 @@ pub fn Client.forget_account(mut c: Client, account: nostr.PubKey, at: concord.w
             custom: Map.new(),
         })
     }
-    let _recorded: bool = try { add_local_tombstones(account, tombstones)?; true } catch {
+    let _recorded: bool = try { add_local_tombstones(account, tombstones.clone())?; true } catch {
         _ => false
     }
+    let _published: bool = c.publish_community_list_personal(mut pool, config.clone(), account, signer.clone(), at, tombstones.clone(), timeout_ms)
 }

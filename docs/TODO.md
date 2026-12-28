@@ -487,8 +487,12 @@ under option (B).
       preserving private items). Reference fetches landed
       (`client/fetch.blood` FetchNaddr/FetchNevent/PreviewInvite).
       Test-only gaps where
-      the implementation exists: leave durability/readopt matrix.
-      Ported so far: latest-message persisted watermarks,
+      the implementation exists: (none known — remaining items
+      are the Run driver and transport-backed bunker signing).
+      Ported so far: leave durability matrix (tombstone publish
+      on forget too, dead-relay tolerance, remote tombstone
+      blocks re-adoption after local wipe, rejoin clears),
+      latest-message persisted watermarks,
       profile cache bounds, live-group coalescing + liveSince bounds,
       opened-rumor cache folds (all planes cache opened
       rumors now),

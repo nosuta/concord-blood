@@ -122,7 +122,7 @@ test "leave community forgets records and records tombstone" {
 }
 
 test "forget account drops every membership" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = lv_key(1u8)
             let owner_pub = owner.public_key()
@@ -137,7 +137,13 @@ test "forget account drops every membership" {
             }
             assert ids.len() == 2u64
 
-            c.forget_account(owner_pub, at)?
+            let pool = nostr.transport.Pool.new()
+            let signer = nostr.KeySigner.new(move lv_key(1u8))
+            let forgot: bool = try { c.forget_account(mut pool, lv_config(), owner_pub, signer, at, 100u64)?; true } catch {
+                _ => false
+            }
+            pool.close("test")
+            assert forgot
             assert c.sessions().len() == 0u64
             for id in ids.clone() {
                 assert c.is_left(owner_pub, id)
@@ -146,6 +152,203 @@ test "forget account drops every membership" {
                     .None => {},
                 }
             }
+        }
+    }
+}
+
+test "leave community refuses unknown account" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let c = new_client(default_config())?
+            let signer = nostr.KeySigner.new(move lv_key(1u8))
+            let pool = nostr.transport.Pool.new()
+            let refused: bool = try { c.leave_community(mut pool, lv_config(), lv_key(9u8).public_key(), [7u8; 32], concord.wire.Millis { v: 1000000i64 }, signer.clone(), 100u64)?; false } catch {
+                Error.NoAccount => true,
+                _ => false,
+            }
+            pool.close("test")
+            assert refused
+        }
+    }
+}
+
+test "leave community tolerates rejecting relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = lv_key(1u8)
+            let owner_pub = owner.public_key()
+            let dead: Vec<str> = ["ws://127.0.0.1:1".clone()]
+            let cfg = default_config()
+            cfg.relays = dead.clone()
+            let c = new_client(cfg)?
+            let _added = c.add_account(move owner)?
+            let at = concord.wire.Millis { v: 1700000000000i64 }
+            let opts = CommunityOptions { relays: dead.clone(), channels: [] }
+            let created: bool = try { c.create_community(owner_pub, opts.clone(), at)? } catch {
+                _ => false
+            }
+            let cid: [u8; 32] = match c.sessions().len() {
+                0u64 => [0u8; 32],
+                _ => c.sessions()[0u64].community_id,
+            }
+            let signer = nostr.KeySigner.new(move lv_key(1u8))
+            let pool = nostr.transport.Pool.new()
+            // Every relay rejects (dead port): the leave still
+            // succeeds locally (Go: best-effort notices).
+            let left: bool = try { c.leave_community(mut pool, lv_config(), owner_pub, cid, at, signer.clone(), 300u64)?; true } catch {
+                _ => false
+            }
+            let gone: bool = match c.session_for(owner_pub, cid) {
+                .Some(_s) => false,
+                .None => true,
+            }
+            let tombstoned: bool = c.is_left(owner_pub, cid)
+            pool.close("test")
+            assert created
+            assert left
+            assert gone
+            assert tombstoned
+        }
+    }
+}
+
+// Live leave durability (opt-in via BLOOD_LIVE_RELAY): the
+// Guestbook Leave and the Community List tombstone both
+// reach the relay, a wiped device does not re-adopt from
+// the published list, and rejoining clears the tombstone.
+test "live leave publishes tombstone and rejoin clears it" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = lv_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let at0 = concord.wire.Millis { v: 1700000000000i64 }
+            let at1 = concord.wire.Millis { v: 1700000002000i64 }
+            let cfg = default_config()
+            cfg.relays = [relay.clone()]
+            let a = new_client(cfg)?
+            let _added_a = a.add_account(move owner)?
+            let opts = CommunityOptions { relays: [relay.clone()], channels: [] }
+            let created: bool = try { a.create_community(owner_pub, opts.clone(), at0)? } catch {
+                _ => false
+            }
+            let a_session = match a.session_for(owner_pub, cid) {
+                .Some(s) => s,
+                .None => return,
+            }
+            let signer = nostr.KeySigner.new(move lv_key(1u8))
+            let gb_keys = concord.community.guestbook_keys(access.clone())?
+            let b = new_client(cfg)?
+            let _added_b = b.add_account(move lv_key(1u8))?
+            let pool = nostr.transport.Pool.new()
+            let genesis_ok: bool = try { a_session.publish_genesis(mut pool, [relay.clone()], lv_config(), "Testville".clone(), at0, lv_key(1u8), 20000u64)?; true } catch {
+                _ => false
+            }
+            let left: bool = try { a.leave_community(mut pool, lv_config(), owner_pub, cid, at1, signer.clone(), 20000u64)?; true } catch {
+                _ => false
+            }
+            let session_gone: bool = match a.session_for(owner_pub, cid) {
+                .Some(_s) => false,
+                .None => true,
+            }
+            let local_tomb: bool = a.is_left(owner_pub, cid)
+            // The Guestbook Leave wrap reached the relay.
+            let gb_filter = nostr.Filter.new()
+            gb_filter.kinds = .Some([nostr.KindGiftWrap, concord.giftwrap.KindEphemeralWrap])
+            gb_filter.authors = .Some([gb_keys.address])
+            let gb_wraps: Vec<nostr.Event> = try { pool.fetch([relay.clone()], gb_filter.clone(), 20000u64, lv_config())? } catch {
+                _ => []
+            }
+            let counters = concord.stream.Counters.new()
+            let saw_leave = false
+            for wrap in gb_wraps.clone() {
+                let opened: Option<concord.stream.Opened> = try { .Some(concord.stream.open_event(wrap.clone(), gb_keys.read_view(), counters)?) } catch {
+                    _ => .None,
+                }
+                match opened {
+                    .Some(o) => {
+                        if o.rumor.pubkey == owner_pub && o.rumor.content == "leave" {
+                            saw_leave = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            // The published Community List carries the tombstone.
+            let list_filter = nostr.Filter.new()
+            list_filter.kinds = .Some([concord.communitylist.KindCommunityList])
+            list_filter.authors = .Some([owner_pub])
+            let frag_events: Vec<nostr.Event> = try { pool.fetch([relay.clone()], list_filter.clone(), 20000u64, lv_config())? } catch {
+                _ => []
+            }
+            let frags: Vec<concord.communitylist.Fragment> = []
+            for ev in frag_events.clone() {
+                let opened_frag: Option<concord.communitylist.Fragment> = try { let (f, _i) = concord.communitylist.open_event(ev.clone(), lv_key(1u8))?; .Some(f) } catch {
+                    _ => .None,
+                }
+                match opened_frag {
+                    .Some(f) => frags.push(f.clone()),
+                    .None => {}
+                }
+            }
+            let remote_tomb = false
+            if frags.len() != 0u64 {
+                let merged = concord.communitylist.merge(frags.clone())
+                for t in merged.tombstones.clone() {
+                    if t.community_id == cid {
+                        remote_tomb = true
+                    }
+                }
+            }
+            // Fresh-device simulation: wipe the local tombstone,
+            // then sync — the remote tombstone alone must stop
+            // re-adoption.
+            let _wiped: bool = try { concord.store.Store.delete_blob(local_tombstones_key(owner_pub))?; true } catch {
+                _ => false
+            }
+            let opened_ids: Vec<[u8; 32]> = b.sync_community_list(mut pool, lv_config(), owner_pub, signer.clone(), concord.wire.Millis { v: 1700000003000i64 }, 20000u64)
+            let readopted: bool = match b.session_for(owner_pub, cid) {
+                .Some(_s) => true,
+                .None => false,
+            }
+            let opened_contains = false
+            for id in opened_ids.clone() {
+                if id == cid {
+                    opened_contains = true
+                }
+            }
+            // Rejoining clears the local tombstone. The wipe
+            // above removed it, so record it again first via a
+            // fresh leave-shaped tombstone from device A.
+            let _re_tomb: bool = try { add_local_tombstones(owner_pub, [concord.communitylist.Tombstone { community_id: cid, removed_at: at1.v / 1000i64, custom: Map.new() }])?; true } catch {
+                _ => false
+            }
+            let bundle = cj_bundle(access.clone(), [])
+            bundle.relays = [relay.clone()]
+            let rejoined: Option<bool> = try { .Some(a.join(mut pool, lv_config(), owner_pub, bundle.clone(), concord.wire.Millis { v: 1700000004000i64 }, signer.clone(), 20000u64)?) } catch {
+                _ => .None,
+            }
+            let tomb_after_rejoin: bool = a.has_local_tombstone(owner_pub, cid)
+            pool.close("test")
+            assert created
+            assert genesis_ok
+            assert left
+            assert session_gone
+            assert local_tomb
+            assert saw_leave
+            assert remote_tomb
+            assert !readopted
+            assert !opened_contains
+            match rejoined {
+                .Some(ok) => assert ok,
+                .None => { assert false },
+            }
+            assert !tomb_after_rejoin
         }
     }
 }

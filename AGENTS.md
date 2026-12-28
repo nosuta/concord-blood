@@ -153,6 +153,6 @@ and held-post rejudgement, retained chatPast scopes,
 expired/trim maintenance, client rekey, CLI verification shell
 (remaining commands ported) + cross-impl checks, dissolution
 ingest, genesis, discover, fold snapshot, communitylist sync,
-invite refresh/prune/rotation, kind-0 profiles, join requests, received-invite inbox, history frontier/backfill, live rekey watch scopes, presence reads, call lifecycle, invite list recovery, reference fetches, emoji lists, relay lists, blossom media upload, bunker RPC/registration, mentions inbox, warmup, chat tails, live groups, latest watermarks); Run loop driver remains.
+invite refresh/prune/rotation, kind-0 profiles, join requests, received-invite inbox, history frontier/backfill, live rekey watch scopes, presence reads, call lifecycle, invite list recovery, reference fetches, emoji lists, relay lists, blossom media upload, bunker RPC/registration, mentions inbox, warmup, chat tails, live groups, latest watermarks, leave durability); Run loop driver remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).
