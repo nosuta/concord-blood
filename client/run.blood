@@ -118,9 +118,52 @@ priv fn writer_addresses(s: Session, channel_id: [u8; 32]) -> Vec<nostr.PubKey> 
     out
 }
 
-priv fn writer_scopes(s: Session, channel_id: [u8; 32], primary: PlaneScope) -> Vec<PlaneScope> {
+priv fn writer_scopes(s: Session, channel_id: [u8; 32], primary: PlaneScope) -> Vec<PlaneScope> needs { nostr.Shim } {
+    // A writer epoch can outlive a root rekey, so writer wraps
+    // may be encrypted to any retained or published-history
+    // read key, not just the current one: every other read
+    // conv key rides as an alt key (Go: writerChatScopesFor).
+    let alt_convs: Vec<[u8; 32]> = []
+    for entry in s.chat_past_for(channel_id).clone() {
+        if entry.conv_key != primary.keys.conv_key {
+            let dup = false
+            for prior in alt_convs.clone() {
+                if prior == entry.conv_key {
+                    dup = true
+                }
+            }
+            if !dup {
+                alt_convs.push(entry.conv_key)
+            }
+        }
+    }
+    for meta in s.state.channels.clone() {
+        if meta.channel_id == channel_id {
+            for plane in concord.community.published_history(meta.clone()).clone() {
+                if plane.conv_key != primary.keys.conv_key {
+                    let dup = false
+                    for prior in alt_convs.clone() {
+                        if prior == plane.conv_key {
+                            dup = true
+                        }
+                    }
+                    if !dup {
+                        alt_convs.push(plane.conv_key)
+                    }
+                }
+            }
+        }
+    }
     let out: Vec<PlaneScope> = []
     for addr in writer_addresses(s.clone(), channel_id) {
+        let alt_keys: Vec<concord.stream.KeySet> = []
+        for conv in alt_convs.clone() {
+            alt_keys.push(concord.stream.KeySet {
+                public_key: addr,
+                secret_key: nostr.SecretKey.zero(),
+                conv_key: conv,
+            })
+        }
         out.push(PlaneScope {
             plane: concord.community.PlaneChat,
             channel_id: channel_id,
@@ -131,7 +174,7 @@ priv fn writer_scopes(s: Session, channel_id: [u8; 32], primary: PlaneScope) -> 
                 secret_key: nostr.SecretKey.zero(),
                 conv_key: primary.keys.conv_key,
             },
-            alt_keys: [],
+            alt_keys: alt_keys,
         })
     }
     out

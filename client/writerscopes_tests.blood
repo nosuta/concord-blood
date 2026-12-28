@@ -1,0 +1,298 @@
+// Writer-scope and key-warning tests: restricted-channel
+// writer scopes (current + published-history read keys)
+// and rotation suggestions after overwrite loss, kick, and
+// grant loss/regrant. Adapted from Go's writer_scopes_test.go
+// and keywarnings_test.go vectors.
+namespace concord.client
+
+priv fn ws_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn ws_session(owner_pub: nostr.PubKey, access: concord.community.Access) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+}
+
+priv fn ws_writer_entry(channel: [u8; 32]) -> concord.community.WritersEntry {
+    let writer: [u8; 32] = [0x42u8; 32]
+    concord.community.WritersEntry {
+        channel: channel,
+        ledger: concord.community.WritersLedger {
+            channel: channel,
+            ledger: [concord.community.LedgerEntry {
+                kind: "writer".clone(),
+                at: 1000i64,
+                epoch: 7u64,
+                writer: writer,
+                by: [0u8; 32],
+                certifier: .None,
+                stop: [0u8; 32],
+                from: 0i64,
+                raw: "".clone(),
+            }],
+            retired: [],
+        },
+    }
+}
+
+test "writer scope uses channel read conv key" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner_pub = ws_key(1u8).public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = ws_session(owner_pub, access.clone())?
+        s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+        let primary = match session_chat_scope(s.clone(), cid) {
+            .Some(sc) => sc,
+            .None => return,
+        }
+        s.state.writers.push(ws_writer_entry(cid))
+        let writer_pk = nostr.PubKey { bytes: [0x42u8; 32] }
+        let found = false
+        let conv_ok = false
+        for sc in s.scopes()?.clone() {
+            if sc.address == writer_pk {
+                found = true
+                conv_ok = sc.keys.conv_key == primary.keys.conv_key
+            }
+        }
+        assert found
+        assert conv_ok
+    }
+}
+
+test "writer scope carries published history read keys" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner_pub = ws_key(1u8).public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = ws_session(owner_pub, access.clone())?
+        s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+        let primary = match session_chat_scope(s.clone(), cid) {
+            .Some(sc) => sc,
+            .None => return,
+        }
+        // Published history plane: [[0, "<64 hex chars>"]].
+        let secret_hex = "".clone()
+        let i = 0u64
+        while i < 32u64 {
+            secret_hex.push("11".clone())
+            i += 1u64
+        }
+        let secret_bytes: [u8; 32] = [0x11u8; 32]
+        let extra: Map<str, str> = Map.new()
+        extra.insert(concord.community.HistoryField.clone(), "[[0,\"${secret_hex}\"]]".clone())
+        s.state.channels.push(concord.community.ChannelMetadata {
+            channel_id: cid,
+            name: "announcements".clone(),
+            private: false,
+            deleted: false,
+            custom: Map.new(),
+            extra: extra,
+            sealed: "".clone(),
+            sealed_epoch: 0u64,
+            sealed_prev: .None,
+            creator: .None,
+            public_until: 0i64,
+        })
+        s.state.writers.push(ws_writer_entry(cid))
+        let secret_vec: Vec<u8> = []
+        for byte in secret_bytes { secret_vec.push(byte) }
+        let history_group = concord.ckdf.group_key_from_secret(secret_vec.clone())?
+        let history_key = history_group.conv_key
+        let writer_pk = nostr.PubKey { bytes: [0x42u8; 32] }
+        let found = false
+        let found_read = false
+        let found_history = false
+        for sc in s.scopes()?.clone() {
+            if sc.address == writer_pk {
+                found = true
+                if sc.keys.conv_key == primary.keys.conv_key {
+                    found_read = true
+                }
+                for alt in sc.alt_keys.clone() {
+                    if alt.conv_key == primary.keys.conv_key {
+                        found_read = true
+                    }
+                    if alt.conv_key == history_key {
+                        found_history = true
+                    }
+                }
+                if sc.keys.conv_key == history_key {
+                    found_history = true
+                }
+            }
+        }
+        assert found
+        assert found_read
+        assert found_history
+    }
+}
+
+priv fn ws_setup() -> (nostr.SecretKey, nostr.PubKey, concord.community.Access, Session, [u8; 32], [u8; 32]) needs { nostr.Shim, std.sys.Random } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let owner = ws_key(1u8)
+    let owner_pub = owner.public_key()
+    let access = concord.community.new_access(owner_pub)?
+    let cid = access.identity.id
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    let private_id: [u8; 32] = [9u8; 32]
+    s.add_channel(concord.community.Channel { id: private_id, private: true, key: .Some([3u8; 32]), epoch: 1u64 })?
+    (owner, owner_pub, access, s, cid, private_id)
+}
+
+priv fn ws_join_rumor(sk: nostr.SecretKey, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = concord.community.KindJoinLeave
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = "join".clone()
+    e.tags = nostr.Tags { items: [concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 })] }
+    e.id = e.get_id()
+    e
+}
+
+priv fn ws_member_overwrite(owner_pub: nostr.PubKey, cid: [u8; 32], chan: [u8; 32], member: nostr.PubKey, allow: u64, version: u64, prev: Option<[u8; 32]>, sec: i64) -> nostr.Event fails { concord.community.Error } {
+    let acl = concord.community.Acl {
+        scope: chan,
+        kind: concord.community.AclMember.clone(),
+        target_id: member.bytes,
+        allow: allow,
+        deny: 0u64,
+    }
+    let eid = concord.community.acl_locator(cid, chan, concord.community.AclMember.clone(), member.bytes)
+    concord.community.edition_rumor_marked(owner_pub, concord.community.VskAcl, eid, version, prev, str_to_bytes(acl.encode()), .None, concord.community.edition_binding(cid), nostr.Timestamp { secs: sec })?
+}
+
+priv fn ws_role_overwrite(owner_pub: nostr.PubKey, cid: [u8; 32], chan: [u8; 32], role_id: [u8; 32], version: u64, prev: Option<[u8; 32]>, sec: i64) -> nostr.Event fails { concord.community.Error } {
+    let acl = concord.community.Acl {
+        scope: chan,
+        kind: concord.community.AclRole.clone(),
+        target_id: role_id,
+        allow: concord.community.PermViewChannel,
+        deny: 0u64,
+    }
+    let eid = concord.community.acl_locator(cid, chan, concord.community.AclRole.clone(), role_id)
+    concord.community.edition_rumor_marked(owner_pub, concord.community.VskAcl, eid, version, prev, str_to_bytes(acl.encode()), .None, concord.community.edition_binding(cid), nostr.Timestamp { secs: sec })?
+}
+
+priv fn ws_role_rumor(owner_pub: nostr.PubKey, role_id: [u8; 32]) -> nostr.Event fails { concord.community.Error } {
+    concord.community.role_rumor(owner_pub, concord.community.Role {
+        role_id: role_id,
+        name: "viewers".clone(),
+        position: 1u32,
+        permissions: concord.community.PermViewChannel,
+        scope_server: true,
+        scope_chan: [0u8; 32],
+        color: 0u32,
+        rank_key: "".clone(),
+        display: false,
+        mentionable: false,
+        deleted: false,
+    }, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+}
+
+priv fn ws_grant_rumor(owner_pub: nostr.PubKey, cid: [u8; 32], member: nostr.PubKey, roles: Vec<[u8; 32]>, version: u64, prev: Option<[u8; 32]>, sec: i64) -> nostr.Event fails { concord.community.Error } {
+    let grant = concord.community.Grant { member: member, role_ids: roles.clone(), control_wrap: [] }
+    concord.community.grant_rumor(owner_pub, cid, grant.clone(), version, prev, .None, nostr.Timestamp { secs: sec })?
+}
+
+priv fn ws_hash_of(rumor: nostr.Event) -> Option<[u8; 32]> needs { nostr.Shim } {
+    let verified: Option<(concord.community.Edition, [u8; 32])> = try { .Some(concord.community.verify_edition(rumor.clone())?) } catch {
+        _ => .None,
+    }
+    match verified {
+        .Some((_e, h)) => .Some(h),
+        .None => .None,
+    }
+}
+
+test "channel overwrite loss suggests rotation until rotate" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let (_owner, owner_pub, _access, s, cid, private_id) = ws_setup()?
+            let member = ws_key(4u8)
+            let member_pub = member.public_key()
+            let _j = s.apply_guestbook_rumor(ws_join_rumor(member.clone(), 1000i64))
+            let grant_view = ws_member_overwrite(owner_pub, cid, private_id, member_pub, concord.community.PermViewChannel, 1u64, .None, 1001i64)?
+            let _e1 = s.apply_edition_buffered(grant_view.clone(), true)?
+            assert s.can_view(member_pub, private_id)
+            assert s.key_rotation_suggestions().len() == 0u64
+            let hash1 = ws_hash_of(grant_view.clone())
+            let clear_view = ws_member_overwrite(owner_pub, cid, private_id, member_pub, 0u64, 2u64, hash1, 1002i64)?
+            let _e2 = s.apply_edition_buffered(clear_view.clone(), true)?
+            assert !s.can_view(member_pub, private_id)
+            let suggestions = s.key_rotation_suggestions()
+            assert suggestions.len() == 1u64
+            assert suggestions[0u64].channel == private_id
+            assert suggestions[0u64].epoch == 1u64
+            assert suggestions[0u64].members.len() == 1u64
+            assert suggestions[0u64].members[0u64] == member_pub
+            // Rotating the held channel key clears the warning.
+            s.add_channel(concord.community.Channel { id: private_id, private: true, key: .Some([7u8; 32]), epoch: 2u64 })?
+            assert s.key_rotation_suggestions().len() == 0u64
+        }
+    }
+}
+
+test "kick suggests rotation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let (_owner, owner_pub, _access, s, cid, private_id) = ws_setup()?
+            let member = ws_key(4u8)
+            let member_pub = member.public_key()
+            let _j = s.apply_guestbook_rumor(ws_join_rumor(member.clone(), 1000i64))
+            let grant_view = ws_member_overwrite(owner_pub, cid, private_id, member_pub, concord.community.PermViewChannel, 1u64, .None, 1001i64)?
+            let _e1 = s.apply_edition_buffered(grant_view.clone(), true)?
+            assert s.can_view(member_pub, private_id)
+            // Owner kicks the member (kind 3309 guestbook rumor).
+            let kick = nostr.Event.new()
+            kick.kind = concord.community.KindKick
+            kick.pubkey = owner_pub
+            kick.created_at = nostr.Timestamp { secs: 1002i64 }
+            kick.content = "kick".clone()
+            kick.tags = nostr.Tags { items: [concord.wire.ms(concord.wire.Millis { v: 1002000i64 }), nostr.Tag { items: ["p".clone(), member_pub.hex()] }] }
+            kick.id = kick.get_id()
+            let _k = s.apply_guestbook_rumor(kick.clone())
+            assert !s.can_view(member_pub, private_id)
+            let suggestions = s.key_rotation_suggestions()
+            assert suggestions.len() == 1u64
+            assert suggestions[0u64].channel == private_id
+            assert suggestions[0u64].members.len() == 1u64
+            assert suggestions[0u64].members[0u64] == member_pub
+        }
+    }
+}
+
+test "grant loss suggests rotation and regrant clears" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let (_owner, owner_pub, _access, s, cid, private_id) = ws_setup()?
+            let member = ws_key(4u8)
+            let member_pub = member.public_key()
+            let _j = s.apply_guestbook_rumor(ws_join_rumor(member.clone(), 1000i64))
+            let role_id: [u8; 32] = [0xA1u8; 32]
+            let _e1 = s.apply_edition_buffered(ws_role_rumor(owner_pub, role_id)?, true)?
+            let _e2 = s.apply_edition_buffered(ws_role_overwrite(owner_pub, cid, private_id, role_id, 1u64, .None, 1001i64)?, true)?
+            let grant1 = ws_grant_rumor(owner_pub, cid, member_pub, [role_id], 1u64, .None, 1002i64)?
+            let _g1 = s.apply_edition_buffered(grant1.clone(), true)?
+            assert s.can_view(member_pub, private_id)
+            assert s.key_rotation_suggestions().len() == 0u64
+            let hash1 = ws_hash_of(grant1.clone())
+            let revoke = ws_grant_rumor(owner_pub, cid, member_pub, [], 2u64, hash1, 1003i64)?
+            let _g2 = s.apply_edition_buffered(revoke.clone(), true)?
+            assert !s.can_view(member_pub, private_id)
+            let suggestions = s.key_rotation_suggestions()
+            assert suggestions.len() == 1u64
+            assert suggestions[0u64].members.len() == 1u64
+            assert suggestions[0u64].members[0u64] == member_pub
+            // Granting the role back retracts the warning.
+            let hash2 = ws_hash_of(revoke.clone())
+            let regrant = ws_grant_rumor(owner_pub, cid, member_pub, [role_id], 3u64, hash2, 1004i64)?
+            let _g3 = s.apply_edition_buffered(regrant.clone(), true)?
+            assert s.can_view(member_pub, private_id)
+            assert s.key_rotation_suggestions().len() == 0u64
+        }
+    }
+}
