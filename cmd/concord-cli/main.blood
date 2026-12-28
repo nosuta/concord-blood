@@ -2,11 +2,908 @@
 // ../concord-go/cmd/concord-cli/ under Phase 8 (see docs/TODO.md):
 // a test/example harness over concord.client for the
 // cross-implementation checks, not a product CLI. Thin process
-// boundary only. Scaffold only (Phase 0).
+// boundary only: flags, files, environment, stdin/stdout/stderr;
+// all protocol work delegates to concord.client.
+//
+// Implemented subset (the cross-implementation loop):
+// keygen, create (with genesis publish), communities, channels,
+// members, history, channel-create, send, listen, help — with
+// Go's global flags (--store/--secret/--relay/--offline, env
+// fallbacks CONCORD_SECRET/CONCORD_RELAYS, default store
+// ~/.concord/store.db) and output formats. The remaining Go
+// commands (channel-update/delete/move/rekey, metadata,
+// refound, dissolve, roles/grant/ban/kick, call, invite, join,
+// discover, token, status, leave) ride later slices.
+//
+// Blood divergences: exit status is success vs failure (no 2);
+// send still requires a reachable relay (publish_to_relays has
+// no null-pool acceptance), while create/channel-create fold
+// locally offline via best-effort publishes; channels list in
+// id order (Go's rail order rides the order slice).
 namespace concord.cli
 
-pub fn main() {}
+pub fn main() fails { std.Malformed, sql.Error } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        run_cli(std.os.args())?
+    }
+}
 
-test "scaffold: main runs" {
-    main()
+priv struct GlobalArgs {
+    pub store: str,
+    pub secret: str,
+    pub relays: Vec<str>,
+    pub offline: bool,
+    pub rest: Vec<str>,
+}
+
+priv fn cli_err(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn cli_out_line(s: str) -> () needs { std.sys.Stdio } {
+    let _w: bool = try { std.sys.Stdio.write_out("${s}\n")?; true } catch {
+        _ => false,
+    }
+}
+
+priv fn cli_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn cli_parse_hex32(s: str) -> Option<[u8; 32]> needs { nostr.Shim } {
+    let decoded: Option<Vec<u8>> = try { .Some(nostr.hex_decode(s.clone())?) } catch {
+        _ => .None,
+    }
+    match decoded {
+        .Some(bytes) => {
+            if bytes.len() != 32u64 {
+                return .None
+            }
+            let out: [u8; 32] = [0u8; 32]
+            let i = 0u64
+            while i < 32u64 {
+                out[i] = bytes[i]
+                i += 1u64
+            }
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+priv fn cli_parse_secret(s: str) -> Option<nostr.SecretKey> needs { nostr.Shim } {
+    let decoded: Option<Vec<u8>> = try { .Some(nostr.hex_decode(s.clone())?) } catch {
+        _ => .None,
+    }
+    match decoded {
+        .Some(bytes) => {
+            if bytes.len() != 32u64 {
+                return .None
+            }
+            nostr.SecretKey.from_slice(bytes)
+        }
+        .None => .None,
+    }
+}
+
+priv fn cli_secret_copy(sk: nostr.SecretKey) -> Option<nostr.SecretKey> needs { nostr.Shim } {
+    let b: [u8] = sk.bytes()
+    nostr.SecretKey.from_slice(b)
+}
+
+/// The substring after `skip` bytes (an ASCII flag prefix).
+priv fn cli_after_prefix(token: str, skip: u64) -> str {
+    let b: [u8] = token
+    if skip >= b.len() {
+        return "".clone()
+    }
+    let out: Vec<u8> = []
+    let i = skip
+    while i < b.len() {
+        out.push(b[i])
+        i += 1u64
+    }
+    let s: str = try { std.text.from_utf8(out)? } catch {
+        _ => "".clone(),
+    }
+    s
+}
+
+/// Value of a `--name value` / `--name=value` flag, if present.
+priv fn cli_flag_value(args: Vec<str>, name: str) -> Option<str> {
+    let prefix = "${name}=".clone()
+    let i = 0u64
+    while i < args.len() {
+        let t = args[i].clone()
+        if t == name {
+            if i + 1u64 < args.len() {
+                return .Some(args[i + 1u64].clone())
+            }
+            return .None
+        }
+        if t.starts_with(prefix.clone()) {
+            return .Some(cli_after_prefix(t.clone(), prefix.len()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cli_flag_present(args: Vec<str>, name: str) -> bool {
+    let prefix = "${name}=".clone()
+    for t in args.clone() {
+        if t == name || t.starts_with(prefix.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cli_parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let b: [u8] = s
+    let value = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        value = value * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(value)
+}
+
+priv fn cli_split_relays(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.len() == 0u64 {
+        return out
+    }
+    let b: [u8] = s
+    let cur: Vec<u8> = []
+    let i = 0u64
+    while i <= b.len() {
+        let at_end = i == b.len()
+        if at_end || b[i] == 44u8 {
+            let part: str = try { std.text.from_utf8(cur.clone())? } catch {
+                _ => "".clone(),
+            }
+            if part.len() != 0u64 {
+                out.push(part)
+            }
+            cur = []
+        } else {
+            cur.push(b[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn cli_default_store() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME".clone()) {
+        .Some(home) => "${home}/.concord/store.db".clone(),
+        .None => ".concord/store.db".clone(),
+    }
+}
+
+/// Parses the global flags preceding the command (Go: run's
+/// FlagSet). None on a malformed flag tail.
+priv fn cli_parse_globals(args: Vec<str>) -> Option<GlobalArgs> needs { std.sys.Env } {
+    let store = cli_default_store()
+    let secret = "".clone()
+    let relays: Vec<str> = []
+    let offline = false
+    let i = 0u64
+    let done = false
+    while i < args.len() && !done {
+        let t = args[i].clone()
+        if t == "--offline" {
+            offline = true
+            i += 1u64
+        } else if t == "--store" {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            store = args[i + 1u64].clone()
+            i += 2u64
+        } else if t.starts_with("--store=") {
+            store = cli_after_prefix(t.clone(), 8u64)
+            i += 1u64
+        } else if t == "--secret" {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            secret = args[i + 1u64].clone()
+            i += 2u64
+        } else if t.starts_with("--secret=") {
+            secret = cli_after_prefix(t.clone(), 9u64)
+            i += 1u64
+        } else if t == "--relay" {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            relays.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if t.starts_with("--relay=") {
+            relays.push(cli_after_prefix(t.clone(), 8u64))
+            i += 1u64
+        } else if t.starts_with("-") {
+            return .None
+        } else {
+            done = true
+        }
+    }
+    if secret.len() == 0u64 {
+        match std.sys.Env.var("CONCORD_SECRET".clone()) {
+            .Some(s) => secret = s,
+            .None => {}
+        }
+    }
+    if relays.len() == 0u64 {
+        match std.sys.Env.var("CONCORD_RELAYS".clone()) {
+            .Some(s) => {
+                for r in cli_split_relays(s.clone()).clone() {
+                    relays.push(r.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    let rest: Vec<str> = []
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    .Some(GlobalArgs { store: store, secret: secret, relays: relays, offline: offline, rest: rest })
+}
+
+priv fn cli_usage() -> () needs { std.sys.Stdio } {
+    cli_err("concord-cli — Concord Protocol command line (verification shell)".clone())
+    cli_err("".clone())
+    cli_err("Global flags (before the command):".clone())
+    cli_err("  --store <path>     local SQLite store (default ~/.concord/store.db)".clone())
+    cli_err("  --secret <hex>     account secret key (or CONCORD_SECRET)".clone())
+    cli_err("  --relay <url>      relay URL, repeatable (or CONCORD_RELAYS)".clone())
+    cli_err("  --offline          no relays: local/store-only behavior".clone())
+    cli_err("".clone())
+    cli_err("Commands:".clone())
+    cli_err("  keygen".clone())
+    cli_err("  create      [--name <n>] [--no-genesis]".clone())
+    cli_err("  communities".clone())
+    cli_err("  channels    --community <hex>".clone())
+    cli_err("  members     --community <hex>".clone())
+    cli_err("  history     --community <hex> --channel <hex> [--limit <n>]".clone())
+    cli_err("  channel-create --community <hex> --name <name> [--private]".clone())
+    cli_err("  send        --community <hex> --channel <hex> --text <text>".clone())
+    cli_err("  listen      --community <hex> [--all-channels]".clone())
+    cli_err("  help".clone())
+    cli_err("Later slices add: channel-update/delete/move/rekey, metadata, refound, dissolve, roles/grant/ban/kick, invite/join, discover.".clone())
+}
+
+priv fn cli_ws_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn cli_now() -> concord.wire.Millis needs { std.sys.Clock } {
+    concord.wire.Millis { v: nostr.Timestamp.now().secs * 1000i64 }
+}
+
+priv fn cli_keygen() -> bool needs { nostr.Shim, std.sys.Random, std.sys.Stdio } {
+    let sk_opt: Option<nostr.SecretKey> = try { .Some(nostr.SecretKey.generate()?) } catch {
+        _ => .None,
+    }
+    let sk = match sk_opt {
+        .Some(s) => s,
+        .None => {
+            let _e = cli_err("error: key generation failed".clone())
+            return false
+        }
+    }
+    let pubkey = sk.public_key()
+    let _o1 = cli_out_line("secret: ${sk.hex()}".clone())
+    let _o2 = cli_out_line("pubkey: ${pubkey.hex()}".clone())
+    true
+}
+
+/// Restores (if needed) and opens one session, folding stored
+/// wraps store-only (Go: sessionFor + Load). The returned
+/// session is a working copy; callers persist it when they
+/// mutate registration state.
+priv fn cli_open_session(mut c: concord.client.Client, mut pool: nostr.transport.Pool, me: nostr.PubKey, comm: [u8; 32], now: concord.wire.Millis) -> Option<concord.client.Session> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let opened: bool = try { c.restore_session(me, comm, now)? } catch {
+        _ => false,
+    }
+    let _ = opened
+    let sess: concord.client.Session = match c.session_for(me, comm) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let folded: concord.client.Session = sess.clone()
+    let _fold: bool = try { folded.sync_state(mut pool, [], cli_ws_config(), 100u64, now)?; true } catch {
+        _ => false,
+    }
+    .Some(folded)
+}
+
+priv fn cli_require_session(mut c: concord.client.Client, mut pool: nostr.transport.Pool, me: nostr.PubKey, comm_hex: str, now: concord.wire.Millis, op: str) -> Option<concord.client.Session> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let comm = match cli_parse_hex32(comm_hex.clone()) {
+        .Some(id) => id,
+        .None => {
+            let _e = cli_err("error: ${op}: invalid --community ${comm_hex}".clone())
+            return .None
+        }
+    }
+    match cli_open_session(mut c, mut pool, me, comm, now) {
+        .Some(s) => .Some(s),
+        .None => {
+            let _e = cli_err("error: ${op}: no session for community ${comm_hex}".clone())
+            .None
+        }
+    }
+}
+
+priv fn cli_cmd_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let args = g.rest.clone()
+    let name: str = match cli_flag_value(args.clone(), "--name".clone()) {
+        .Some(n) => n,
+        .None => "community".clone(),
+    }
+    let no_genesis = cli_flag_present(args.clone(), "--no-genesis".clone())
+    let opts = concord.client.CommunityOptions { relays: g.relays.clone(), channels: [] }
+    let created: bool = try { c.create_community(me, opts.clone(), now)? } catch {
+        _ => false,
+    }
+    if !created {
+        let _e = cli_err("error: create failed".clone())
+        return false
+    }
+    let comm_id: [u8; 32] = [0u8; 32]
+    let found = false
+    for sess in c.sessions.clone() {
+        if sess.account == me {
+            comm_id = sess.community_id
+            found = true
+        }
+    }
+    if !found {
+        let _e = cli_err("error: create produced no session".clone())
+        return false
+    }
+    let _o = cli_out_line(cli_hex32(comm_id))
+    if no_genesis {
+        return true
+    }
+    if g.relays.len() == 0u64 && !g.offline {
+        let _e = cli_err("note: no relay pool; genesis editions not published (use --offline or --relay)".clone())
+        return true
+    }
+    let sess_opt: Option<concord.client.Session> = c.session_for(me, comm_id)
+    let s = match sess_opt {
+        .Some(s) => s,
+        .None => {
+            let _e = cli_err("error: create session missing".clone())
+            return false
+        }
+    }
+    let meta = concord.community.Metadata {
+        name: name.clone(),
+        description: "".clone(),
+        relays: g.relays.clone(),
+        icon: .None,
+        banner: .None,
+        message_expiration: 0u64,
+        custom: Map.new(),
+    }
+    let published_meta: bool = try { s.set_metadata(mut pool, g.relays.clone(), cli_ws_config(), meta.clone(), now, author_key.clone(), 20000u64, true)?; true } catch {
+        _ => false,
+    }
+    if !published_meta {
+        let _e = cli_err("error: create: genesis metadata failed".clone())
+        return false
+    }
+    let def = concord.community.ChannelDefinition.new("general".clone())
+    let published_channel: bool = try { s.create_channel_best_effort(mut pool, g.relays.clone(), cli_ws_config(), def.clone(), now, author_key.clone(), 20000u64)?; true } catch {
+        _ => false,
+    }
+    if !published_channel {
+        let _e = cli_err("error: create: genesis channel failed".clone())
+        return false
+    }
+    let persisted: bool = try { concord.client.persist_session(s.clone())?; true } catch {
+        _ => false,
+    }
+    if !persisted {
+        let _e = cli_err("error: create: persist session failed".clone())
+        return false
+    }
+    let activated: bool = try { s.activate_roles_v2(mut pool, g.relays.clone(), cli_ws_config(), now, author_key.clone(), 20000u64)?; true } catch {
+        _ => false,
+    }
+    if !activated {
+        let _e = cli_err("error: create: activate roles v2 failed".clone())
+        return false
+    }
+    true
+}
+
+priv fn cli_cmd_communities(mut c: concord.client.Client, mut pool: nostr.transport.Pool, me: nostr.PubKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let restored: bool = try { c.restore(now)?; true } catch {
+        _ => false,
+    }
+    if !restored {
+        let _e = cli_err("error: communities: restore failed".clone())
+        return false
+    }
+    let ids: Vec<[u8; 32]> = []
+    for sess in c.sessions.clone() {
+        if sess.account == me {
+            ids.push(sess.community_id)
+        }
+    }
+    if ids.len() == 0u64 {
+        let _o = cli_out_line("(none)".clone())
+        return true
+    }
+    for id in ids.clone() {
+        let folded = cli_open_session(mut c, mut pool, me, id, now)
+        let name_suffix = match folded {
+            .Some(s) => match s.metadata() {
+                .Some(m) => {
+                    if m.name.len() != 0u64 {
+                        "\t${m.name}".clone()
+                    } else {
+                        "".clone()
+                    }
+                }
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        }
+        let _o = cli_out_line("${cli_hex32(id)}\t${me.hex()}${name_suffix}".clone())
+    }
+    true
+}
+
+priv fn cli_cmd_channels(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let s = match cli_require_session(mut c, mut pool, me, comm_hex.clone(), now, "channels".clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    for ch in s.channels() {
+        let kind = if ch.private { "private".clone() } else { "public".clone() }
+        let _o = cli_out_line("${cli_hex32(ch.id)}\t${kind}\t${s.channel_name(ch.id)}".clone())
+    }
+    true
+}
+
+priv fn cli_cmd_members(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let s = match cli_require_session(mut c, mut pool, me, comm_hex.clone(), now, "members".clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    for pk in s.members() {
+        let _o = cli_out_line(pk.hex())
+    }
+    true
+}
+
+priv fn cli_cmd_history(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let chan_hex: str = match cli_flag_value(g.rest.clone(), "--channel".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    if chan_hex.len() == 0u64 {
+        let _e = cli_err("error: history: --channel is required".clone())
+        return false
+    }
+    let channel_id = match cli_parse_hex32(chan_hex.clone()) {
+        .Some(id) => id,
+        .None => {
+            let _e = cli_err("error: history: invalid --channel ${chan_hex}".clone())
+            return false
+        }
+    }
+    let limit: u64 = match cli_flag_value(g.rest.clone(), "--limit".clone()) {
+        .Some(v) => match cli_parse_u64(v.clone()) {
+            .Some(n) => n,
+            .None => 50u64,
+        },
+        .None => 50u64,
+    }
+    let s = match cli_require_session(mut c, mut pool, me, comm_hex.clone(), now, "history".clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let messages_opt: Option<Vec<concord.client.HistoryMessage>> = try { .Some(s.history(channel_id, limit, now)?) } catch {
+        _ => .None,
+    }
+    let messages = match messages_opt {
+        .Some(m) => m,
+        .None => {
+            let _e = cli_err("error: history: read failed (unknown channel?)".clone())
+            return false
+        }
+    }
+    for m in messages.clone() {
+        let suffix = if m.expires_at.secs != 0i64 {
+            " (expires ${m.expires_at.secs})".clone()
+        } else {
+            "".clone()
+        }
+        let _o = cli_out_line("[${cli_hex32(m.community)}/${cli_hex32(m.channel)}] ${m.author.hex()}: ${m.content}${suffix}".clone())
+    }
+    true
+}
+
+priv fn cli_cmd_channel_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let name: str = match cli_flag_value(g.rest.clone(), "--name".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let private = cli_flag_present(g.rest.clone(), "--private".clone())
+    let s = match cli_require_session(mut c, mut pool, me, comm_hex.clone(), now, "channel-create".clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let def = concord.community.ChannelDefinition.new(name.clone())
+    def.private = private
+    let made: Option<concord.community.Channel> = try { let (ch, _evs) = s.create_channel_best_effort(mut pool, g.relays.clone(), cli_ws_config(), def.clone(), now, author_key.clone(), 20000u64)?; .Some(ch) } catch {
+        _ => .None,
+    }
+    let ch = match made {
+        .Some(ch) => ch,
+        .None => {
+            let _e = cli_err("error: channel-create failed".clone())
+            return false
+        }
+    }
+    let _p: bool = try { concord.client.persist_session(s.clone())?; true } catch {
+        _ => false,
+    }
+    let _o = cli_out_line(cli_hex32(ch.id))
+    true
+}
+
+priv fn cli_cmd_send(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let chan_hex: str = match cli_flag_value(g.rest.clone(), "--channel".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let text: str = match cli_flag_value(g.rest.clone(), "--text".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let channel_id = match cli_parse_hex32(chan_hex.clone()) {
+        .Some(id) => id,
+        .None => {
+            let _e = cli_err("error: send: invalid --channel ${chan_hex}".clone())
+            return false
+        }
+    }
+    let s = match cli_require_session(mut c, mut pool, me, comm_hex.clone(), now, "send".clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let signer = match cli_signer(author_key.clone()) {
+        .Some(sg) => sg,
+        .None => {
+            let _e = cli_err("error: send: signer unavailable".clone())
+            return false
+        }
+    }
+    let sent: bool = try { s.send_message_rumor(mut pool, g.relays.clone(), cli_ws_config(), channel_id, text.clone(), now, signer, 20000u64)?; true } catch {
+        _ => false,
+    }
+    if !sent {
+        let _e = cli_err("error: send failed".clone())
+        return false
+    }
+    true
+}
+
+priv fn cli_signer(sk: nostr.SecretKey) -> Option<nostr.KeySigner> needs { nostr.Shim } {
+    match cli_secret_copy(sk.clone()) {
+        .Some(copy) => .Some(nostr.KeySigner.new(move copy)),
+        .None => .None,
+    }
+}
+
+priv fn cli_print_event(ev: concord.client.ClientEvent) -> () needs { std.sys.Stdio } {
+    match ev.clone() {
+        .Message(m) => {
+            let suffix = if m.expires_at.secs != 0i64 {
+                " (expires ${m.expires_at.secs})".clone()
+            } else {
+                "".clone()
+            }
+            let _o = cli_out_line("[${cli_hex32(m.community)}/${cli_hex32(m.channel)}] ${m.author.hex()}: ${m.content}${suffix}".clone())
+        }
+        .Refounded(r) => {
+            let _o = cli_out_line("refounded epoch ${r.epoch}".clone())
+        }
+        .Error(e) => {
+            let _x = cli_err("error(${e.op}): ${e.err}".clone())
+        }
+        _ => {}
+    }
+}
+
+priv fn cli_cmd_listen(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let all_channels = cli_flag_present(g.rest.clone(), "--all-channels".clone())
+    let s = match cli_require_session(mut c, mut pool, me, comm_hex.clone(), now, "listen".clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    // Catch up missed rotations before going live (Go: Run's
+    // cold-start repair), then sync, then stream. Runs until
+    // the process is terminated.
+    let (_advanced, caught) = s.catch_up_rekeys(mut c, mut pool, cli_ws_config(), author_key.clone(), 20000u64, cli_now())
+    for ev in caught.clone() {
+        cli_print_event(ev.clone())
+    }
+    let sync_evs: Option<Vec<concord.client.ClientEvent>> = if all_channels {
+        try { let (_res, evs) = s.sync(mut pool, g.relays.clone(), cli_ws_config(), 20000u64, cli_now())?; .Some(evs) } catch {
+            _ => .None,
+        }
+    } else {
+        try { let (_res, evs) = s.sync_state(mut pool, g.relays.clone(), cli_ws_config(), 20000u64, cli_now())?; .Some(evs) } catch {
+            _ => .None,
+        }
+    }
+    match sync_evs {
+        .Some(evs) => {
+            for ev in evs.clone() {
+                match ev.clone() {
+                    .Message(_) => {}
+                    _ => cli_print_event(ev.clone()),
+                }
+            }
+        }
+        .None => {
+            let _x = cli_err("warning: initial sync failed".clone())
+        }
+    }
+    let i = 0u64
+    while i < std.u64.MAX {
+        let evs = s.run_once(mut pool, g.relays.clone(), cli_ws_config(), 1000u64, cli_now())
+        for ev in evs.clone() {
+            cli_print_event(ev.clone())
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cli_dispatch(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+    let cmd = g.rest[0u64].clone()
+    if cmd == "create" {
+        return cli_cmd_create(mut c, mut pool, g.clone(), me, author_key.clone(), now)
+    }
+    if cmd == "communities" {
+        return cli_cmd_communities(mut c, mut pool, me, now)
+    }
+    if cmd == "channels" {
+        return cli_cmd_channels(mut c, mut pool, g.clone(), me, now)
+    }
+    if cmd == "members" {
+        return cli_cmd_members(mut c, mut pool, g.clone(), me, now)
+    }
+    if cmd == "history" {
+        return cli_cmd_history(mut c, mut pool, g.clone(), me, now)
+    }
+    if cmd == "channel-create" {
+        return cli_cmd_channel_create(mut c, mut pool, g.clone(), me, author_key.clone(), now)
+    }
+    if cmd == "send" {
+        return cli_cmd_send(mut c, mut pool, g.clone(), me, author_key.clone(), now)
+    }
+    if cmd == "listen" {
+        return cli_cmd_listen(mut c, mut pool, g.clone(), me, author_key.clone(), now)
+    }
+    let _e = cli_err("error: unknown command ${cmd}".clone())
+    false
+}
+
+priv fn run_cli(args: Vec<str>) -> () needs { nostr.Shim, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { std.Malformed, sql.Error } {
+    let g = match cli_parse_globals(args.clone()) {
+        .Some(g) => g,
+        .None => {
+            cli_usage()
+            fail std.Malformed { at: 0 }
+        }
+    }
+    if g.rest.len() == 0u64 {
+        cli_usage()
+        fail std.Malformed { at: 0 }
+    }
+    let cmd = g.rest[0u64].clone()
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        cli_usage()
+        return ()
+    }
+    if cmd == "keygen" {
+        if cli_keygen() {
+            return ()
+        }
+        fail std.Malformed { at: 0 }
+    }
+    if g.secret.len() == 0u64 {
+        cli_err("error: --secret or CONCORD_SECRET is required".clone())
+        fail std.Malformed { at: 0 }
+    }
+    let secret = match cli_parse_secret(g.secret.clone()) {
+        .Some(s) => s,
+        .None => {
+            cli_err("error: invalid secret key".clone())
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(g.store.clone())?) } catch {
+        _ => .None,
+    }
+    match parent_opt {
+        .Some(parent) => {
+            if parent.len() != 0u64 && parent != "." {
+                let _made: bool = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch {
+                    _ => false,
+                }
+            }
+        }
+        .None => {}
+    }
+    provide { sql.sqlite.Open(g.store.clone(), .{}) } {
+        provide { concord.store.Sqlite } {
+            let migrated: bool = try { concord.store.migrate()?; true } catch {
+                _ => false,
+            }
+            if !migrated {
+                cli_err("error: store migration failed".clone())
+                fail std.Malformed { at: 0 }
+            }
+            let cfg = concord.client.default_config()
+            cfg.relays = g.relays.clone()
+            let secret_bytes: [u8] = secret.bytes()
+            let blob_key: Vec<u8> = []
+            let bi = 0u64
+            while bi < secret_bytes.len() {
+                blob_key.push(secret_bytes[bi])
+                bi += 1u64
+            }
+            cfg.blob_key = blob_key
+            let client_opt: Option<concord.client.Client> = try { .Some(concord.client.new_client(cfg.clone())?) } catch {
+                _ => .None,
+            }
+            let c = match client_opt {
+                .Some(c) => c,
+                .None => {
+                    cli_err("error: client initialization failed".clone())
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            let author_copy = cli_secret_copy(secret.clone())
+            let pool_secret = cli_secret_copy(secret.clone())
+            let (pool, me_opt): (nostr.transport.Pool, Option<nostr.PubKey>) = match author_copy {
+                .Some(author_sk) => match pool_secret {
+                    .Some(pool_sk) => {
+                        let p = nostr.transport.Pool.with_auth(move pool_sk)
+                        let me: Option<nostr.PubKey> = try { .Some(c.add_account(move author_sk)?) } catch {
+                            _ => .None,
+                        }
+                        (p, me)
+                    }
+                    .None => (nostr.transport.Pool.new(), .None),
+                },
+                .None => (nostr.transport.Pool.new(), .None),
+            }
+            let me = match me_opt {
+                .Some(pk) => pk,
+                .None => {
+                    pool.close("cli shutdown")
+                    cli_err("error: invalid secret key".clone())
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            let author_sk2 = match cli_secret_copy(secret.clone()) {
+                .Some(s2) => s2,
+                .None => {
+                    pool.close("cli shutdown")
+                    cli_err("error: invalid secret key".clone())
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            let now = cli_now()
+            let ok = cli_dispatch(mut c, mut pool, g.clone(), me, author_sk2, now)
+            pool.close("cli shutdown")
+            if !ok {
+                fail std.Malformed { at: 0 }
+            }
+        }
+    }
+}
+
+test "parse globals and flags" {
+    provide { std.sys.Host } {
+        let g = cli_parse_globals(["--store".clone(), "./me.db".clone(), "--offline".clone(), "--relay".clone(), "wss://a.example".clone(), "--relay=wss://b.example".clone(), "create".clone(), "--name".clone(), "Vector".clone()])
+        match g {
+            .Some(parsed) => {
+                assert parsed.store == "./me.db"
+                assert parsed.offline
+                assert parsed.relays.len() == 2u64
+                assert parsed.relays[0u64] == "wss://a.example"
+                assert parsed.relays[1u64] == "wss://b.example"
+                assert parsed.rest.len() == 3u64
+                assert parsed.rest[0u64] == "create"
+                match cli_flag_value(parsed.rest.clone(), "--name".clone()) {
+                    .Some(v) => assert v == "Vector",
+                    .None => { assert false },
+                }
+            }
+            .None => { assert false },
+        }
+        let bad = cli_parse_globals(["--store".clone()])
+        match bad {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        let relays = cli_split_relays("wss://a.example,wss://b.example,".clone())
+        assert relays.len() == 2u64
+        match cli_parse_u64("42".clone()) {
+            .Some(n) => assert n == 42u64,
+            .None => { assert false },
+        }
+        match cli_parse_u64("4x".clone()) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "hex32 round-trips and rejects short input" {
+    provide { nostr.Shim, std.sys.Host } {
+        let id: [u8; 32] = [7u8; 32]
+        let hexed = cli_hex32(id)
+        assert hexed.len() == 64u64
+        match cli_parse_hex32(hexed.clone()) {
+            .Some(back) => assert back == id,
+            .None => { assert false },
+        }
+        match cli_parse_hex32("abcd".clone()) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
 }

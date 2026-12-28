@@ -356,12 +356,17 @@ under option (B).
 ## Phase 8 — Interop & parity
 
 - [ ] `cmd/concord-cli` verification shell: the thinnest possible
-      process boundary over `concord.client` (`@derive(cli)`-generated
-      parsing or hand-rolled, SQLite default path
-      `~/.concord/store.db`, `--offline` mode preserved) used to
-      drive the cross-implementation checks below. It is a
-      test/example harness, not a product CLI; no protocol logic in
-      the shell.
+      process boundary over `concord.client` (hand-rolled parsing,
+      SQLite default path `~/.concord/store.db`, `--offline` mode
+      preserved) used to drive the cross-implementation checks
+      below. It is a test/example harness, not a product CLI; no
+      protocol logic in the shell. The cross-implementation subset
+      landed (`cmd/concord-cli/main.blood`: keygen, create with
+      genesis publish, communities, channels, members, history,
+      channel-create, send, listen, help — Go's global flags and
+      output formats; offline create/channel-create fold locally,
+      send still needs a relay). Remaining Go commands ride later
+      slices.
 - [ ] Cross-implementation checks: communities/events created by the Go
       CLI fold identically here and vice versa (use the Go repo's live
       fixture communities via env-provided keys; never commit keys).

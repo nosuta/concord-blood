@@ -72,6 +72,14 @@ pub fn Session.create_channel(mut s: Session, mut pool: nostr.transport.Pool, re
     create_channel_mode(mut s, mut pool, relays.clone(), config.clone(), def.clone(), at, author_key, timeout_ms, false)?
 }
 
+/// Like create_channel, but the publish is best-effort when no
+/// relays are configured: the edition is built, stored, and
+/// folded locally (Go: the internal best_effort createChannel
+/// genesis and offline frontends use).
+pub fn Session.create_channel_best_effort(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    create_channel_mode(mut s, mut pool, relays.clone(), config.clone(), def.clone(), at, author_key, timeout_ms, true)?
+}
+
 priv fn update_channel_mode(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64, merge: bool) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(ch_id)
