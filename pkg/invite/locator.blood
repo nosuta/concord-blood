@@ -1,0 +1,157 @@
+// Invite link locators. Ported from
+// ../concord-go/pkg/invite/locator.go.
+namespace concord.invite
+
+priv fn trim_space(s: str) -> str {
+    let b = bytes_of(s)
+    let start = 0u64
+    while start < b.len() && is_space_byte(b[start]) {
+        start += 1u64
+    }
+    let end = b.len()
+    while end > start && is_space_byte(b[end - 1u64]) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+/// Last index of a single byte, or None.
+priv fn last_index_byte(s: str, byte: u8) -> Option<u64> {
+    let b = bytes_of(s)
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == byte { found = .Some(i) }
+        i += 1u64
+    }
+    found
+}
+
+/// First index of a single byte, or None.
+priv fn first_index_byte(s: str, byte: u8) -> Option<u64> {
+    let b = bytes_of(s)
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == byte { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Last index of a substring, or None.
+priv fn last_index_of(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 { return .None }
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i + needle.len() <= s.len() {
+        if s[i..i + needle.len()].clone() == needle {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// Renders the bundle's naddr: the coordinate (33301, link_signer,
+/// "") with the community's relays as fetch hints (CORD-05 §2)
+/// (Go: Locator).
+pub fn locator(link_signer: nostr.PubKey, relays: Vec<str>) -> str {
+    nostr.nip19.encode_naddr(link_signer, KindInviteBundle, "", relays)
+}
+
+/// Decodes a link locator back to the link signer and its relay
+/// hints. Refuses anything that is not an empty-d 33301 coordinate
+/// (Go: ParseLocator).
+pub fn parse_locator(locator_text: str) -> (nostr.PubKey, Vec<str>) fails { Error } {
+    let (prefix, decoded): (str, nostr.nip19.Decoded) = try { nostr.nip19.decode(locator_text)? } catch {
+        _ => fail .Locator,
+    }
+    if prefix != "naddr" { fail .Locator }
+    match decoded {
+        .Naddr(pointer) => {
+            if pointer.kind != KindInviteBundle || pointer.identifier != "" {
+                fail .Locator
+            }
+            (pointer.pubkey, pointer.relays)
+        }
+        _ => fail .Locator,
+    }
+}
+
+/// Assembles the shareable invite URL from a base origin, the link
+/// signer, the community relays, and the fragment carrying the
+/// token (CORD-05 §2-3) (Go: Link).
+pub fn link(base: str, link_signer: nostr.PubKey, relays: Vec<str>, fragment: str) -> str {
+    let trimmed = trim_space(base)
+    // Drop any query/fragment markers a caller left on the base.
+    let cut = trimmed.len()
+    match first_index_byte(trimmed.clone(), 63u8) {
+        .Some(q) => {
+            if q < cut { cut = q }
+        }
+        .None => {}
+    }
+    match first_index_byte(trimmed.clone(), 35u8) {
+        .Some(h) => {
+            if h < cut { cut = h }
+        }
+        .None => {}
+    }
+    let no_marks = trimmed[0u64..cut].clone()
+    let end = no_marks.len()
+    let nb = bytes_of(no_marks.clone())
+    while end > 0u64 && nb[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    let host = no_marks[0u64..end].clone()
+    let out = host.clone()
+    out.push("/invite/")
+    out.push(locator(link_signer, relays))
+    out.push("#")
+    out.push(fragment.clone())
+    out
+}
+
+/// Splits a shareable invite link back into its naddr locator and
+/// its fragment codec. Accepts a full URL and the bare
+/// "<naddr>#<fragment>" form; query strings after the locator are
+/// ignored, and the fragment delimiter is the last '#' (Go: ParseLink).
+pub fn parse_link(raw: str) -> (str, str) fails { Error } {
+    let trimmed = trim_space(raw)
+    let fragment_at = match last_index_byte(trimmed.clone(), 35u8) {
+        .Some(i) => i,
+        .None => fail .Link,
+    }
+    let fragment = trimmed[fragment_at + 1u64..trimmed.len()].clone()
+    let mut_path = trimmed[0u64..fragment_at].clone()
+    let path = match last_index_of(mut_path.clone(), "/invite/") {
+        .Some(marker) => mut_path[marker + 8u64..mut_path.len()].clone(),
+        .None => {
+            let no_query = match first_index_byte(mut_path.clone(), 63u8) {
+                .Some(q) => mut_path[0u64..q].clone(),
+                .None => mut_path.clone(),
+            }
+            match last_index_byte(no_query.clone(), 47u8) {
+                .Some(slash) => no_query[slash + 1u64..no_query.len()].clone(),
+                .None => no_query,
+            }
+        }
+    }
+    let locator_text = match first_index_byte(path.clone(), 63u8) {
+        .Some(q) => path[0u64..q].clone(),
+        .None => path,
+    }
+    if locator_text.len() == 0u64 || fragment.len() == 0u64 { fail .Link }
+    (locator_text, fragment)
+}

@@ -76,7 +76,10 @@ are this repo's gate (see AGENTS.md).
       document/seal/open, one-shot keys via HKDF-expand + ChaCha20 +
       HMAC, `rumor` via `community.EditionRumor` and the new
       `community.pins_locator` golden vector). `pkg/discover`:
-      still deferred — it parses through `invite` (below).
+      ported on the invite link layer (below): a hand scanner
+      reproducing Go's invite-link regexp (leftmost, lazy URL
+      prefix, signer de-dup), announcements, and the Standing
+      fold. `pkg/invite`'s bundle/direct/list layers remain.
 - [x] `pkg/giftwrap`: seal/open ported on nostr-blood nip44 +
       signing (Go's `BuildSealSigner` API maps to `nostr.KeySigner`
       here).
@@ -91,7 +94,10 @@ are this repo's gate (see AGENTS.md).
       `ckdf.Derive32` (Phase 3); join needs `community.CommunityID`
       (Phase 5). The Phase 5 foundation has since landed (see
       below), so both are unblocked; their remaining logic
-      (giftwrap/wire-based) ports mechanically next.
+      (giftwrap/wire-based) ports mechanically next. The invite
+      link layer (fragment codec, locator/link parsing) has
+      landed and unblocked `pkg/discover`; the encrypted bundle,
+      direct invites, invite list, and `pkg/join` remain.
 
 ## Phase 3 — Crypto-dependent packages
 
@@ -159,9 +165,10 @@ are this repo's gate (see AGENTS.md).
       ACLs/syncs/writers, permissions resolution), guestbook,
       sealed channels, compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
-      before the fold itself. `invite`/`join`/`discover` ride on
-      this (`pins`, voice KeysFor/Room, and rekey RollAccess/Vac
-      already landed on the foundation).
+      before the fold itself. `invite` bundle layers/`join` ride
+      on this (`pins`, voice KeysFor/Room, rekey RollAccess/Vac,
+      and discover on the invite link layer already landed on
+      the foundation).
 - [ ] `client`: `Client` facade, session, event bus, warm-open caches
       (persisted fold snapshot, opened rumors, latest watermark).
       Server-streaming equivalents become scoped Blood tasks; drop the

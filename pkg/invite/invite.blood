@@ -1,9 +1,0 @@
-// Invites. Ported from ../concord-go/pkg/invite/ in Phase 2
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
-namespace concord.invite
-
-pub fn scaffold_marker() -> str { "concord.invite" }
-
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.invite"
-}

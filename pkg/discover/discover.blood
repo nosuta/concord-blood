@@ -1,9 +1,302 @@
-// Discover. Ported from ../concord-go/pkg/discover/ in Phase 2
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+// Discover. Ported from ../concord-go/pkg/discover/discover.go.
+//
+// The Armada "Discover" community-listing convention: a regular
+// kind-3314 event whose content carries a shareable CORD-05 invite
+// link. It is not a CORD kind, but it is how public Concord
+// communities are listed for onboarding, so this package mirrors
+// Armada's parsing to read the same directory.
+//
+// The announcement itself carries no community metadata: name, icon,
+// owner and channels come from the encrypted bundle (kind 33301) the
+// link resolves to.
 namespace concord.discover
 
-pub fn scaffold_marker() -> str { "concord.discover" }
+/// The regular event Armada publishes to list a community publicly.
+/// Its content is a shareable invite link (secret included), and
+/// nothing else is meaningful (Go: KindCommunityAnnouncement).
+pub const KindCommunityAnnouncement: nostr.Kind = nostr.Kind { v: 3314u16 }
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.discover"
+/// One Discover listing mined from a kind-3314 event (Go: Announcement).
+@derive(Eq)
+pub struct Announcement {
+    /// The announcement that carried the link.
+    pub event: nostr.Event,
+    /// The invite link as found in the content.
+    pub link: str,
+    /// The bundle coordinate's author, the de-duplication key.
+    pub link_signer: nostr.PubKey,
+}
+
+// ---- Link extraction (Go: inviteLinkRe, ExtractLinks) ----
+//
+// Go matches with a case-insensitive regexp:
+//   (?:https?://\S+?/invite/naddr1[0-9a-z]+#[A-Za-z0-9_-]+)
+//   |(?:naddr1[0-9a-z]+#[A-Za-z0-9_-]+)
+// Blood has no regexp service in this layer, so the scanner below
+// reproduces the same leftmost, non-overlapping, lazy-prefix match
+// directly on bytes.
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+priv fn is_body_byte(c: u8) -> bool {
+    let l = lower_byte(c)
+    (l >= 48u8 && l <= 57u8) || (l >= 97u8 && l <= 122u8)
+}
+
+priv fn is_fragment_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+}
+
+priv fn starts_with_ci(b: Vec<u8>, at: u64, needle: str) -> bool {
+    let nb = bytes_of(needle)
+    if at + nb.len() > b.len() { return false }
+    let i = 0u64
+    while i < nb.len() {
+        if lower_byte(b[at + i]) != nb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// First index at or after `from` where `needle` (already lowercase)
+/// matches case-insensitively, or None.
+priv fn find_ci(b: Vec<u8>, needle: str, from: u64) -> Option<u64> {
+    let nb = bytes_of(needle)
+    if nb.len() == 0u64 { return .None }
+    let i = from
+    while i + nb.len() <= b.len() {
+        let ok = true
+        let k = 0u64
+        while k < nb.len() {
+            if lower_byte(b[i + k]) != nb[k] { ok = false }
+            k += 1u64
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// The end of the invite-link match starting at `at`, if any
+/// (Go: the inviteLinkRe match at that offset).
+priv fn match_at(b: Vec<u8>, at: u64) -> Option<u64> {
+    // URL form: https?://\S+?/invite/naddr1<body>#<fragment>
+    let scheme_len: u64 = if starts_with_ci(b.clone(), at, "https://") {
+        8u64
+    } else if starts_with_ci(b.clone(), at, "http://") {
+        7u64
+    } else {
+        0u64
+    }
+    if scheme_len != 0u64 {
+        let run_end = at
+        while run_end < b.len() && !is_space_byte(b[run_end]) {
+            run_end += 1u64
+        }
+        // \S+? is lazy and needs at least one char before /invite/.
+        let pos = at + scheme_len + 1u64
+        while true {
+            let idx = match find_ci(b.clone(), "/invite/naddr1", pos) {
+                .Some(i) => i,
+                .None => break,
+            }
+            let body_start = idx + 14u64
+            if body_start > run_end { break }
+            let j = body_start
+            while j < run_end && is_body_byte(b[j]) {
+                j += 1u64
+            }
+            if j > body_start && j < run_end && b[j] == 35u8 {
+                let k = j + 1u64
+                while k < run_end && is_fragment_byte(b[k]) {
+                    k += 1u64
+                }
+                if k > j + 1u64 { return .Some(k) }
+            }
+            pos = idx + 1u64
+        }
+        return .None
+    }
+    // Bare form: naddr1<body>#<fragment>
+    if starts_with_ci(b.clone(), at, "naddr1") {
+        let j = at + 6u64
+        while j < b.len() && is_body_byte(b[j]) {
+            j += 1u64
+        }
+        if j > at + 6u64 && j < b.len() && b[j] == 35u8 {
+            let k = j + 1u64
+            while k < b.len() && is_fragment_byte(b[k]) {
+                k += 1u64
+            }
+            if k > j + 1u64 { return .Some(k) }
+        }
+    }
+    .None
+}
+
+priv fn link_signer_of(link_text: str) -> Option<nostr.PubKey> {
+    let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(link_text)?) } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some((locator_text, _fragment)) => {
+            let parsed_locator: Option<(nostr.PubKey, Vec<str>)> = try { .Some(concord.invite.parse_locator(locator_text)?) } catch {
+                _ => .None,
+            }
+            match parsed_locator {
+                .Some((signer, _relays)) => .Some(signer),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns every distinct, well-formed invite link in free text,
+/// de-duplicated by link signer and in first-seen order. A malformed
+/// candidate is skipped rather than failing the whole text, since
+/// announcement content is attacker-controlled (Go: ExtractLinks).
+pub fn extract_links(text: str) -> Vec<str> {
+    let b = bytes_of(text)
+    let out: Vec<str> = []
+    let seen: Vec<nostr.PubKey> = []
+    let i = 0u64
+    while i < b.len() {
+        match match_at(b.clone(), i) {
+            .Some(end) => {
+                let candidate = text[i..end].clone()
+                match link_signer_of(candidate.clone()) {
+                    .Some(signer) => {
+                        let dup = false
+                        for s in seen.clone() {
+                            if s == signer { dup = true }
+                        }
+                        if !dup {
+                            seen.push(signer)
+                            out.push(candidate)
+                        }
+                    }
+                    .None => {}
+                }
+                i = end
+            }
+            .None => {
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+// ---- Announcements (Go: AnnouncementFromEvent, Standing) ----
+
+/// Parses a kind-3314 event into its first valid announcement.
+/// Reports None when the event is not an announcement or carries no
+/// well-formed invite link (Go: AnnouncementFromEvent).
+pub fn announcement_from_event(ev: nostr.Event) -> Option<Announcement> {
+    if ev.kind != KindCommunityAnnouncement { return .None }
+    let links = extract_links(ev.content.clone())
+    if links.len() == 0u64 { return .None }
+    let first = links[0u64].clone()
+    match link_signer_of(first.clone()) {
+        .Some(signer) => .Some(Announcement { event: ev.clone(), link: first, link_signer: signer }),
+        .None => .None,
+    }
+}
+
+/// Folds announcements and NIP-09 deletions into the surviving
+/// listings, newest first: a deletion removes only announcements by
+/// the same author, and the newest standing announcement wins per
+/// link signer (Go: Standing).
+pub fn standing(announcements: Vec<nostr.Event>, deletions: Vec<nostr.Event>) -> Vec<Announcement> {
+    let author_of: Map<str, nostr.PubKey> = Map.new()
+    for ev in announcements.clone() {
+        author_of.insert(ev.id.hex(), ev.pubkey)
+    }
+    let deleted: Map<str, bool> = Map.new()
+    for del in deletions {
+        if del.kind != nostr.KindDeletion { continue }
+        for tag in del.tags.items {
+            // NIP-09: only the announcement's own author can un-list it.
+            if tag.items.len() >= 2u64 && tag.items[0u64] == "e" {
+                match author_of.get_view(tag.items[1u64].clone()) {
+                    .Some(author) => {
+                        if author.to_owned() == del.pubkey {
+                            deleted.insert(tag.items[1u64].clone(), true)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    let out: Vec<Announcement> = []
+    for ev in announcements {
+        let is_deleted = match deleted.get_view(ev.id.hex()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if is_deleted { continue }
+        match announcement_from_event(ev) {
+            .Some(ann) => {
+                let existing: Option<u64> = .None
+                let i = 0u64
+                while i < out.len() {
+                    // Clone-free index probe: compare signer bytes.
+                    if out[i].link_signer == ann.link_signer {
+                        existing = .Some(i)
+                    }
+                    i += 1u64
+                }
+                match existing {
+                    .Some(idx) => {
+                        if ann.event.created_at.secs > out[idx].event.created_at.secs {
+                            out[idx] = ann
+                        }
+                    }
+                    .None => out.push(ann),
+                }
+            }
+            .None => {}
+        }
+    }
+    sort_newest_first(out)
+}
+
+priv fn comes_first(a: Announcement, b: Announcement) -> bool {
+    if a.event.created_at.secs != b.event.created_at.secs {
+        return a.event.created_at.secs > b.event.created_at.secs
+    }
+    // Deterministic tie-break so tests and repeat reads agree.
+    a.event.id.hex() < b.event.id.hex()
+}
+
+priv fn sort_newest_first(items_in: Vec<Announcement>) -> Vec<Announcement> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && comes_first(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
 }

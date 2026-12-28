@@ -1,0 +1,69 @@
+// Ported from ../concord-go/pkg/invite/locator_test.go.
+namespace concord.invite
+
+priv fn locator_signer_key() -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 1u8
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "locator round trip" {
+    provide { nostr.Shim } {
+        let signer = locator_signer_key().public_key()
+        let relays: Vec<str> = ["wss://relay.example".clone()]
+        let text = locator(signer, relays.clone())
+        let (pk, got_relays) = parse_locator(text)?
+        assert pk == signer
+        assert got_relays == relays
+        let rejected: bool = try { parse_locator("npub1notanaddr")?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "link format" {
+    provide { nostr.Shim } {
+        let signer = locator_signer_key().public_key()
+        let text = link("https://app.example/", signer, [], "FRAGMENT")
+        assert text.starts_with("https://app.example/invite/naddr1")
+        assert text.ends_with("#FRAGMENT")
+        // A base carrying empty query/fragment markers must not leak
+        // them into the path.
+        let dirty = link("http://localhost:9999/?", signer, [], "FRAGMENT")
+        assert dirty.starts_with("http://localhost:9999/invite/naddr1")
+    }
+}
+
+test "parse link" {
+    provide { nostr.Shim } {
+        let signer = locator_signer_key().public_key()
+        let loc = locator(signer, [])
+        let text = link("https://app.example", signer, [], "FRAGMENT")
+
+        let (got_locator, got_fragment) = parse_link(text)?
+        assert got_locator == loc
+        assert got_fragment == "FRAGMENT"
+
+        // A bare "locator#fragment" pair parses the same way.
+        let bare = loc.clone()
+        bare.push("#FRAGMENT")
+        let (bare_locator, bare_fragment) = parse_link(bare)?
+        assert bare_locator == loc
+        assert bare_fragment == "FRAGMENT"
+
+        let bare_link = "https://app.example/invite/".clone()
+        bare_link.push(loc.clone())
+        let no_fragment: bool = try { parse_link(bare_link)?; false } catch { Error.Link => true, _ => ? }
+        assert no_fragment
+        let no_locator: bool = try { parse_link("#FRAGMENT")?; false } catch { Error.Link => true, _ => ? }
+        assert no_locator
+
+        // A legacy malformed base (`/?#/invite/...`) hides the route
+        // behind the first '#'; the last '#' delimits the token.
+        let malformed = "http://localhost:9999/?#/invite/".clone()
+        malformed.push(loc.clone())
+        malformed.push("#FRAGMENT")
+        let (m_locator, m_fragment) = parse_link(malformed)?
+        assert m_locator == loc
+        assert m_fragment == "FRAGMENT"
+    }
+}

@@ -1,0 +1,54 @@
+// Ported from ../concord-go/pkg/invite/invite_test.go
+// (TestFragmentRoundTrip, TestBootstrapRelays,
+// TestFragmentRejectsInvalid).
+namespace concord.invite
+
+priv fn fragment_token() -> [u8; 16] {
+    let token: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { token[i] = (i + 1u64).to_u8() }
+    token
+}
+
+priv fn check_fragment_case(token: [u8; 16], relays: Vec<str>) -> () fails { Error } {
+    let fragment = encode_fragment(token, relays.clone())?
+    let (got_token, got_relays) = decode_fragment(fragment)?
+    assert got_token == token
+    assert got_relays == relays
+}
+
+test "fragment round trip" {
+    let token = fragment_token()
+    check_fragment_case(token, stock_relays())?
+    check_fragment_case(token, ["wss://relay.ditto.pub".clone()])?
+    check_fragment_case(token, ["wss://example.com/relay".clone()])?
+    check_fragment_case(token, ["ws://localhost:8080".clone()])?
+    check_fragment_case(token, ["wss://relay.ditto.pub".clone(), "ws://localhost:8080".clone()])?
+}
+
+test "bootstrap relays" {
+    let relays: Vec<str> = [
+        "wss://a.example".clone(),
+        "wss://b.example".clone(),
+        "wss://c.example".clone(),
+        "wss://d.example".clone(),
+    ]
+    assert bootstrap_relays(stock_relays()) == stock_relays()
+    assert bootstrap_relays(relays.clone()) == ["wss://a.example".clone(), "wss://b.example".clone(), "wss://c.example".clone()]
+    let short: Vec<str> = ["wss://a.example".clone(), "wss://b.example".clone()]
+    assert bootstrap_relays(short.clone()) == short
+}
+
+test "fragment rejects invalid" {
+    let token = fragment_token()
+    let too_many: Vec<str> = ["".clone(), "".clone(), "".clone(), "".clone()]
+    let rejected_encode: bool = try { encode_fragment(token, too_many)?; false } catch { Error.Fragment => true, _ => ? }
+    assert rejected_encode
+    // A lower format version is rejected.
+    let legacy: Vec<u8> = [3u8, 0u8, 0u8]
+    for c in token { legacy.push(c) }
+    let encoded = b64_url_no_pad(legacy)
+    let rejected_version: bool = try { decode_fragment(encoded)?; false } catch { Error.Fragment => true, _ => ? }
+    assert rejected_version
+    let rejected_b64: bool = try { decode_fragment("!!!not-base64!!!")?; false } catch { Error.Fragment => true, _ => ? }
+    assert rejected_b64
+}

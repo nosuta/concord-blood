@@ -1,0 +1,239 @@
+// Invite link fragment codec. Ported from
+// ../concord-go/pkg/invite/fragment.go and the fragment functions of
+// invite.go.
+//
+// Fragment format (CORD-05 §3): [version][flags][relays?][token:16],
+// rendered base64url without padding. The bundle, direct-invite, and
+// invite-list layers of Go's invite package land in follow-up slices;
+// this file is the link layer discover consumes.
+namespace concord.invite
+
+/// Invite failures (Go: ErrFragment, ErrLocator, ErrLink).
+@derive(Eq, Show)
+pub enum Error {
+    Fragment,
+    Locator,
+    Link,
+}
+
+/// The addressable bundle event kind (CORD-02 Appendix B)
+/// (Go: KindInviteBundle).
+pub const KindInviteBundle: nostr.Kind = nostr.Kind { v: 33301u16 }
+
+/// Bounds the relay dictionary fragment (CORD-05 §3)
+/// (Go: MaxBootstrapRelays).
+pub const MaxBootstrapRelays: u64 = 3u64
+
+/// Fragment wire constants (CORD-05 §3, frozen).
+pub const FragmentVersion: u8 = 4u8
+pub const FragmentStockFlag: u8 = 0x01u8
+
+/// The trusted relay dictionary's stock set, selected by the stock
+/// flag so the common invite carries zero relay bytes
+/// (Go: StockRelays).
+pub fn stock_relays() -> Vec<str> {
+    [
+        "wss://jskitty.com/nostr".clone(),
+        "wss://asia.vectorapp.io/nostr".clone(),
+        "wss://relay.ditto.pub".clone(),
+        "wss://relay.dreamith.to".clone(),
+    ]
+}
+
+priv fn relay_dictionary(id: u8) -> Option<str> {
+    match id {
+        1u8 => .Some("wss://jskitty.com/nostr".clone()),
+        2u8 => .Some("wss://asia.vectorapp.io/nostr".clone()),
+        3u8 => .Some("wss://relay.ditto.pub".clone()),
+        4u8 => .Some("wss://relay.dreamith.to".clone()),
+        _ => .None,
+    }
+}
+
+priv fn relay_id(url: str) -> Option<u8> {
+    match url.clone() {
+        "wss://jskitty.com/nostr" => .Some(1u8),
+        "wss://asia.vectorapp.io/nostr" => .Some(2u8),
+        "wss://relay.ditto.pub" => .Some(3u8),
+        "wss://relay.dreamith.to" => .Some(4u8),
+        _ => .None,
+    }
+}
+
+priv fn same_relays(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Selects the relay hints a link fragment carries. The stock set is
+/// kept whole (it encodes as a single flag); any other set is cut to
+/// the first MaxBootstrapRelays because CORD-05 §3 bounds the
+/// fragment (Go: BootstrapRelays).
+pub fn bootstrap_relays(relays: Vec<str>) -> Vec<str> {
+    if same_relays(relays.clone(), stock_relays()) || relays.len() <= MaxBootstrapRelays {
+        return relays.clone()
+    }
+    let out: Vec<str> = []
+    for i in 0..MaxBootstrapRelays { out.push(relays[i].clone()) }
+    out
+}
+
+priv fn strip_wss(url: str) -> Option<str> {
+    if url.len() <= 6u64 { return .None }
+    if url[0u64..6u64].clone() != "wss://" { return .None }
+    .Some(url[6u64..url.len()].clone())
+}
+
+priv fn str_of_bytes(data: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in data { out.push_byte(c) }
+    bytes_to_owned_str(out)
+}
+
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+priv fn b64_url_no_pad(data: Vec<u8>) -> str {
+    let encoded_len = std.enc.base64_encoded_len(data.len(), std.enc.Base64.UrlNoPad)
+    let out: Vec<u8> = []
+    for _ in 0..encoded_len { out.push(0u8) }
+    let _n = std.enc.base64_encode_into(data, std.enc.Base64.UrlNoPad, mut out.view_of_mut())
+    str_of_bytes(out)
+}
+
+/// Renders one relay entry: a dictionary id when known, a
+/// wss-implied literal (leading 0x00), or a verbatim literal
+/// (leading 0xFF) (Go: encodeRelay).
+priv fn encode_relay(url: str) -> Vec<u8> fails { Error } {
+    match relay_id(url.clone()) {
+        .Some(id) => [id],
+        .None => {
+            let out: Vec<u8> = []
+            match strip_wss(url.clone()) {
+                .Some(host) => {
+                    if host.len() <= 254u64 {
+                        out.push(0x00u8)
+                        out.push(host.len().to_u8())
+                        let hb: [u8] = host
+                        for c in hb { out.push(c) }
+                        return out
+                    }
+                }
+                .None => {}
+            }
+            if url.len() > 254u64 { fail .Fragment }
+            out.push(0xFFu8)
+            out.push(url.len().to_u8())
+            let ub: [u8] = url
+            for c in ub { out.push(c) }
+            out
+        }
+    }
+}
+
+/// Parses one relay entry, returning the URL and bytes consumed
+/// (Go: decodeRelay).
+priv fn decode_relay(data: Vec<u8>) -> (str, u64) fails { Error } {
+    if data.len() == 0u64 { fail .Fragment }
+    let head = data[0u64]
+    if head >= 1u8 && head <= 254u8 {
+        match relay_dictionary(head) {
+            .Some(url) => (url, 1u64),
+            .None => fail .Fragment,
+        }
+    } else if head == 0x00u8 {
+        if data.len() < 2u64 { fail .Fragment }
+        let length = data[1u64].to_u64()
+        if data.len() < 2u64 + length { fail .Fragment }
+        let host: Vec<u8> = []
+        for i in 0..length { host.push(data[2u64 + i]) }
+        let url = "wss://".clone()
+        url.push(str_of_bytes(host))
+        (url, 2u64 + length)
+    } else {
+        if data.len() < 2u64 { fail .Fragment }
+        let length = data[1u64].to_u64()
+        if data.len() < 2u64 + length { fail .Fragment }
+        let url_bytes: Vec<u8> = []
+        for i in 0..length { url_bytes.push(data[2u64 + i]) }
+        (str_of_bytes(url_bytes), 2u64 + length)
+    }
+}
+
+/// Mints a fresh 16-byte link token (Go: MintToken).
+pub fn mint_token() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let v = std.sys.Random.bytes(16u64)?
+    let token: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 {
+        token[i] = v[i]
+        i += 1u64
+    }
+    token
+}
+
+/// Renders [version][flags][relays?][token] as base64url without
+/// padding (CORD-05 §3) (Go: EncodeFragment).
+pub fn encode_fragment(token: [u8; 16], relays: Vec<str>) -> str fails { Error } {
+    let stock = same_relays(relays.clone(), stock_relays())
+    if !stock && relays.len() > MaxBootstrapRelays { fail .Fragment }
+    let buf: Vec<u8> = []
+    buf.push(FragmentVersion)
+    if stock {
+        buf.push(FragmentStockFlag)
+    } else {
+        buf.push(0u8)
+        buf.push(relays.len().to_u8())
+        for url in relays {
+            let entry = encode_relay(url)?
+            for c in entry { buf.push(c) }
+        }
+    }
+    for c in token { buf.push(c) }
+    b64_url_no_pad(buf)
+}
+
+/// Parses a link fragment back into its token and bootstrap relays.
+/// Only the current format version is accepted (Go: DecodeFragment).
+pub fn decode_fragment(fragment: str) -> ([u8; 16], Vec<str>) fails { Error } {
+    let data: Vec<u8> = try { std.enc.base64_decode_vec(fragment, std.enc.Base64.UrlNoPad)? } catch {
+        _ => fail .Fragment,
+    }
+    if data.len() < 2u64 || data[0u64] != FragmentVersion { fail .Fragment }
+    let flags = data[1u64]
+    let i: u64 = 2u64
+    let relays: Vec<str> = []
+    if flags & FragmentStockFlag != 0u8 {
+        relays = stock_relays()
+    } else {
+        if i >= data.len() { fail .Fragment }
+        let count = data[i].to_u64()
+        i += 1u64
+        if count > MaxBootstrapRelays { fail .Fragment }
+        let n = 0u64
+        while n < count {
+            let rest: Vec<u8> = []
+            let j = i
+            while j < data.len() {
+                rest.push(data[j])
+                j += 1u64
+            }
+            let (url, used) = decode_relay(rest)?
+            relays.push(url)
+            i += used
+            n += 1u64
+        }
+    }
+    if data.len() - i != 16u64 { fail .Fragment }
+    let token: [u8; 16] = [0u8; 16]
+    for k in 0..16u64 { token[k] = data[i + k] }
+    (token, relays)
+}

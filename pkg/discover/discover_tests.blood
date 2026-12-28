@@ -1,0 +1,140 @@
+// Ported from ../concord-go/pkg/discover/discover_test.go.
+namespace concord.discover
+
+priv fn discover_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn discover_token() -> [u8; 16] {
+    [7u8; 16]
+}
+
+// Builds a real shareable link for a fresh link signer, returning
+// the full URL form, the bare <naddr>#<fragment> form, and the
+// signer pubkey (Go: linkFor).
+priv fn link_for(sk: nostr.SecretKey, token: [u8; 16]) -> (str, str, nostr.PubKey) needs { nostr.Shim } fails { concord.invite.Error } {
+    let relays: Vec<str> = ["wss://relay.example".clone()]
+    let fragment = concord.invite.encode_fragment(token, relays.clone())?
+    let signer = sk.public_key()
+    let locator_text = concord.invite.locator(signer, relays.clone())
+    let full = concord.invite.link("https://app.example", signer, relays, fragment.clone())
+    let bare = locator_text.clone()
+    bare.push("#")
+    bare.push(fragment)
+    (full, bare, signer)
+}
+
+priv fn signed_announcement(sk: nostr.SecretKey, content: str, at: i64) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let ev = nostr.Event.new()
+    ev.kind = KindCommunityAnnouncement
+    ev.pubkey = sk.public_key()
+    ev.created_at = nostr.Timestamp { secs: at }
+    ev.content = content.clone()
+    ev.tags = nostr.Tags { items: [] }
+    ev.sign(sk)?
+    ev
+}
+
+test "extract links" {
+    provide { nostr.Shim } {
+        let (full_a, bare_a, signer_a) = link_for(discover_key(1u8), discover_token())?
+        let (full_b, _bare_b, _signer_b) = link_for(discover_key(2u8), discover_token())?
+
+        // The full and bare forms of the same link collapse to one
+        // entry; the second signer adds another; the malformed
+        // candidate is skipped.
+        let text = "join ".clone()
+        text.push(full_a.clone())
+        text.push(" or ")
+        text.push(bare_a.clone())
+        text.push(" also ")
+        text.push(full_b.clone())
+        text.push(" and naddr1zzz#bad!")
+        let links = extract_links(text)
+        assert links.len() == 2u64
+        let (locator_text, fragment) = concord.invite.parse_link(links[0u64].clone())?
+        let (got_signer, _relays) = concord.invite.parse_locator(locator_text)?
+        assert got_signer == signer_a
+        let (_token, _relays2) = concord.invite.decode_fragment(fragment)?
+    }
+}
+
+test "extract links empty" {
+    assert extract_links("no links here").len() == 0u64
+}
+
+test "announcement from event" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (full, _bare, signer) = link_for(discover_key(3u8), discover_token())?
+        let padded = "  ".clone()
+        padded.push(full.clone())
+        padded.push("  ")
+        let ev = signed_announcement(discover_key(4u8), padded, 100i64)?
+        match announcement_from_event(ev.clone()) {
+            .Some(ann) => {
+                assert ann.link_signer == signer
+                assert ann.link == full
+            }
+            .None => { assert false },
+        }
+        let plain = nostr.Event.new()
+        plain.kind = nostr.Kind { v: 1u16 }
+        plain.content = full.clone()
+        assert announcement_from_event(plain.clone()) is .None
+        let empty = signed_announcement(discover_key(5u8), "nothing here", 1i64)?
+        assert announcement_from_event(empty.clone()) is .None
+    }
+}
+
+test "standing unlists and keeps newest per signer" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let sk_a = discover_key(10u8)
+        let sk_b = discover_key(11u8)
+        let (full_a, _bare_a, signer_a) = link_for(discover_key(10u8), discover_token())?
+        let (full_b, _bare_b, signer_b) = link_for(discover_key(11u8), discover_token())?
+
+        let older = signed_announcement(discover_key(10u8), full_a.clone(), 100i64)?
+        let newer = signed_announcement(discover_key(10u8), full_a.clone(), 200i64)?
+        let other = signed_announcement(discover_key(11u8), full_b.clone(), 150i64)?
+
+        // No deletions: the newest announcement per signer survives.
+        let standing_now = standing([older.clone(), newer.clone(), other.clone()], [])
+        assert standing_now.len() == 2u64
+        assert standing_now[0u64].link_signer == signer_a
+        assert standing_now[0u64].event.created_at.secs == 200i64
+        assert standing_now[1u64].link_signer == signer_b
+
+        // A NIP-09 delete by the author of `newer` removes it; the
+        // older copy of the same link then stands in.
+        let del = nostr.Event.new()
+        del.kind = nostr.KindDeletion
+        del.pubkey = sk_a.public_key()
+        del.tags = nostr.Tags { items: [
+            nostr.Tag { items: ["e".clone(), newer.id.hex()] },
+            nostr.Tag { items: ["k".clone(), "3314".clone()] },
+        ] }
+        del.sign(discover_key(10u8))?
+        let after_delete = standing([older.clone(), newer.clone(), other.clone()], [del.clone()])
+        assert after_delete.len() == 2u64
+        assert after_delete[0u64].link_signer == signer_b
+        assert after_delete[0u64].event.created_at.secs == 150i64
+        let fallback = false
+        for ann in after_delete.clone() {
+            if ann.link_signer == signer_a && ann.event.created_at.secs == 100i64 {
+                fallback = true
+            }
+        }
+        assert fallback
+
+        // A delete from a different author is ignored.
+        let foreign = nostr.Event.new()
+        foreign.kind = nostr.KindDeletion
+        foreign.pubkey = sk_b.public_key()
+        foreign.tags = nostr.Tags { items: [nostr.Tag { items: ["e".clone(), older.id.hex()] }] }
+        foreign.sign(discover_key(11u8))?
+        let after_foreign = standing([older.clone(), other.clone()], [foreign])
+        assert after_foreign.len() == 2u64
+    }
+}
