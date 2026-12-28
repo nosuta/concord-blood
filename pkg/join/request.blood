@@ -220,7 +220,7 @@ pub fn request_rumor(req: Request, at: concord.wire.Millis) -> nostr.Event needs
 /// giftwraps it to inbox with the applicant's signer.
 /// expiration, when non-zero, adds the outer NIP-40 expiration
 /// tag (unix seconds) (Go: WrapRequest).
-pub fn wrap_request(req_in: Request, signer: nostr.SecretKey, inbox: nostr.PubKey, expiration: nostr.Timestamp, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn wrap_request(req_in: Request, signer: nostr.SecretKey, inbox: nostr.PubKey, expiration: nostr.Timestamp, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let applicant = signer.public_key()
     let req = req_in.clone()
     if req.applicant == nostr.ZeroPK {

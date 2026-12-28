@@ -763,7 +763,7 @@ pub fn Session.retire_links_on_sever(mut s: Session, mut c: Client, mut pool: no
 /// compaction -> channels -> snapshots) because the publish
 /// callback cannot capture the pool; a snapshot-stage failure
 /// is non-gating, as in Go.
-pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: RefoundOptions, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Access, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: RefoundOptions, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Access, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if s.access.legacy {
         fail .NotStaff
     }
@@ -896,7 +896,7 @@ pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.
 /// under the prior community root with a prevcommit naming the
 /// held key; the sealed metadata is republished under the new
 /// key. Returns the new epoch.
-pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let current: Option<concord.community.Channel> = .None
     for ch in s.channels.clone() {
@@ -984,7 +984,7 @@ pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool
 /// there is no un-dissolve. The tombstone wrap is stored and
 /// the session seals locally via apply_dissolved, the same
 /// path sync/live ingestion takes.
-pub fn Session.dissolve(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.dissolve(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     if s.account != s.access.identity.owner {
         fail .NotStaff

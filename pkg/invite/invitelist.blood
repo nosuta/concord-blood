@@ -691,7 +691,7 @@ pub fn invite_list_event(list: InviteList, self_key: nostr.SecretKey, created_at
 /// Seals the list NIP-44 to self and signs it through a signer,
 /// for accounts whose secret is not in this process (NIP-46)
 /// (Go: InviteListEventWith).
-pub fn invite_list_event_signer(list: InviteList, self_pub: nostr.PubKey, signer: nostr.KeySigner, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn invite_list_event_signer(list: InviteList, self_pub: nostr.PubKey, signer: nostr.KeySigner, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let plain = list.encode_document()?
     let content = signer.encrypt(plain, self_pub)?
     let ev = nostr.Event.new()
@@ -706,7 +706,7 @@ pub fn invite_list_event_signer(list: InviteList, self_pub: nostr.PubKey, signer
 /// Decrypts a self-addressed Invite List through a signer, the
 /// counterpart to invite_list_event_signer
 /// (Go: OpenInviteListEventWith).
-pub fn open_invite_list_event_signer(ev: nostr.Event, self_pub: nostr.PubKey, signer: nostr.KeySigner) -> InviteList needs { nostr.Shim } fails { Error } {
+pub fn open_invite_list_event_signer(ev: nostr.Event, self_pub: nostr.PubKey, signer: nostr.KeySigner) -> InviteList needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random } fails { Error } {
     if ev.kind != KindInviteList || !ev.verify_id_and_signature() {
         fail .InviteList
     }

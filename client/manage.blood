@@ -71,7 +71,7 @@ priv fn manage_timestamp(at: concord.wire.Millis) -> nostr.Timestamp fails { Err
 /// rumor authored by this account, persists the wrap, folds
 /// it, and returns (wrap, emitted) (Go: publishControl). Key
 /// backfill draining rides its slice.
-pub fn Session.publish_control(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.publish_control(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if rumor.pubkey != s.account {
         fail .WrongAuthor
     }
@@ -113,7 +113,7 @@ pub fn Session.publish_control(mut s: Session, mut pool: nostr.transport.Pool, r
     (wrap, emitted)
 }
 
-priv fn publish_guestbook_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+priv fn publish_guestbook_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let keys = concord.community.guestbook_keys(s.access.clone())?
     let set = keys.key_set()?
     let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneGuestbook)?
@@ -147,7 +147,7 @@ priv fn publish_guestbook_rumor(mut s: Session, mut pool: nostr.transport.Pool, 
 /// (Go: SetMetadata/setMetadata + publishTimerNotices).
 /// Timer-notice failures surface as ErrorEvents (Go returns
 /// the first failure; the edition itself still stands).
-pub fn Session.set_metadata(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, meta: concord.community.Metadata, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.set_metadata(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, meta: concord.community.Metadata, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let content = meta.encode()?
     let eid = s.community_id
@@ -219,7 +219,7 @@ pub fn Session.set_metadata(mut s: Session, mut pool: nostr.transport.Pool, rela
 
 /// Publishes an authorized Guestbook Kick (Go: Kick). The
 /// owner omits the authority citation; others cite their Grant.
-pub fn Session.kick(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.kick(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let vac = s.require_staff()?
     let tags: Vec<nostr.Tag> = [nostr.Tag { items: ["p".clone(), target.hex()] }]
@@ -238,7 +238,7 @@ pub fn Session.kick(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<
     publish_guestbook_rumor(mut s, mut pool, relays, config, rumor, signer, timeout_ms)?
 }
 
-priv fn publish_guestbook_moderation(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, kind: nostr.Kind, target: nostr.PubKey, content: str, until: u64, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+priv fn publish_guestbook_moderation(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, kind: nostr.Kind, target: nostr.PubKey, content: str, until: u64, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let vac = s.require_staff()?
     let tags: Vec<nostr.Tag> = [nostr.Tag { items: ["p".clone(), target.hex()] }]
@@ -264,19 +264,19 @@ priv fn publish_guestbook_moderation(mut s: Session, mut pool: nostr.transport.P
 
 /// Publishes a Guestbook Timeout silencing target until the
 /// unix second (0 lifts it) (Go: SetTimeout).
-pub fn Session.set_timeout(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, until: u64, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.set_timeout(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, until: u64, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     publish_guestbook_moderation(mut s, mut pool, relays, config, concord.community.KindTimeout, target, "".clone(), until, at, signer, timeout_ms)?
 }
 
 /// Publishes a Guestbook Nickname; empty clears it (Go:
 /// SetNickname).
-pub fn Session.set_nickname(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, name: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.set_nickname(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, name: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     publish_guestbook_moderation(mut s, mut pool, relays, config, concord.community.KindNickname, target, name.clone(), 0u64, at, signer, timeout_ms)?
 }
 
 /// Replaces the whole banlist with a new edition (Go:
 /// SetBanlist).
-pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, members: Vec<nostr.PubKey>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, members: Vec<nostr.PubKey>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let banlist = concord.community.Banlist { members: members.clone() }
     let content = banlist.encode()?
@@ -294,7 +294,7 @@ pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relay
 /// CreateRole). On Roles v2 a missing rank key goes below
 /// every existing role. Returns the (possibly re-identified)
 /// role with the emitted events.
-pub fn Session.create_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Role, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.create_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Role, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let role = role.clone()
     if role.role_id == [0u8; 32] {
@@ -333,7 +333,7 @@ pub fn Session.create_role(mut s: Session, mut pool: nostr.transport.Pool, relay
 
 /// Publishes a new version of an existing role on the wire
 /// form the community currently folds (Go: UpdateRole).
-pub fn Session.update_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.update_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(role.role_id)
     let (head, hash): (concord.community.Edition, [u8; 32]) = match head_opt {
@@ -374,7 +374,7 @@ pub fn Session.update_role(mut s: Session, mut pool: nostr.transport.Pool, relay
 /// Grants roles to a member with a new edition (Go: Grant).
 /// The reduction-tenure sealing for role strips rides the
 /// rekey slice; control_wrap is caller-sealed delivery bytes.
-pub fn Session.grant(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, member: nostr.PubKey, role_ids: Vec<[u8; 32]>, control_wrap: Vec<u8>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.grant(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, member: nostr.PubKey, role_ids: Vec<[u8; 32]>, control_wrap: Vec<u8>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let eid = concord.community.grant_locator(s.community_id, member)
     let (version, prev) = next_head(s.clone(), eid)

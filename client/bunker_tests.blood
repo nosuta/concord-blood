@@ -87,6 +87,8 @@ test "add bunker keyer registers offline and tracks relays" {
                 target: target,
                 relays: ["wss://signer.example".clone()],
                 client_key: bk_key(6u8),
+                config: bk_config(),
+                timeout_ms: 1000u64,
             }
             let registered: Option<nostr.PubKey> = c.add_bunker_keyer(good.clone())
             match registered {
@@ -94,11 +96,11 @@ test "add bunker keyer registers offline and tracks relays" {
                 .None => { assert false },
             }
             assert c.has_account(acct_pub)
-            // No local signer is attached (live signing rides
-            // the explicit bunker RPC helpers).
+            // No raw key is held, but a transport-backed remote
+            // signer is attached and reports the account key.
             match c.account_signer(acct_pub) {
-                .Some(_s) => { assert false },
-                .None => {}
+                .Some(s) => assert s.public_key() == acct_pub,
+                .None => { assert false },
             }
             let raw_refused: bool = try { c.require_local_key(acct_pub)?; false } catch {
                 Error.ExternalSigner => true,
@@ -114,6 +116,8 @@ test "add bunker keyer registers offline and tracks relays" {
                 target: target,
                 relays: ["wss://signer.example".clone()],
                 client_key: nostr.SecretKey.zero(),
+                config: bk_config(),
+                timeout_ms: 1000u64,
             }
             match c.add_bunker_keyer(no_key.clone()) {
                 .Some(_p) => { assert false },
@@ -124,6 +128,8 @@ test "add bunker keyer registers offline and tracks relays" {
                 target: target,
                 relays: [],
                 client_key: bk_key(6u8),
+                config: bk_config(),
+                timeout_ms: 1000u64,
             }
             match c.add_bunker_keyer(no_pub.clone()) {
                 .Some(_p) => { assert false },
@@ -133,7 +139,7 @@ test "add bunker keyer registers offline and tracks relays" {
     }
 }
 
-priv fn bk_response_event(target_sk: nostr.SecretKey, client_pub: nostr.PubKey, payload: str) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random } {
+priv fn bk_response_event(target_sk: nostr.SecretKey, client_pub: nostr.PubKey, payload: str) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let signer = bk_signer(target_sk.clone())
     let content: Option<str> = try { .Some(signer.encrypt(payload.clone(), client_pub)?) } catch {
         _ => .None,
@@ -159,7 +165,7 @@ priv fn bk_response_event(target_sk: nostr.SecretKey, client_pub: nostr.PubKey, 
 }
 
 test "bunker response parsing gates" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let client_key = bk_key(11u8)
         let client_pub = client_key.public_key()
         let target_sk = bk_key(12u8)
@@ -314,6 +320,84 @@ test "add bunker account refuses malformed uri without network" {
                 .Some(_v) => { assert false },
                 .None => {}
             }
+        }
+    }
+}
+
+test "bunker account signer fails against dead relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let c = new_client(default_config())?
+            let acct_pub = bk_key(1u8).public_key()
+            let acct = BunkerAccount {
+                pubkey: acct_pub,
+                target: acct_pub,
+                relays: ["ws://127.0.0.1:1".clone()],
+                client_key: bk_key(2u8),
+                config: bk_config(),
+                timeout_ms: 300u64,
+            }
+            match c.add_bunker_keyer(acct.clone()) {
+                .Some(pub) => assert pub == acct_pub,
+                .None => { assert false },
+            }
+            let evt = nostr.Event.new()
+            evt.kind = nostr.Kind { v: 1u16 }
+            evt.pubkey = acct_pub
+            evt.content = "remote account".clone()
+            evt.created_at = nostr.Timestamp { secs: 1700000000i64 }
+            let refused: bool = try { c.sign_event(acct_pub, mut evt)?; false } catch {
+                _ => true
+            }
+            assert refused
+            assert c.has_account(acct_pub)
+        }
+    }
+}
+
+// Opt-in live round trip through the client registry against
+// an external NIP-46 daemon (e.g. `nak bunker`) serving the
+// key-1 account on BLOOD_LIVE_RELAY with the key-2 client
+// authorized.
+test "live bunker account signs through client" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let c = new_client(default_config())?
+            let acct_pub = nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000001").public_key()
+            let acct = BunkerAccount {
+                pubkey: acct_pub,
+                target: acct_pub,
+                relays: [relay.clone()],
+                client_key: nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002"),
+                config: bk_config(),
+                timeout_ms: 20000u64,
+            }
+            match c.add_bunker_keyer(acct.clone()) {
+                .Some(pub) => assert pub == acct_pub,
+                .None => { assert false },
+            }
+            let evt = nostr.Event.new()
+            evt.kind = nostr.Kind { v: 1u16 }
+            evt.pubkey = acct_pub
+            evt.content = "remote account live".clone()
+            evt.created_at = nostr.Timestamp.now()
+            assert c.sign_event(acct_pub, mut evt)?
+            assert evt.pubkey == acct_pub
+            assert evt.verify_id_and_signature()
+            let signer = match c.account_signer(acct_pub) {
+                .Some(s) => s,
+                .None => return,
+            }
+            let client_pub = nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002").public_key()
+            let local = nostr.KeySigner.new(nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002"))
+            let cipher = signer.encrypt("for client".clone(), client_pub)?
+            assert local.decrypt(cipher, acct_pub)? == "for client"
+            let local_ct = local.encrypt("for signer".clone(), acct_pub)?
+            assert signer.decrypt(local_ct, client_pub)? == "for signer"
         }
     }
 }

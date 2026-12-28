@@ -88,7 +88,7 @@ pub struct CallOptions {
 /// Publishes one call presence announcement (Go:
 /// Session.announce): joined carries the call's identity and
 /// broker, left carries neither.
-pub fn Session.announce_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, verb: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.announce_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, verb: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let identity = if verb == concord.voice.VerbJoined {
         opts.identity.clone()
     } else {

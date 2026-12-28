@@ -68,7 +68,7 @@ test "wrapped blob json rejects invalid locator" {
 }
 
 test "channel blob round trip" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let rotator = signer_of(1u8)
         let recipient = signer_of(2u8)
         let rotator_pub = rotator.public_key()
@@ -97,7 +97,7 @@ test "rekey blob sealed plaintext is base64" {
     // Pins the CORD-06 §1 wire convention reference clients
     // implement: the NIP-44 plaintext is the standard base64 of the
     // raw blob bytes, not the bytes cast to a string.
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let rotator_sk = secret_key(1u8)
         let recipient_sk = secret_key(2u8)
         let rotator = nostr.KeySigner.new(move rotator_sk)
@@ -134,7 +134,7 @@ test "rekey blob sealed plaintext is base64" {
 }
 
 test "base blobs" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let rotator = signer_of(1u8)
         let member = signer_of(2u8)
         let staff = signer_of(3u8)

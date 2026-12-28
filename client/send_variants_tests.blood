@@ -65,7 +65,7 @@ test "comment tags predicate and inherit root pointers" {
 }
 
 test "ephemeral wrap carries expiration" {
-    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
+    provide { nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
         let owner = var_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

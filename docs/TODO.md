@@ -469,10 +469,13 @@ under option (B).
       Parity audit (2026-12-28): pkg/* is at/above Go test counts
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests
-      vs Blood's ~170. Missing implementations (port next, in
-      order): transport-backed bunker signing (KeySigner is
-      concrete-local in Blood; URI/RPC/registration landed in
-      client/bunker.blood with explicit bunker_* RPC helpers).
+      vs Blood's ~170. Transport-backed bunker signing landed
+      (nostr-blood `KeySigner` is now Local/Remote enum; each
+      remote op opens a short-lived pool and rides BunkerClient
+      RPCs, `add_bunker_keyer` attaches the remote signer so all
+      send paths sign through the bunker; verified live against
+      a `nak bunker` daemon, both in nostr-blood keys tests and
+      through the concord client registry).
       (Blossom upload
       already had a service port; its Go vectors — BUD-11 token
       verification, ciphertext round-trip, explicit-server and
@@ -488,8 +491,10 @@ under option (B).
       (`client/fetch.blood` FetchNaddr/FetchNevent/PreviewInvite).
       Test-only gaps where
       the implementation exists: (none known — remaining items
-      are the Run driver and transport-backed bunker signing).
-      Ported so far: Run driver semantics (run_start catch-up
+      are frontend task composition and the blooder tie-in).
+      Ported so far: transport-backed bunker signing (remote
+      KeySigner in nostr-blood + registry wiring, incl. the
+      pool idle-timeout fix it exposed), Run driver semantics (run_start catch-up
       composition, scope-change resubscribe, closed-plane
       backoff gate in run_once), leave durability matrix (tombstone publish
       on forget too, dead-relay tolerance, remote tombstone

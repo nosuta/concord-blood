@@ -43,7 +43,7 @@ priv fn rk_member_plain(to: concord.community.Access, staff: bool) -> Vec<u8> {
     }
 }
 
-priv fn rk_base_rumor(rotator: nostr.SecretKey, prev_key: [u8; 32], new_epoch: u64, prev_epoch: u64, plain: Vec<u8>, recipient: nostr.PubKey, sever: bool) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+priv fn rk_base_rumor(rotator: nostr.SecretKey, prev_key: [u8; 32], new_epoch: u64, prev_epoch: u64, plain: Vec<u8>, recipient: nostr.PubKey, sever: bool) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let wrapped = concord.rekey.wrap_blob(plain, signer_copy_of(rotator.clone()), recipient)?
     let rumors = concord.rekey.RekeyRumor {
         rotator: rotator.public_key(),
@@ -59,7 +59,7 @@ priv fn rk_base_rumor(rotator: nostr.SecretKey, prev_key: [u8; 32], new_epoch: u
     rumors[0u64].clone()
 }
 
-priv fn rk_channel_rumor(rotator: nostr.SecretKey, channel_id: [u8; 32], prev_key: [u8; 32], new_key: [u8; 32], recipient: nostr.PubKey) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+priv fn rk_channel_rumor(rotator: nostr.SecretKey, channel_id: [u8; 32], prev_key: [u8; 32], new_key: [u8; 32], recipient: nostr.PubKey) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let plain = concord.rekey.ChannelBlob { scope_id: channel_id, epoch: 1u64, new_key: new_key }.encode()
     let wrapped = concord.rekey.wrap_blob(plain, signer_copy_of(rotator.clone()), recipient)?
     let rumors = concord.rekey.RekeyRumor {

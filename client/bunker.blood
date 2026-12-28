@@ -40,6 +40,12 @@ pub struct BunkerAccount {
     pub relays: Vec<str>,
     /// This device's client key for talking to the signer.
     pub client_key: nostr.SecretKey,
+    /// Transport config for signer RPCs (Go: the client
+    /// pool's dial config; Blood frontends pass it per call,
+    /// so the account carries the config its signer uses).
+    pub config: http.WsDialConfig,
+    /// Per-RPC budget in milliseconds for signer calls.
+    pub timeout_ms: u64,
 }
 
 priv fn bunker_percent_decode(s: str) -> str {
@@ -187,7 +193,7 @@ priv fn secret_is_zero(sk: nostr.SecretKey) -> bool {
 /// (Go: bunkerTransport.rpc's request half). The request id
 /// is the fixed one-shot id; sequential calls on one pool
 /// cannot overlap, so correlation stays unambiguous.
-pub fn bunker_build_request(client_key: nostr.SecretKey, target: nostr.PubKey, method: str, params: Vec<str>, now: concord.wire.Millis) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random } {
+pub fn bunker_build_request(client_key: nostr.SecretKey, target: nostr.PubKey, method: str, params: Vec<str>, now: concord.wire.Millis) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let signer = match bunker_client_signer(client_key.clone()) {
         .Some(s) => s,
         .None => return .None,
@@ -234,7 +240,7 @@ priv fn rpc_params_json(params: Vec<str>) -> str {
 /// expected request id (Go: bunkerTransport.dispatch +
 /// rpc's wait). Our own request echoes never match, and a
 /// response carrying an error folds to None.
-pub fn bunker_parse_response(client_key: nostr.SecretKey, target: nostr.PubKey, ev: nostr.Event) -> Option<str> needs { nostr.Shim } {
+pub fn bunker_parse_response(client_key: nostr.SecretKey, target: nostr.PubKey, ev: nostr.Event) -> Option<str> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random } {
     if ev.kind != nostr.KindNostrConnect {
         return .None
     }
@@ -335,10 +341,9 @@ pub fn bunker_rpc(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http
 /// Registers a NIP-46 account from persisted material
 /// without contacting the signer (Go: AddBunkerKeyer): the
 /// offline restart path. The account registers as external
-/// with no local signer attached (live signing rides the
-/// explicit bunker_* RPC helpers until a transport-backed
-/// signer exists); its signer relays join the bootstrap
-/// read set.
+/// with a transport-backed remote signer attached, so every
+/// send-path sign/encrypt/decrypt rides the bunker RPCs;
+/// its signer relays join the bootstrap read set.
 pub fn Client.add_bunker_keyer(mut c: Client, acct: BunkerAccount) -> Option<nostr.PubKey> needs { nostr.Shim } {
     if acct.pubkey == nostr.ZeroPK || acct.target == nostr.ZeroPK || secret_is_zero(acct.client_key.clone()) {
         return .None
@@ -346,6 +351,7 @@ pub fn Client.add_bunker_keyer(mut c: Client, acct: BunkerAccount) -> Option<nos
     if c.closed {
         return .None
     }
+    let signer = nostr.KeySigner.remote_bunker(acct.client_key.clone(), acct.target, acct.pubkey, acct.relays.clone(), acct.config.clone(), acct.timeout_ms)
     let existing: Option<u64> = .None
     let i = 0u64
     while i < c.accounts.len() {
@@ -355,8 +361,8 @@ pub fn Client.add_bunker_keyer(mut c: Client, acct: BunkerAccount) -> Option<nos
         i += 1u64
     }
     match existing {
-        .Some(idx) => c.accounts[idx] = AccountRecord { pubkey: acct.pubkey, secret: .None, signer: .None },
-        .None => c.accounts.push(AccountRecord { pubkey: acct.pubkey, secret: .None, signer: .None }),
+        .Some(idx) => c.accounts[idx] = AccountRecord { pubkey: acct.pubkey, secret: .None, signer: .Some(signer.clone()) },
+        .None => c.accounts.push(AccountRecord { pubkey: acct.pubkey, secret: .None, signer: .Some(signer.clone()) }),
     }
     signer_set_relays(mut c, acct.pubkey, acct.relays.clone())
     .Some(acct.pubkey)
@@ -411,6 +417,8 @@ pub fn Client.add_bunker_account(mut c: Client, mut pool: nostr.transport.Pool, 
         target: parsed.target,
         relays: parsed.relays.clone(),
         client_key: client_key.clone(),
+        config: config.clone(),
+        timeout_ms: timeout_ms,
     }
     match c.add_bunker_keyer(acct.clone()) {
         .Some(p) => .Some((p, client_key.clone())),

@@ -57,7 +57,7 @@ priv fn normalize_relay_set(relays: Vec<str>) -> Vec<str> {
 /// buildRelayList): write-only relays carry "write", read
 /// only "read", both carry no marker. None when the signer
 /// does not hold the account.
-priv fn build_relay_list_event(account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Clock } {
+priv fn build_relay_list_event(account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
     if signer.public_key() != account {
         return .None
     }

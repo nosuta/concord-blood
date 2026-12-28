@@ -144,7 +144,7 @@ test "should adopt base rotation down only" {
 }
 
 test "build base blobs forms and dedup" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner = fold_key(1u8)
         let owner_pub = owner.public_key()
         let refounder = fold_key(2u8)
@@ -192,7 +192,7 @@ test "build base blobs forms and dedup" {
 }
 
 test "refounding build and publish" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner = fold_key(1u8)
         let owner_pub = owner.public_key()
         let refounder = fold_key(2u8)
@@ -311,7 +311,7 @@ test "refounding build and publish" {
 }
 
 test "refounding build invalid inputs" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner = fold_key(1u8)
         let owner_pub = owner.public_key()
         let refounder = fold_key(2u8)

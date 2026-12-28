@@ -261,7 +261,7 @@ priv fn build_join_leave_rumor(access: concord.community.Access, account: nostr.
     (set, rumor)
 }
 
-priv fn send_join_guestbook(mut c: Client, account: nostr.PubKey, access: concord.community.Access, bundle: concord.invite.Bundle, at: concord.wire.Millis, signer: nostr.KeySigner, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+priv fn send_join_guestbook(mut c: Client, account: nostr.PubKey, access: concord.community.Access, bundle: concord.invite.Bundle, at: concord.wire.Millis, signer: nostr.KeySigner, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let (set, rumor) = build_join_leave_rumor(access.clone(), account, "join".clone(), .Some(bundle.clone()), at)?
     let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneGuestbook)?
     let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
@@ -296,7 +296,7 @@ priv fn send_join_guestbook(mut c: Client, account: nostr.PubKey, access: concor
 /// community), opens and persists the session, and publishes
 /// the Guestbook Join (Go: Client.Join). Reports whether the
 /// session is open.
-pub fn Client.join(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, bundle: concord.invite.Bundle, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Client.join(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, bundle: concord.invite.Bundle, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let can: bool = try { bundle.can_join(at.v)?; true } catch {
         _ => false,
     }

@@ -27,7 +27,7 @@ priv fn dv_session(owner_pub: nostr.PubKey, access: concord.community.Access, ci
 
 /// Wraps a delivery rumor on the Channel access plane and
 /// opens it with the read view, as the live pump would.
-priv fn dv_opened(access: concord.community.Access, ch: concord.community.Channel, rumor: nostr.Event, signer_key: nostr.SecretKey) -> concord.stream.Opened needs { nostr.Shim, std.sys.Random } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+priv fn dv_opened(access: concord.community.Access, ch: concord.community.Channel, rumor: nostr.Event, signer_key: nostr.SecretKey) -> concord.stream.Opened needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let keys = concord.community.channel_access_keys(access.clone(), ch.clone())?
     let set = keys.key_set()?
     let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
@@ -38,7 +38,7 @@ priv fn dv_opened(access: concord.community.Access, ch: concord.community.Channe
 }
 
 test "channel delivery adopts key" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = dv_key(1u8)
             let owner_pub = owner.public_key()
@@ -83,7 +83,7 @@ test "channel delivery adopts key" {
 }
 
 test "history delivery remembers chat scope" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = dv_key(1u8)
             let owner_pub = owner.public_key()
@@ -113,7 +113,7 @@ test "history delivery remembers chat scope" {
 }
 
 test "writer delivery stores verified secret" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = dv_key(1u8)
             let owner_pub = owner.public_key()

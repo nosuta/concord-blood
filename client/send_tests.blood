@@ -30,7 +30,7 @@ priv fn snd_session(access: concord.community.Access, owner_pub: nostr.PubKey, c
 }
 
 test "build chat rumor binds channel epoch and ms" {
-    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
+    provide { nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
         let owner = snd_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
