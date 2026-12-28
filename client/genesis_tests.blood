@@ -1,0 +1,71 @@
+// Genesis publication tests: metadata + #general + Roles v2
+// activation fold locally with no relays (best-effort), so a
+// fresh community is readable offline (Go: PublishGenesis).
+namespace concord.client
+
+priv fn gen_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn gen_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+test "publish genesis folds metadata general and roles v2 offline" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = gen_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<concord.community.Channel> = try { let (ch, _evs) = s.publish_genesis(mut pool, [], gen_config(), "Vector".clone(), concord.wire.Millis { v: 1000000i64 }, owner.clone(), 100u64)?; .Some(ch) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            match outcome {
+                .Some(ch) => {
+                    assert !ch.private
+                    match s.metadata() {
+                        .Some(m) => assert m.name == "Vector",
+                        .None => { assert false },
+                    }
+                    assert s.channel_name(ch.id) == "general"
+                    assert s.roles_v2_active()
+                    let held = s.channels()
+                    assert held.len() == 1u64
+                    assert held[0u64].id == ch.id
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "publish genesis defaults the community name" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = gen_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let pool = nostr.transport.Pool.new()
+            let outcome: bool = try { s.publish_genesis(mut pool, [], gen_config(), "".clone(), concord.wire.Millis { v: 1000000i64 }, owner.clone(), 100u64)?; true } catch {
+                _ => false,
+            }
+            pool.close("test")
+            assert outcome
+            match s.metadata() {
+                .Some(m) => assert m.name == "community",
+                .None => { assert false },
+            }
+        }
+    }
+}

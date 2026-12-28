@@ -551,28 +551,11 @@ priv fn cli_cmd_create(mut c: concord.client.Client, mut pool: nostr.transport.P
             return false
         }
     }
-    let meta = concord.community.Metadata {
-        name: name.clone(),
-        description: "".clone(),
-        relays: g.relays.clone(),
-        icon: .None,
-        banner: .None,
-        message_expiration: 0u64,
-        custom: Map.new(),
-    }
-    let published_meta: bool = try { s.set_metadata(mut pool, g.relays.clone(), cli_ws_config(), meta.clone(), now, author_key.clone(), 20000u64, true)?; true } catch {
+    let published: bool = try { s.publish_genesis(mut pool, g.relays.clone(), cli_ws_config(), name.clone(), now, author_key.clone(), 20000u64)?; true } catch {
         _ => false,
     }
-    if !published_meta {
-        let _e = cli_err("error: create: genesis metadata failed".clone())
-        return false
-    }
-    let def = concord.community.ChannelDefinition.new("general".clone())
-    let published_channel: bool = try { s.create_channel_best_effort(mut pool, g.relays.clone(), cli_ws_config(), def.clone(), now, author_key.clone(), 20000u64)?; true } catch {
-        _ => false,
-    }
-    if !published_channel {
-        let _e = cli_err("error: create: genesis channel failed".clone())
+    if !published {
+        let _e = cli_err("error: create: genesis publish failed".clone())
         return false
     }
     let persisted: bool = try { concord.client.persist_session(s.clone())?; true } catch {
@@ -580,13 +563,6 @@ priv fn cli_cmd_create(mut c: concord.client.Client, mut pool: nostr.transport.P
     }
     if !persisted {
         let _e = cli_err("error: create: persist session failed".clone())
-        return false
-    }
-    let activated: bool = try { s.activate_roles_v2(mut pool, g.relays.clone(), cli_ws_config(), now, author_key.clone(), 20000u64)?; true } catch {
-        _ => false,
-    }
-    if !activated {
-        let _e = cli_err("error: create: activate roles v2 failed".clone())
         return false
     }
     true
