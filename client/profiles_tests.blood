@@ -310,3 +310,35 @@ test "publish profile gates account and relays" {
         }
     }
 }
+
+// The cache is LRU-bounded and evictions drop the name index
+// with the entry (Go: TestProfileCacheBounded, at the real
+// ProfileCacheMax since Blood's bound is a const).
+test "profile cache is bounded and evicts oldest" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let c = new_client(default_config())?
+        let now = concord.wire.Millis { v: 1700000000000i64 }
+        // Push newest-first, matching store_profile's LRU
+        // order (front = most recently used).
+        let remaining = ProfileCacheMax + 1u64
+        while remaining > 0u64 {
+            remaining -= 1u64
+            let i = remaining
+            let kb: [u8; 32] = [0u8; 32]
+            kb[0u64] = (i / 256u64).to_u8()
+            kb[1u64] = (i % 256u64).to_u8()
+            kb[2u64] = 0x5Au8
+            let pk = nostr.PubKey { bytes: kb }
+            c.profile_cache.push(ProfileCacheEntry { key: pk, profile: pf_profile(pk, "u${i}z".clone()), at: now })
+        }
+        assert c.profile_cache.len() == ProfileCacheMax + 1u64
+        profile_evict(mut c)
+        assert c.profile_cache.len() == ProfileCacheMax
+        // The oldest entry (u0z, at the tail) was evicted and
+        // no longer matches; the newest (front) still does.
+        assert c.match_profile_names("u0z".clone()).len() == 0u64
+        let newest_name = "u${ProfileCacheMax}z".clone()
+        assert c.match_profile_names(newest_name.clone()).len() == 1u64
+        let _ = now
+    }
+}

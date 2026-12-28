@@ -108,6 +108,65 @@ test "history filters expired deleted and threads, and pages" {
     }
 }
 
+test "latest message at uses persisted watermark" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = hist_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let now = concord.wire.Millis { v: 1700000002000i64 }
+            let writer = hist_session(owner_pub, access.clone(), cid)?
+            let msg = hist_rumor(owner.clone(), nostr.KindSimpleGroupChatMessage, "hi".clone(), 1700000000i64, [])
+            hist_seed(writer.clone(), cid, msg.clone())?
+
+            // First reader: scan computes and persists.
+            let first = hist_session(owner_pub, access.clone(), cid)?
+            let got: Option<concord.wire.Millis> = first.latest_message_at(cid, now)?
+            match got {
+                .Some(at) => assert at.v == 1700000000000i64,
+                .None => { assert false },
+            }
+            match latest_watermark_of(first.clone(), cid) {
+                .Some(wm) => {
+                    assert wm.found
+                    assert wm.at.v == 1700000000000i64
+                    assert wm.newest_id == msg.id.hex()
+                }
+                .None => { assert false },
+            }
+            let blob: Option<Vec<u8>> = concord.store.Store.blob(latest_persist_key(owner_pub, access.identity.id))?
+            match blob {
+                .Some(_b) => {}
+                .None => { assert false },
+            }
+            // Corrupt the stored wrap in place (same id, so the
+            // watermark bound still matches): a restored reader
+            // still answers the same latest timestamp.
+            let scope = writer.chat_scope(cid)?
+            let broken = msg.clone()
+            broken.content = "not the real rumor".clone()
+            broken.sig = nostr.ZeroSig
+            concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: broken.clone() }])?
+            let second = hist_session(owner_pub, access.clone(), cid)?
+            let got2: Option<concord.wire.Millis> = second.latest_message_at(cid, now)?
+            match got2 {
+                .Some(at) => assert at.v == 1700000000000i64,
+                .None => { assert false },
+            }
+            // Removing the newest wrap breaks the bound: the
+            // watermark is distrusted and the rescan finds none.
+            concord.store.Store.delete(scope.clone(), msg.id)?
+            let third = hist_session(owner_pub, access.clone(), cid)?
+            let got3: Option<concord.wire.Millis> = third.latest_message_at(cid, now)?
+            match got3 {
+                .Some(_at) => { assert false },
+                .None => {}
+            }
+        }
+    }
+}
+
 test "history from starts at cursor" {
     provide { nostr.Shim, std.sys.Random.Live } {
         provide { concord.store.MemStore } {

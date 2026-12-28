@@ -487,10 +487,9 @@ under option (B).
       preserving private items). Reference fetches landed
       (`client/fetch.blood` FetchNaddr/FetchNevent/PreviewInvite).
       Test-only gaps where
-      the implementation exists: latest-message
-      persisted watermark (Blood rescans the store instead),
-      profile index bounds, leave durability/readopt matrix.
-      Ported so far: live-group coalescing + liveSince bounds,
+      the implementation exists: leave durability/readopt matrix.
+      Ported so far: latest-message persisted watermarks,
+      profile cache bounds, live-group coalescing + liveSince bounds,
       opened-rumor cache folds (all planes cache opened
       rumors now),
       order moves (legacy positions, member gate, seed LWW,

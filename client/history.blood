@@ -328,23 +328,314 @@ pub fn Session.message_by_id(s: Session, channel_id: [u8; 32], id: nostr.ID, now
     .None
 }
 
+/// One channel's persisted newest-message scan (Go:
+/// latestWatermark). NewestID is the id of the current
+/// Chat-Plane scope's newest stored wrap at scan time: if
+/// it is unchanged, no newer wrap was stored, so the scan
+/// result is still the latest.
+pub struct LatestWatermark {
+    pub newest_id: str,
+    pub at: concord.wire.Millis,
+    pub found: bool,
+    pub expires_at: nostr.Timestamp,
+}
+
+/// Whether the watermark is still usable: its newest
+/// message (if a disappearing one) has not expired (Go:
+/// latestWatermark.valid).
+pub fn LatestWatermark.valid(w: LatestWatermark, now: concord.wire.Millis) -> bool {
+    !(w.expires_at.secs != 0i64 && w.expires_at.secs <= now.v / 1000i64)
+}
+
+/// Blob key of the per-channel latest watermarks (Go:
+/// latestPersistKey).
+pub fn latest_persist_key(account: nostr.PubKey, community_id: [u8; 32]) -> str {
+    "concord/latest/${account.hex()}/${persist_hex32(community_id)}".clone()
+}
+
+priv struct LatestEntry {
+    pub channel: [u8; 32],
+    pub watermark: LatestWatermark,
+}
+
+priv fn latest_entries_decode(text: str) -> Vec<LatestEntry> {
+    let out: Vec<LatestEntry> = []
+    let b: [u8] = text.clone()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 34u8 {
+            match held_scan_string(b, i) {
+                .Some((key, after)) => {
+                    let vstart = after
+                    while vstart < b.len() && (b[vstart] == 32u8 || b[vstart] == 9u8 || b[vstart] == 58u8) {
+                        vstart += 1u64
+                    }
+                    if vstart >= b.len() {
+                        break
+                    }
+                    let vend = fold_value_end(b, vstart)
+                    if vend <= vstart {
+                        break
+                    }
+                    let span_bytes: Vec<u8> = []
+                    let j = vstart
+                    while j < vend {
+                        span_bytes.push(b[j])
+                        j += 1u64
+                    }
+                    let span: str = try { std.text.from_utf8(span_bytes)? } catch {
+                        _ => "".clone(),
+                    }
+                    let channel: Option<[u8; 32]> = try { .Some(nostr.ID.from_hex(key.clone())?.bytes) } catch {
+                        _ => .None,
+                    }
+                    match channel {
+                        .Some(cid) => {
+                            let at_secs: i64 = match fold_envelope_field(span.clone(), "at".clone()) {
+                                .Some(raw_at) => match fold_parse_i64(raw_at.clone()) {
+                                    .Some(n) => n,
+                                    .None => 0i64,
+                                },
+                                .None => 0i64,
+                            }
+                            let exp_secs: i64 = match fold_envelope_field(span.clone(), "expires_at".clone()) {
+                                .Some(raw_exp) => match fold_parse_i64(raw_exp.clone()) {
+                                    .Some(n) => n,
+                                    .None => 0i64,
+                                },
+                                .None => 0i64,
+                            }
+                            let found = match fold_envelope_field(span.clone(), "found".clone()) {
+                                .Some(raw_f) => disc_trim(raw_f.clone()) == "true",
+                                .None => false,
+                            }
+                            out.push(LatestEntry {
+                                channel: cid,
+                                watermark: LatestWatermark {
+                                    newest_id: received_get_str(span.clone(), "newest_id".clone()),
+                                    at: concord.wire.Millis { v: at_secs },
+                                    found: found,
+                                    expires_at: nostr.Timestamp { secs: exp_secs },
+                                },
+                            })
+                        }
+                        .None => {}
+                    }
+                    i = vend
+                    continue
+                }
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn latest_entries_encode(entries: Vec<LatestEntry>) -> Vec<u8> {
+    let sorted = entries.clone()
+    let i = 1u64
+    while i < sorted.len() {
+        let key_row = sorted[i].clone()
+        let j = i
+        while j > 0u64 && persist_hex32(sorted[j - 1u64].channel) > persist_hex32(key_row.channel) {
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = key_row
+        i += 1u64
+    }
+    let out = "{".clone()
+    let first = true
+    for entry in sorted.clone() {
+        if !first {
+            out.push(",".clone())
+        }
+        first = false
+        out.push("\"${persist_hex32(entry.channel)}\":{\"at\":${entry.watermark.at.v}".clone())
+        let wm = entry.watermark.clone()
+        if wm.newest_id.len() != 0u64 {
+            out.push(",\"newest_id\":\"${json_escape(wm.newest_id.clone())}\"".clone())
+        }
+        if wm.found {
+            out.push(",\"found\":true".clone())
+        }
+        if wm.expires_at.secs != 0i64 {
+            out.push(",\"expires_at\":${wm.expires_at.secs}".clone())
+        }
+        out.push("}".clone())
+    }
+    out.push("}".clone())
+    str_to_bytes(out.clone())
+}
+
+/// The persisted per-channel watermarks for this session's
+/// account and community (Go: loadLatestPersist), read on
+/// demand (Blood sessions are values; Go caches per session).
+priv fn load_latest_entries(s: Session) -> Vec<LatestEntry> needs { concord.store.Store } {
+    let out: Vec<LatestEntry> = []
+    let raw_opt: Option<Vec<u8>> = try { concord.store.Store.blob(latest_persist_key(s.account, s.community_id))? } catch {
+        _ => .None,
+    }
+    let raw = match raw_opt {
+        .Some(bytes) => bytes,
+        .None => return out,
+    }
+    if raw.len() == 0u64 {
+        return out
+    }
+    let text: str = try { std.text.from_utf8(raw.clone())? } catch {
+        _ => return out,
+    }
+    latest_entries_decode(text.clone())
+}
+
+priv fn latest_watermark_of(s: Session, channel_id: [u8; 32]) -> Option<LatestWatermark> needs { concord.store.Store } {
+    for entry in load_latest_entries(s.clone()).clone() {
+        if entry.channel == channel_id {
+            return .Some(entry.watermark.clone())
+        }
+    }
+    .None
+}
+
+/// Records one channel's watermark and rewrites the blob,
+/// preserving the other channels (Go: saveLatestPersist).
+/// Best-effort: a store failure only costs a rescan later.
+priv fn save_latest_watermark(s: Session, channel_id: [u8; 32], wm: LatestWatermark) -> () needs { concord.store.Store } {
+    let entries = load_latest_entries(s.clone())
+    let replaced = false
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].channel == channel_id {
+            entries[i].watermark = wm.clone()
+            replaced = true
+        }
+        i += 1u64
+    }
+    if !replaced {
+        entries.push(LatestEntry { channel: channel_id, watermark: wm.clone() })
+    }
+    let _stored: bool = try { concord.store.Store.put_blob(latest_persist_key(s.account, s.community_id), latest_entries_encode(entries.clone()))?; true } catch {
+        _ => false,
+    }
+}
+
+/// Drops the persisted watermarks of the given channels
+/// (Go: forgetLatest's persisted half). The blob is loaded
+/// first so a later read cannot resurrect a stale scan.
+priv fn forget_latest_persisted(s: Session, channels: Vec<[u8; 32]>) -> () needs { concord.store.Store } {
+    if channels.len() == 0u64 {
+        return ()
+    }
+    let entries = load_latest_entries(s.clone())
+    let kept: Vec<LatestEntry> = []
+    for entry in entries.clone() {
+        let affected = false
+        for ch in channels.clone() {
+            if entry.channel == ch {
+                affected = true
+            }
+        }
+        if !affected {
+            kept.push(entry.clone())
+        }
+    }
+    let _stored: bool = try { concord.store.Store.put_blob(latest_persist_key(s.account, s.community_id), latest_entries_encode(kept.clone()))?; true } catch {
+        _ => false,
+    }
+}
+
+/// The hex id of a scope's newest stored wrap, or "" when
+/// the scope holds none. One query, no decrypt (Go:
+/// newestStoredWrapID).
+priv fn newest_stored_wrap_hex(s: Session, address: nostr.PubKey) -> str needs { concord.store.Store } {
+    let store_scope = concord.store.Scope { community: s.community_id, address: address }
+    let wraps: Option<Vec<nostr.Event>> = try { .Some(concord.store.Store.query(store_scope.clone(), concord.store.Query.new())?) } catch {
+        _ => .None,
+    }
+    let wraps = match wraps {
+        .Some(v) => v,
+        .None => return "".clone(),
+    }
+    let best: Option<nostr.Event> = .None
+    for ev in wraps.clone() {
+        match best.clone() {
+            .Some(cur) => {
+                if ev.created_at.secs > cur.created_at.secs || (ev.created_at.secs == cur.created_at.secs && ev.id.hex() > cur.id.hex()) {
+                    best = .Some(ev.clone())
+                }
+            }
+            .None => best = .Some(ev.clone()),
+        }
+    }
+    match best {
+        .Some(ev) => ev.id.hex(),
+        .None => "".clone(),
+    }
+}
+
+priv fn store_latest_cache(mut s: Session, channel_id: [u8; 32], at: concord.wire.Millis, found: bool, expires_at: nostr.Timestamp) -> () {
+    let i = 0u64
+    while i < s.latest.len() {
+        if s.latest[i].channel_id == channel_id {
+            s.latest[i] = LatestMessage { channel_id: channel_id, at: at, expires_at: expires_at, found: found, cached: true }
+            return ()
+        }
+        i += 1u64
+    }
+    s.latest.push(LatestMessage { channel_id: channel_id, at: at, expires_at: expires_at, found: found, cached: true })
+}
+
 /// The timestamp of the newest live stored chat message, if
-/// any. The in-memory latest cache answers when still valid;
-/// otherwise the store scan recomputes it (Go:
-/// LatestMessageAt).
-pub fn Session.latest_message_at(s: Session, channel_id: [u8; 32], now: concord.wire.Millis) -> Option<concord.wire.Millis> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+/// any. The in-memory latest cache answers when still
+/// valid; otherwise the persisted watermark (trusted while
+/// the first scope's newest wrap id is unchanged) answers;
+/// otherwise the store scan recomputes it and re-persists
+/// the watermark (Go: LatestMessageAt).
+pub fn Session.latest_message_at(mut s: Session, channel_id: [u8; 32], now: concord.wire.Millis) -> Option<concord.wire.Millis> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
     match s.latest_message(channel_id) {
         .Some(entry) => {
-            let still_valid: bool = entry.cached && entry.found && !(entry.expires_at.secs != 0i64 && entry.expires_at.secs <= now.v / 1000i64)
+            let still_valid: bool = entry.cached && !(entry.expires_at.secs != 0i64 && entry.expires_at.secs <= now.v / 1000i64)
             if still_valid {
-                return .Some(entry.at)
+                if entry.found {
+                    return .Some(entry.at)
+                }
+                return .None
+            }
+        }
+        .None => {}
+    }
+    let scopes = s.chat_scopes(channel_id)?
+    let first_address = match scopes.len() {
+        0u64 => nostr.ZeroPK,
+        _ => scopes[0u64].address,
+    }
+    let newest_id = newest_stored_wrap_hex(s.clone(), first_address)
+    match latest_watermark_of(s.clone(), channel_id) {
+        .Some(wm) => {
+            if wm.valid(now) && wm.newest_id == newest_id {
+                store_latest_cache(mut s, channel_id, wm.at, wm.found, wm.expires_at.clone())
+                if wm.found {
+                    return .Some(wm.at)
+                }
+                return .None
             }
         }
         .None => {}
     }
     let messages = visible_messages(s.clone(), channel_id, zero_cursor(), now)?
-    if messages.len() == 0u64 {
-        return .None
+    let (at, found, expires_at): (concord.wire.Millis, bool, nostr.Timestamp) = if messages.len() == 0u64 {
+        (concord.wire.Millis { v: 0i64 }, false, nostr.Timestamp { secs: 0i64 })
+    } else {
+        let last = messages[messages.len() - 1u64].clone()
+        (last.at, true, last.expires_at)
     }
-    .Some(messages[messages.len() - 1u64].at)
+    store_latest_cache(mut s, channel_id, at, found, expires_at.clone())
+    save_latest_watermark(s.clone(), channel_id, LatestWatermark { newest_id: newest_id.clone(), at: at, found: found, expires_at: expires_at.clone() })
+    if found {
+        .Some(at)
+    } else {
+        .None
+    }
 }

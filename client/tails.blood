@@ -58,7 +58,7 @@ priv fn chat_probe_since(s: Session, chat: Vec<PlaneScope>) -> Option<i64> {
     }
 }
 
-priv fn forget_latest_channels(mut s: Session, channels: Vec<[u8; 32]>) -> () {
+priv fn forget_latest_channels(mut s: Session, channels: Vec<[u8; 32]>) -> () needs { concord.store.Store } {
     let kept: Vec<LatestMessage> = []
     for entry in s.latest.clone() {
         let affected = false
@@ -72,6 +72,9 @@ priv fn forget_latest_channels(mut s: Session, channels: Vec<[u8; 32]>) -> () {
         }
     }
     s.latest = kept
+    // The persisted watermark falls with the in-memory cache
+    // (Go: forgetLatest), so the next read rescans.
+    forget_latest_persisted(s.clone(), channels.clone())
 }
 
 /// Fetches the newest Chat Plane wraps of every held
