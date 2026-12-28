@@ -113,11 +113,12 @@ done except deferred items: `ordering` (fracdex inline), `golink`,
 `giftwrap`, `ephemeral`, `typing`, `stream` core (Pool/subscribe/
 send await a nostr-blood transport), `dm` (inline NIP-59),
 `communitylist`. Deferred: `invite`/`join` (need Phase 3 ckdf +
-Phase 5 community), `pins`/`discover` (Phase 5 community / invite).
-Phase 3 done: `ckdf` (HKDF + scalar rejection sampling),
-`voice` (CORD-07 protocol logic; KeysFor/Room await Phase 5
-community), `rekey` (blobs/locators/addresses/headers; RollAccess
-and Vac await Phase 5). Phase 4 done: `store` boundary as a
+Phase 5 community), `discover` (invite). `pins` since ported on
+the Phase 5 foundation. Phase 3 done: `ckdf` (HKDF + scalar
+rejection sampling), `voice` (CORD-07 protocol logic incl.
+KeysFor/Room on the Phase 5 foundation), `rekey`
+(blobs/locators/addresses/headers; RollAccess and Vac await
+Phase 5). Phase 4 done: `store` boundary as a
 service + layers (MemStore, SQLite on sql.sqlite incl. migrations,
 trim/purge, blob ranges), codec, storetest suite green on both
 backends; Syncer deferred (needs the transport Fetcher). Phase 5
@@ -125,6 +126,7 @@ foundation done: `pkg/community` wire layer (edition, access,
 roles, locators, planes, entities, channel, banlist, registry,
 media incl. manual arbitrary-nonce AES-GCM, timer, history); the
 fold (Roster/Fold/State, Roles v2, compaction/refounding) is
-next, and `invite`/`join`/`pins`/`discover`, voice KeysFor/Room,
-and rekey RollAccess unblock on it. `docs/TODO.md` holds the
+next, and `invite`/`join`/`discover` and rekey RollAccess
+unblock on it (`pins` and voice KeysFor/Room already landed on
+the foundation). `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).

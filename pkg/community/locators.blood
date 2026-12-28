@@ -42,6 +42,9 @@ pub const LabelWrapOwner: str = "concord/wrap-owner"
 /// control_root, bound to the Community and its root epoch.
 pub const LabelJoinInbox: str = "concord/join-inbox"
 
+/// A Channel's Pin List coordinate label (CORD-02 A.6, frozen).
+pub const LabelPins: str = "concord/pins"
+
 /// The @everyone coordinate (CORD-04 §2): the one coordinate that
 /// holds @everyone alone (Go: EveryoneLocator).
 pub fn everyone_locator(community_id: [u8; 32]) -> [u8; 32] {
@@ -53,6 +56,13 @@ pub fn everyone_locator(community_id: [u8; 32]) -> [u8; 32] {
 /// EditionBinding).
 pub fn edition_binding(community_id: [u8; 32]) -> [u8; 32] {
     coordinate_locator(LabelEditionBinding, community_id, [0u8; 32])
+}
+
+/// A Channel's Pin List coordinate (CORD-02 A.6): the edition eid
+/// of its vsk 11 entity (CORD-04 §7) (Go: PinsLocator, from
+/// dissolve.go).
+pub fn pins_locator(community_id: [u8; 32], channel_id: [u8; 32]) -> [u8; 32] {
+    coordinate_locator(LabelPins, community_id, channel_id)
 }
 
 /// What an overwrite targets (CORD-04 §8). The kind is hashed with

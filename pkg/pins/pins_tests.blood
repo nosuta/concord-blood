@@ -1,0 +1,133 @@
+// Ported from ../concord-go/pkg/pins/pins_test.go.
+namespace concord.pins
+
+priv fn test_conv_key() -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { key[i] = (i + 1u64).to_u8() }
+    key
+}
+
+priv fn test_channel_id() -> [u8; 32] {
+    [0xabu8; 32]
+}
+
+// Go: nostr.SecretKey{7} — first byte 7.
+priv fn test_author_key() -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 7u8
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn message_seal(sk: nostr.SecretKey, conv_key: [u8; 32], channel: [u8; 32], kind: u16, content: str, extra_tags: Vec<nostr.Tag>) -> (nostr.Event, nostr.Event) needs { nostr.Shim, std.sys.Random } fails { concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let chan_bytes: [u8] = channel
+    let chan_hex = std.enc.hex_str(chan_bytes)
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["channel".clone(), chan_hex] },
+        nostr.Tag { items: ["epoch".clone(), "0".clone()] },
+    ]
+    for tag in extra_tags { tags.push(tag.clone()) }
+    let rumor = nostr.Event.new()
+    rumor.kind = nostr.Kind { v: kind }
+    rumor.pubkey = sk.public_key()
+    rumor.created_at = nostr.Timestamp { secs: 100i64 }
+    rumor.content = content.clone()
+    rumor.tags = nostr.Tags { items: tags.clone() }
+    rumor.id = rumor.get_id()
+    let seal = concord.giftwrap.build_seal(concord.giftwrap.KindSealEncrypted, rumor.clone(), sk, conv_key)?
+    (rumor, seal)
+}
+
+test "rumor builds pin list edition" {
+    provide { nostr.Shim } {
+    let owner = test_author_key().public_key()
+    let community_id: [u8; 32] = [0x01u8; 32]
+    let chan = test_channel_id()
+    let content: [u8] = "{\"entries\":[]}"
+    let r = rumor(owner, community_id, chan, 1u64, .None, content, .None, nostr.Timestamp { secs: 100i64 })?
+    assert r.kind == concord.community.EditionKind
+    assert r.check_id()
+    assert has_tag_value(r.clone(), "vsk", "11")
+    assert has_tag_value(r.clone(), "eid", concord.community.hex32(concord.community.pins_locator(community_id, chan)))
+    // Over-cap content is refused before building.
+    let big: Vec<u8> = []
+    for _i in 0..(MaxContentBytes + 1u64) { big.push(97u8) }
+    let rejected: bool = try { rumor(owner, community_id, chan, 1u64, .None, big, .None, nostr.Timestamp { secs: 100i64 })?; false } catch { Error.Pins => true, _ => ? }
+    assert rejected
+    }
+}
+
+test "one shot keys and open seal" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let conv_key = test_conv_key()
+        let chan = test_channel_id()
+        let (msg, seal) = message_seal(test_author_key(), conv_key, chan, 9u16, "hello pin", [])?
+        let keys = one_shot_keys(conv_key, seal.clone())?
+        assert keys.len() == KeysLen
+        let entry = Entry { seal: seal.clone(), keys: keys.clone(), wrap: "".clone(), edit: .None }
+        let opened = open_seal(entry.clone(), chan)?
+        assert opened.id == msg.id
+        assert opened.content == "hello pin"
+        // A different channel fails the binding check.
+        let other: [u8; 32] = [0u8; 32]
+        let rejected: bool = try { open_seal(entry.clone(), other)?; false } catch { Error.PinVerification => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "edit verification" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let conv_key = test_conv_key()
+        let chan = test_channel_id()
+        let (original, seal) = message_seal(test_author_key(), conv_key, chan, 9u16, "typo", [])?
+        let edit_tags: Vec<nostr.Tag> = [nostr.Tag { items: ["e".clone(), original.id.hex()] }]
+        let (_edit_msg, edit_seal) = message_seal(test_author_key(), conv_key, chan, 3302u16, "fixed", edit_tags)?
+        let original_keys = one_shot_keys(conv_key, seal.clone())?
+        let edit_keys = one_shot_keys(conv_key, edit_seal.clone())?
+        let entry = Entry {
+            seal: seal.clone(),
+            keys: original_keys,
+            wrap: "".clone(),
+            edit: .Some(Edit { seal: edit_seal, keys: edit_keys }),
+        }
+        let opened = open_edit(entry, chan)?
+        assert opened.content == "fixed"
+    }
+}
+
+test "private seal and open" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let conv_key = test_conv_key()
+        let chan = test_channel_id()
+        let (_msg, seal) = message_seal(test_author_key(), conv_key, chan, 9u16, "secret", [])?
+        let keys = one_shot_keys(conv_key, seal.clone())?
+        let entry = Entry { seal: seal.clone(), keys: keys, wrap: "".clone(), edit: .None }
+        let list = List { entries: [entry] }
+        let content = list.clone().seal(4u64, conv_key)?
+        let opened = open(content.clone(), conv_key)?
+        assert opened.entries.len() == 1u64
+        assert opened.entries[0u64].seal.id == seal.id
+        let rejected: bool = try { open(content.clone(), [0u8; 32])?; false } catch { Error.Pins => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "public plaintext and caps" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let conv_key = test_conv_key()
+        let chan = test_channel_id()
+        let (_msg, seal) = message_seal(test_author_key(), conv_key, chan, 9u16, "public", [])?
+        let keys = one_shot_keys(conv_key, seal.clone())?
+        let entry = Entry { seal: seal.clone(), keys: keys.clone(), wrap: "".clone(), edit: .None }
+        let list = List { entries: [entry.clone()] }
+        let plaintext = list.entries_plaintext()?
+        let opened = open(plaintext, conv_key)?
+        assert opened.entries.len() == 1u64
+
+        let too_many = List { entries: [] }
+        for _i in 0..(MaxEntries + 1u64) {
+            too_many.entries.push(entry.clone())
+        }
+        let rejected: bool = try { too_many.entries_plaintext()?; false } catch { Error.Pins => true, _ => ? }
+        assert rejected
+    }
+}

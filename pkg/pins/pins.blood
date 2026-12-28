@@ -1,9 +1,578 @@
-// Pins. Ported from ../concord-go/pkg/pins/ in Phase 2
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
+// Pins. Ported from ../concord-go/pkg/pins/pins.go.
+//
+// CORD-04 §7, a Channel's Pin List: an explicit, authorized
+// disclosure of selected messages, carried verbatim so any reader
+// can verify author, words, and time from the pin alone.
+//
+// Each entry carries the original message seal (a kind 20013 event)
+// together with its one-shot NIP-44 message keys
+// (cc20_key[32] || cc20_nonce[12] || hmac_key[32], 76 bytes). A
+// keyless reader decrypts the seal's payload with those keys instead
+// of a conversation key. A Public Channel's list is plaintext (the
+// plane's wrap is the gate); a Private Channel's is sealed under the
+// Channel's group key at a named epoch.
+//
+// The package is wire-level and I/O-free: the caller supplies the
+// pinner's channel conversation key and the epoch.
 namespace concord.pins
 
-pub fn scaffold_marker() -> str { "concord.pins" }
+/// The Pin List ceiling (CORD-04 §7) (Go: MaxEntries).
+pub const MaxEntries: u64 = 25u64
 
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.pins"
+/// Bounds the carried content, judged on the bytes
+/// (Go: MaxContentBytes).
+pub const MaxContentBytes: u64 = 32768u64
+
+/// The fixed width of the one-shot key bundle (Go: KeysLen).
+pub const KeysLen: u64 = 76u64
+
+/// The encrypted seal kind a pin entry carries (Go: literal 20013).
+pub const KindSealEncrypted: nostr.Kind = nostr.Kind { v: 20013u16 }
+
+/// The Edit rumor kind a bundled pin edit must open to (Go: 3302).
+pub const KindEdit: nostr.Kind = nostr.Kind { v: 3302u16 }
+
+/// Pin failures (Go: ErrPins, ErrPinVerification).
+@derive(Eq, Show)
+pub enum Error {
+    Pins,
+    PinVerification,
+}
+
+/// The author's own Edit (kind 3302) bundled with a pin so a keyless
+/// reader never renders superseded words as current (Go: Edit).
+@derive(Eq)
+pub struct Edit {
+    pub seal: nostr.Event,
+    pub keys: Vec<u8>,
+}
+
+/// One carried message: its original seal, the one-shot keys that
+/// open it, an optional wrap locator, and an optional Edit
+/// (Go: Entry).
+@derive(Eq)
+pub struct Entry {
+    pub seal: nostr.Event,
+    pub keys: Vec<u8>,
+    /// An optional jump-to-context event id (hex).
+    pub wrap: str,
+    pub edit: Option<Edit>,
+}
+
+/// The set of pinned entries (Go: List).
+@derive(Eq)
+pub struct List {
+    pub entries: Vec<Entry>,
+}
+
+// ---- Raw JSON scanning (the entries document shape) ----
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn skip_ws(b: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_string_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    let i = start + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c < 0x20u8 { return .None }
+        if c == 34u8 { return .Some(i + 1u64) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_value_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    if start >= b.len() { return .None }
+    let c = b[start]
+    if c == 34u8 { return scan_string_end(b, start) }
+    if c == 123u8 || c == 91u8 {
+        let depth = 0i64
+        let i = start
+        while i < b.len() {
+            let ch = b[i]
+            if ch == 34u8 {
+                let .Some(next) = scan_string_end(b, i) else { return .None }
+                i = next
+                continue
+            }
+            if ch == 123u8 || ch == 91u8 { depth += 1i64 }
+            if ch == 125u8 || ch == 93u8 {
+                depth -= 1i64
+                if depth == 0i64 { return .Some(i + 1u64) }
+                if depth < 0i64 { return .None }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == start { return .None }
+    .Some(i)
+}
+
+priv fn at_end(b: Vec<u8>, i: u64) -> bool {
+    skip_ws(b, i) >= b.len()
+}
+
+/// Parses a JSON object into raw field texts (duplicate keys
+/// last-wins, trailing garbage rejected).
+priv fn scan_object(text: str) -> Option<Map<str, str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 123u8 { return .None }
+    let out: Map<str, str> = Map.new()
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 125u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() || b[pos] != 34u8 { return .None }
+        let .Some(key_end) = scan_string_end(b, pos) else { return .None }
+        let key_raw = slice_str(text, pos, key_end)
+        let .Some(key) = decode_str(key_raw) else { return .None }
+        pos = skip_ws(b, key_end)
+        if pos >= b.len() || b[pos] != 58u8 { return .None }
+        let vstart = skip_ws(b, pos + 1u64)
+        let .Some(vend) = scan_value_end(b, vstart) else { return .None }
+        out.insert(key, slice_str(text, vstart, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 125u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+/// Splits a JSON array into raw element texts.
+priv fn scan_array(text: str) -> Option<Vec<str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 91u8 { return .None }
+    let out: Vec<str> = []
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 93u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() { return .None }
+        let .Some(vend) = scan_value_end(b, pos) else { return .None }
+        out.push(slice_str(text, pos, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 93u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn decode_str(raw: str) -> Option<str> {
+    try { .Some(std.json.decode<str>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+/// The raw text of a field, cloned out of the map.
+priv fn field_raw(fields: Map<str, str>, key: str) -> Option<str> {
+    match fields.get_view(key) {
+        .Some(view) => .Some(view.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn quote_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn hex_keys(keys: Vec<u8>) -> str {
+    std.enc.hex_str(keys)
+}
+
+// ---- Entries document (Go: EntriesPlaintext, ParseEntries) ----
+
+priv fn validate(l: List) -> () fails { Error } {
+    if l.entries.len() > MaxEntries { fail .Pins }
+    for e in l.entries {
+        if e.keys.len() != KeysLen { fail .Pins }
+        match e.edit {
+            .Some(edit) => {
+                if edit.keys.len() != KeysLen { fail .Pins }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn edit_json(edit: Edit) -> str {
+    let seal_json = edit.seal.clone().to_json()
+    let keys_json = quote_str(hex_keys(edit.keys.clone()))
+    let out = "{\"seal\":"
+    out.push(seal_json)
+    out.push(",\"keys\":")
+    out.push(keys_json)
+    out.push("}")
+    out
+}
+
+priv fn entry_json(e: Entry) -> str {
+    let seal_json = e.seal.clone().to_json()
+    let keys_json = quote_str(hex_keys(e.keys.clone()))
+    let out = "{\"seal\":"
+    out.push(seal_json)
+    out.push(",\"keys\":")
+    out.push(keys_json)
+    if e.wrap.len() != 0u64 {
+        out.push(",\"wrap\":")
+        out.push(quote_str(e.wrap.clone()))
+    }
+    match e.edit {
+        .Some(edit) => {
+            out.push(",\"edit\":{")
+            out.push(edit_json(edit))
+            out.push("}")
+        }
+        .None => {}
+    }
+    out.push("}")
+    out
+}
+
+/// Renders the public form: the plaintext {entries:[...]}
+/// (Go: List.EntriesPlaintext).
+pub fn List.entries_plaintext(l: List) -> str fails { Error } {
+    validate(l.clone())?
+    let out = "{\"entries\":["
+    let first = true
+    for e in l.entries {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(entry_json(e))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn parse_keys_hex(text: str) -> Vec<u8> fails { Error } {
+    let decoded: Vec<u8> = try { nostr.hex_decode(text)? } catch {
+        _ => fail .Pins,
+    }
+    if decoded.len() != KeysLen { fail .Pins }
+    decoded
+}
+
+priv fn parse_edit(raw: str) -> Edit fails { Error } {
+    let .Some(fields) = scan_object(raw) else { fail .Pins }
+    let .Some(seal_raw) = field_raw(fields.clone(), "seal") else { fail .Pins }
+    let seal: nostr.Event = try { nostr.Event.from_json(seal_raw)? } catch {
+        _ => fail .Pins,
+    }
+    let .Some(keys_raw) = field_raw(fields.clone(), "keys") else { fail .Pins }
+    let .Some(keys_text) = decode_str(keys_raw) else { fail .Pins }
+    let keys = parse_keys_hex(keys_text)?
+    Edit { seal: seal, keys: keys }
+}
+
+priv fn parse_entry(raw: str) -> Entry fails { Error } {
+    let .Some(fields) = scan_object(raw) else { fail .Pins }
+    let .Some(seal_raw) = field_raw(fields.clone(), "seal") else { fail .Pins }
+    let seal: nostr.Event = try { nostr.Event.from_json(seal_raw)? } catch {
+        _ => fail .Pins,
+    }
+    let .Some(keys_raw) = field_raw(fields.clone(), "keys") else { fail .Pins }
+    let .Some(keys_text) = decode_str(keys_raw) else { fail .Pins }
+    let keys = parse_keys_hex(keys_text)?
+    let wrap = match field_raw(fields.clone(), "wrap") {
+        .Some(wrap_raw) => {
+            let .Some(text) = decode_str(wrap_raw) else { fail .Pins }
+            text
+        }
+        .None => "".clone(),
+    }
+    let edit: Option<Edit> = match field_raw(fields.clone(), "edit") {
+        .Some(edit_raw) => {
+            if edit_raw == "null" {
+                .None
+            } else {
+                .Some(parse_edit(edit_raw)?)
+            }
+        }
+        .None => .None,
+    }
+    Entry { seal: seal, keys: keys, wrap: wrap, edit: edit }
+}
+
+/// Decodes an entries document (public plaintext or the decrypted
+/// private payload) (Go: ParseEntries).
+pub fn parse_entries(data: str) -> List fails { Error } {
+    let .Some(top) = scan_object(data) else { fail .Pins }
+    let entries: Vec<Entry> = []
+    match field_raw(top, "entries") {
+        .Some(entries_raw) => {
+            if entries_raw == "null" { return List { entries: entries } }
+            let .Some(items) = scan_array(entries_raw) else { fail .Pins }
+            if items.len() > MaxEntries { fail .Pins }
+            for item in items {
+                entries.push(parse_entry(item)?)
+            }
+        }
+        .None => {}
+    }
+    List { entries: entries }
+}
+
+// ---- Sealed form (Go: List.Seal, Open) ----
+
+/// Renders the private form: the entries NIP-44-sealed under the
+/// Channel's conversation key at the named epoch (CORD-04 §7)
+/// (Go: List.Seal).
+pub fn List.seal(l: List, epoch: u64, conv_key: [u8; 32]) -> str needs { std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let plaintext = l.entries_plaintext()?
+    let sealed = nostr.nip44.encrypt(plaintext, conv_key, .None)?
+    let out = "{\"epoch\":"
+    out.push(quote_str(concord.wire.tag_number(epoch)))
+    out.push(",\"sealed\":")
+    out.push(quote_str(sealed))
+    out.push("}")
+    out
+}
+
+/// Recovers a Pin List from either form. For a private list, conv_key
+/// must be the Channel's conversation key at the list's epoch
+/// (Go: Open).
+pub fn open(content: str, conv_key: [u8; 32]) -> List fails { Error } {
+    if content.len() > MaxContentBytes { fail .Pins }
+    let .Some(top) = scan_object(content) else { fail .Pins }
+    let sealed_text = match field_raw(top.clone(), "sealed") {
+        .Some(sealed_raw) => {
+            let .Some(text) = decode_str(sealed_raw) else { fail .Pins }
+            text
+        }
+        .None => "".clone(),
+    }
+    if sealed_text.len() != 0u64 {
+        let plaintext: str = try { nostr.nip44.decrypt(sealed_text, conv_key)? } catch {
+            _ => fail .Pins,
+        }
+        return parse_entries(plaintext)?
+    }
+    match field_raw(top, "entries") {
+        .Some(_) => {}
+        .None => fail .Pins,
+    }
+    parse_entries(content)?
+}
+
+/// Builds the vsk 11 edition rumor for a Pin List content
+/// (Go: Rumor).
+pub fn rumor(actor: nostr.PubKey, community_id: [u8; 32], channel_id: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: [u8], vac: Option<concord.community.Vac>, created_at: nostr.Timestamp) -> nostr.Event fails { Error, concord.community.Error } {
+    if content.len() > MaxContentBytes { fail .Pins }
+    concord.community.edition_rumor(actor, concord.community.VskPinList, concord.community.pins_locator(community_id, channel_id), version, prev, content, vac, created_at)?
+}
+
+// ---- One-shot keys and seal opening (Go: OneShotKeys, OpenSeal, OpenEdit) ----
+
+/// Derives the 76-byte key bundle from a message seal's conversation
+/// key and the nonce embedded in its NIP-44 payload
+/// (Go: OneShotKeys).
+pub fn one_shot_keys(conv_key: [u8; 32], seal: nostr.Event) -> Vec<u8> fails { Error } {
+    let nonce = parse_payload(seal.content)?
+    let okm: Vec<u8> = try { std.crypto.hkdf_sha256_expand(conv_key, nonce, 76u64)? } catch {
+        _ => fail .Pins,
+    }
+    okm
+}
+
+/// Verifies one pin entry and returns its rumor. The seal's kind,
+/// id, signature, MAC and padding are checked, and the rumor must
+/// be a kind 9 message authored by the seal's signer and bound to
+/// channel_id (Go: OpenSeal).
+pub fn open_seal(entry: Entry, channel_id: [u8; 32]) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    if entry.keys.len() != KeysLen { fail .PinVerification }
+    let rumor = open_seal_with_keys(entry.seal.clone(), entry.keys.clone())?
+    if rumor.kind != nostr.KindSimpleGroupChatMessage { fail .PinVerification }
+    if !channel_bound(rumor.clone(), channel_id) { fail .PinVerification }
+    rumor
+}
+
+/// Verifies a pin's bundled Edit and that it names the original
+/// (Go: OpenEdit).
+pub fn open_edit(entry: Entry, channel_id: [u8; 32]) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    let original = open_seal(entry.clone(), channel_id)?
+    let edit = match entry.edit {
+        .Some(e) => e,
+        .None => fail .PinVerification,
+    }
+    let rumor = open_seal_with_keys(edit.seal.clone(), edit.keys.clone())?
+    if rumor.kind != KindEdit || !channel_bound(rumor.clone(), channel_id) {
+        fail .PinVerification
+    }
+    if rumor.pubkey != original.pubkey || !has_tag_value(rumor.clone(), "e", original.id.hex()) {
+        fail .PinVerification
+    }
+    rumor
+}
+
+priv fn open_seal_with_keys(seal: nostr.Event, keys: Vec<u8>) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    if seal.kind != KindSealEncrypted || !seal.verify_id_and_signature() {
+        fail .PinVerification
+    }
+    let plaintext = decrypt_with_keys(seal.content.clone(), keys)?
+    let plain_text: str = try { std.text.from_utf8_slice(plaintext)? } catch {
+        _ => fail .PinVerification,
+    }
+    let rumor: nostr.Event = try { nostr.Event.from_json(plain_text)? } catch {
+        _ => fail .PinVerification,
+    }
+    if rumor.pubkey != seal.pubkey || !rumor.check_id() {
+        fail .PinVerification
+    }
+    rumor
+}
+
+// ---- NIP-44 payload handling ----
+
+/// Splits a NIP-44 payload, returning its 32-byte nonce and the
+/// ciphertext (including the trailing MAC) (Go: parsePayload).
+priv fn parse_payload(content: str) -> [u8; 32] fails { Error } {
+    let (nonce, _with_mac) = parse_payload_full(content)?
+    nonce
+}
+
+priv fn parse_payload_full(content: str) -> ([u8; 32], Vec<u8>) fails { Error } {
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec(content, std.enc.Base64.Standard)? } catch {
+        _ => fail .Pins,
+    }
+    if decoded.len() < 99u64 || decoded[0u64] != 2u8 { fail .Pins }
+    let nonce: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { nonce[i] = decoded[1u64 + i] }
+    let with_mac: Vec<u8> = []
+    let i = 33u64
+    while i < decoded.len() {
+        with_mac.push(decoded[i])
+        i += 1u64
+    }
+    (nonce, with_mac)
+}
+
+priv fn decrypt_with_keys(content: str, keys: Vec<u8>) -> Vec<u8> fails { Error } {
+    if keys.len() != KeysLen { fail .PinVerification }
+    let cc20_key: [u8; 32] = [0u8; 32]
+    let cc20_nonce: [u8; 12] = [0u8; 12]
+    let hmac_key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { cc20_key[i] = keys[i] }
+    for i in 0..12u64 { cc20_nonce[i] = keys[32u64 + i] }
+    for i in 0..32u64 { hmac_key[i] = keys[44u64 + i] }
+
+    let (nonce, with_mac) = parse_payload_full(content)?
+    if with_mac.len() < 32u64 { fail .PinVerification }
+    let ct_len = with_mac.len() - 32u64
+    let ciphertext: Vec<u8> = []
+    for i in 0..ct_len { ciphertext.push(with_mac[i]) }
+    let given_mac: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { given_mac[i] = with_mac[ct_len + i] }
+
+    let h = std.crypto.HmacSha256.new(hmac_key)
+    h.update(nonce)
+    h.update(ciphertext)
+    let expected_mac = h.finish()
+    if expected_mac != given_mac { fail .PinVerification }
+
+    let out = std.bytes.Bytes.zeroed(ciphertext.len())
+    try { std.crypto.chacha20_xor_into(cc20_key, 0u32, cc20_nonce, ciphertext, mut out.slice_mut(0u64, out.len()))? } catch {
+        _ => fail .PinVerification,
+    }
+    let padded = out.into_vec()
+    if padded.len() < 2u64 { fail .PinVerification }
+    let pv: [u8] = padded.view_of()
+    let length: u64 = ((pv[0u64].to_u64()) << 8u64) | pv[1u64].to_u64()
+    let offset: u64 = 2u64
+    if length == 0u64 {
+        if padded.len() < 6u64 { fail .PinVerification }
+        length = ((pv[2u64].to_u64()) << 24u64) | ((pv[3u64].to_u64()) << 16u64) | ((pv[4u64].to_u64()) << 8u64) | pv[5u64].to_u64()
+        offset = 6u64
+    }
+    if length < 1u64 || padded.len() != offset + calc_padding(length) {
+        fail .PinVerification
+    }
+    let plain: Vec<u8> = []
+    for i in 0..length { plain.push(pv[offset + i]) }
+    plain
+}
+
+/// The NIP-44 padding length for a plaintext of `size` bytes
+/// (Go: calcPadding; integer form as in nostr-blood's nip44).
+priv fn calc_padding(size: u64) -> u64 {
+    if size <= 32u64 { return 32u64 }
+    let p: u64 = 1u64
+    while p * 2u64 <= size - 1u64 {
+        p *= 2u64
+    }
+    let chunk_raw = p / 4u64
+    if chunk_raw < 32u64 {
+        32u64 * (((size - 1u64) / 32u64) + 1u64)
+    } else {
+        chunk_raw * (((size - 1u64) / chunk_raw) + 1u64)
+    }
+}
+
+priv fn channel_bound(evt: nostr.Event, channel_id: [u8; 32]) -> bool {
+    let id_bytes: [u8] = channel_id
+    has_tag_value(evt, "channel", std.enc.hex_str(id_bytes))
+}
+
+priv fn has_tag_value(evt: nostr.Event, name: str, value: str) -> bool {
+    for tag in evt.tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == name && tag.items[1u64] == value {
+            return true
+        }
+    }
+    false
 }

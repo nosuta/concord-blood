@@ -1,6 +1,4 @@
-// Ported from ../concord-go/pkg/voice/keys_test.go. The KeysFor/Room
-// tests are omitted: they need community.Access/ChannelSecret
-// (Phase 5).
+// Ported from ../concord-go/pkg/voice/keys_test.go.
 namespace concord.voice
 
 priv fn repeated_byte(b: u8, n: u64) -> [u8; 32] {
@@ -32,5 +30,50 @@ test "sender key golden" {
         assert hex32_of(got) == "11be0937881fa27dc561d96e4559f98d087b7c1706c14f7207ac0d9cff92456e"
         let rejected: bool = try { sender_key(keys.media_key, "")?; false } catch { Error.Identity => true, _ => ? }
         assert rejected
+    }
+}
+
+priv fn voice_owner_key() -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 9u8
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "keys for visibility" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = voice_owner_key().public_key()
+        let access = concord.community.new_access(owner)?
+        let channel_id: [u8; 32] = [0u8; 32]
+        channel_id[0u64] = 7u8
+        let channel_key: [u8; 32] = [0u8; 32]
+        channel_key[0u64] = 9u8
+
+        let public_ch = concord.community.Channel { id: channel_id, private: false, key: .None, epoch: 0u64 }
+        let pub_keys = keys_for(access.clone(), public_ch)?
+        let want = derive_keys(access.community_root, channel_id, access.root_epoch)?
+        assert pub_keys.signer.public_key == want.signer.public_key
+        assert pub_keys.media_key == want.media_key
+
+        let private_ch = concord.community.Channel { id: channel_id, private: true, key: .Some(channel_key), epoch: 4u64 }
+        let priv_keys = keys_for(access.clone(), private_ch)?
+        let want_priv = derive_keys(channel_key, channel_id, 4u64)?
+        assert priv_keys.signer.public_key == want_priv.signer.public_key
+        assert priv_keys.media_key == want_priv.media_key
+        assert pub_keys.signer.public_key != priv_keys.signer.public_key
+    }
+}
+
+test "room rotates with epoch" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = voice_owner_key().public_key()
+        let access = concord.community.new_access(owner)?
+        let id: [u8; 32] = [0u8; 32]
+        id[0u64] = 1u8
+        let ch = concord.community.Channel { id: id, private: false, key: .None, epoch: 0u64 }
+        let before = room(access.clone(), ch.clone())?
+        let rotated = access.clone()
+        rotated.root_epoch = rotated.root_epoch + 1u64
+        let after = room(rotated, ch.clone())?
+        assert before != after
     }
 }

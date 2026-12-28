@@ -72,9 +72,11 @@ are this repo's gate (see AGENTS.md).
       package globals; Go's are process-global atomics).
 - [x] `pkg/ephemeral`, `pkg/typing`: ported (durations as i64
       nanoseconds, `now` as unix seconds/milliseconds).
-      `pkg/pins`, `pkg/discover`: deferred — pins builds rumors via
-      `community.EditionRumor` (Phase 5); discover parses through
-      `invite` (below).
+      `pkg/pins`: ported on the Phase 5 foundation (entries
+      document/seal/open, one-shot keys via HKDF-expand + ChaCha20 +
+      HMAC, `rumor` via `community.EditionRumor` and the new
+      `community.pins_locator` golden vector). `pkg/discover`:
+      still deferred — it parses through `invite` (below).
 - [x] `pkg/giftwrap`: seal/open ported on nostr-blood nip44 +
       signing (Go's `BuildSealSigner` API maps to `nostr.KeySigner`
       here).
@@ -100,8 +102,8 @@ are this repo's gate (see AGENTS.md).
 - [x] `pkg/voice`: CORD-07 call keys, grants, presence, moderation,
       media framing ported (protocol logic only — no transport, no
       SDES media; AES-128-GCM frame layer via std.crypto).
-      Deferred: `KeysFor`/`Room` need `community.Access`/
-      `ChannelSecret` (Phase 5).
+      `KeysFor`/`Room` since landed on the Phase 5 foundation
+      (`community.ChannelSecret` visibility selection).
 - [x] `pkg/rekey`: blob forms, recipient locators, rekey addresses,
       epoch commitment, rumor build/parse (header + sever), open/
       wrap, and base/channel read views ported on ckdf. Deferred:
@@ -156,9 +158,9 @@ are this repo's gate (see AGENTS.md).
       ACLs/syncs/writers, permissions resolution), guestbook,
       sealed channels, compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
-      before the fold itself. `invite`/`join`/`pins`/`discover`
-      and the deferred voice KeysFor/Room + rekey RollAccess ride
-      on this.
+      before the fold itself. `invite`/`join`/`discover` and the
+      deferred rekey RollAccess ride on this (`pins` and voice
+      KeysFor/Room already landed on the foundation).
 - [ ] `client`: `Client` facade, session, event bus, warm-open caches
       (persisted fold snapshot, opened rumors, latest watermark).
       Server-streaming equivalents become scoped Blood tasks; drop the

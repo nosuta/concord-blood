@@ -16,6 +16,14 @@ test "coordinate golden vectors" {
     assert hex32(invite_registry_locator(cid, member)) == "f4ae29994165767bac23e8dce630f81b926d2c8aa150e5cbf0bdf75865e8379a"
 }
 
+test "pins locator golden vector" {
+    // Go: TestV2CoordinateGoldenVectors "pins" row (cid 01x32,
+    // channel 02x32).
+    let cid: [u8; 32] = [0x01u8; 32]
+    let chan_id: [u8; 32] = [0x02u8; 32]
+    assert hex32(pins_locator(cid, chan_id)) == "6e1aa2cb6c78baed7d417d2f6432b1b651b8b605db58515d0749f400b0593a00"
+}
+
 test "locators bind their inputs" {
     let cid: [u8; 32] = [0xaau8; 32]
     let alt: [u8; 32] = [0xbbu8; 32]
