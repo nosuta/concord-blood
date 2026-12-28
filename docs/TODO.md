@@ -165,9 +165,12 @@ are this repo's gate (see AGENTS.md).
       codecs from the Go tests.
 - [ ] `pkg/community` fold: Roster v1 landed (`roster.blood` +
       `roster_ops.blood`: Role/Grant encode/decode/rumors, rank/
-      can_act, the 100-role cap; Roles v2 hooks report inactive).
-      Remaining: the Fold chain
-      acceptance/authority, State projection (channels/categories/
+      can_act, the 100-role cap; Roles v2 hooks report inactive),
+      and the Fold chain landed (`fold.blood`: linear accept/
+      authorize with vac citations, compacted-head seeding and
+      AcceptCompacted, channel terminal-deletion check, head/
+      history/audit log; Roles v2 DAG and guestbook sync pending).
+      Remaining: State projection (channels/categories/
       ACLs/syncs/writers, permissions resolution), guestbook,
       sealed channels, compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors

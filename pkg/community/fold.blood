@@ -1,0 +1,356 @@
+// The Fold. Ported from ../concord-go/pkg/community/fold.go
+// (Fold chain acceptance and authority, the linear v1 path).
+//
+// Rules (CORD-04 §1): version must climb (no downgrade); the first
+// edition carries no predecessor (a first-seen version above 1 is a
+// compacted head and seeds the chain); later editions must cite the
+// current head; authority is the actor's roster rank, vac-aware.
+// Roles v2 (the DAG branch settlement, v2 authorize/apply) and the
+// guestbook grant-chain sync land in follow-up slices; the Category
+// terminal-deletion check lands with the v2entities codecs.
+namespace concord.community
+
+/// One accepted edition with its computed hash (Go: foldEntry).
+@derive(Eq)
+pub struct FoldEntry {
+    pub edition: Edition,
+    pub hash: [u8; 32],
+    pub actor: nostr.PubKey,
+}
+
+/// One entity's accepted chain, sorted by version (Go: the
+/// `entities` map value).
+@derive(Eq)
+pub struct FoldChain {
+    pub eid: [u8; 32],
+    pub entries: Vec<FoldEntry>,
+}
+
+/// The Control Plane fold state: per-entity accepted chains
+/// (Go: Fold).
+pub struct Fold {
+    pub entities: Vec<FoldChain>,
+}
+
+/// Creates an empty fold state (Go: NewFold).
+pub fn new_fold() -> Fold {
+    Fold { entities: [] }
+}
+
+priv fn chain_index(f: Fold, eid: [u8; 32]) -> Option<u64> {
+    let i = 0u64
+    while i < f.entities.len() {
+        if f.entities[i].eid == eid { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn chain_of(f: Fold, eid: [u8; 32]) -> Vec<FoldEntry> {
+    match chain_index(f, eid) {
+        .Some(idx) => f.entities[idx].entries.clone(),
+        .None => [],
+    }
+}
+
+/// Folds one candidate edition into an entity's chain. The edition
+/// must already be verified (verify_edition) (Go: Fold.Accept).
+pub fn Fold.accept(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roster) -> () fails { Error } {
+    f.accept_inner(e, hash, roster, false)?
+}
+
+/// Folds a compacted Control head (CORD-06 §3). A Refounding trims
+/// an entity's history to its latest edition, so the head's vac
+/// citation names a grant version the compaction removed and cannot
+/// be hash-pinned. Authority is checked against the actor's current
+/// roster rank instead; the signature and the required permission
+/// bit are still enforced (Go: Fold.AcceptCompacted).
+pub fn Fold.accept_compacted(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roster) -> () fails { Error } {
+    f.accept_inner(e, hash, roster, true)?
+}
+
+priv fn Fold.accept_inner(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roster, compacted: bool) -> () fails { Error } {
+    if e.version == 0u64 { fail .Version }
+    let chain = chain_of(f.clone(), e.eid)
+    if chain.len() == 0u64 {
+        // A genesis edition (version 1) carries no predecessor. A
+        // first-seen version above 1 with no prior chain is a
+        // compacted head: a Refounding trims the Control Plane's
+        // prior history into the latest state, so a fresh joiner
+        // never receives versions 1..N-1 (CORD-06 §3). Seed the
+        // fold from that head; signature and actor authority are
+        // still checked below.
+        match e.prev {
+            .Some(_) => {
+                if e.version == 1u64 { fail .ChainBroken }
+            }
+            .None => {}
+        }
+    } else {
+        // Linear chain (the Roles v2 DAG branch lands with the v2
+        // slice): the edition must extend the current head.
+        let head = chain[chain.len() - 1u64].clone()
+        if e.version <= head.edition.version { fail .ChainBroken }
+        match e.prev {
+            .Some(prev) => {
+                if prev != head.hash { fail .ChainBroken }
+            }
+            .None => fail .ChainBroken,
+        }
+    }
+    // vsk 13..18 are marked in every Community, Roles v2 or not
+    // (CORD-04 §1); a marked edition bound to another Community is
+    // refused, and an unmarked edition of a newer kind is never a
+    // valid head.
+    if vsk13plus(e.vsk) {
+        match e.eb.clone() {
+            .Some(eb) => {
+                if !e.marked { fail .EditionTag }
+                if eb != edition_binding(roster.community_id) { fail .EditionTag }
+            }
+            .None => fail .EditionTag,
+        }
+    }
+    // Roles v2 authorization replaces this path once v2 is bound;
+    // until then the v1 authorize below is the authority.
+    f.authorize(e.clone(), roster.clone(), compacted)?
+    if e.vsk == VskInviteRegistry && invite_registry_locator(roster.community_id, e.rumor.pubkey) != e.eid {
+        fail .InvalidRegistry
+    }
+    if e.vsk == VskChannel {
+        check_channel_transition(chain.clone(), e.clone())?
+    }
+    // The Category terminal-deletion check lands with the
+    // v2entities Category codec (checkCategoryTransition).
+    let entry = FoldEntry { edition: e.clone(), hash: hash, actor: e.rumor.pubkey }
+    match chain_index(f.clone(), e.eid) {
+        .Some(idx) => f.entities[idx].entries.push(entry),
+        .None => f.entities.push(FoldChain { eid: e.eid, entries: [entry] }),
+    }
+}
+
+/// The kinds the November 2026 revision marks in every Community,
+/// Roles v2 or not (CORD-04 §1) (Go: vsk13plus).
+pub fn vsk13plus(vsk: u64) -> bool {
+    vsk >= VskRoleV2 && vsk <= VskWriters
+}
+
+/// Enforces CORD-03 §2's terminal deletion: a deleted channel's id
+/// is never reused, so no later edition may revive or edit it, and
+/// a genesis edition may not arrive already deleted
+/// (Go: checkChannelTransition). Sealed contents are detected by
+/// shape here; the full sealed-channel codec lands separately.
+priv fn check_channel_transition(chain: Vec<FoldEntry>, e: Edition) -> () fails { Error } {
+    if chain.len() == 0u64 {
+        if channel_deleted(e.content.clone())? {
+            fail .InvalidChannelDefinition
+        }
+        return ()
+    }
+    let head = chain[chain.len() - 1u64].clone()
+    if channel_deleted(head.edition.content.clone())? {
+        fail .ChannelDeleted
+    }
+}
+
+priv fn channel_deleted(content: Vec<u8>) -> bool fails { Error } {
+    let text = content_str(content.clone())
+    match scan_object(text.clone()) {
+        .Some(fields) => {
+            let sealed_text = match field_raw(fields.clone(), "sealed") {
+                .Some(raw) => {
+                    match decode_str(raw) {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                }
+                .None => "".clone(),
+            }
+            let is_private = match field_raw(fields.clone(), "private") {
+                .Some(raw) => raw == "true",
+                .None => false,
+            }
+            if is_private && sealed_text.len() != 0u64 {
+                return match field_raw(fields, "deleted") {
+                    .Some(raw) => raw == "true",
+                    .None => false,
+                }
+            }
+        }
+        .None => {}
+    }
+    decode_channel_metadata(text)?.deleted
+}
+
+/// Checks the edition actor against the roster. Owners need no
+/// vac; everyone else must cite a synced Grant and hold the
+/// required bit (Go: Fold.authorize, the v1 path).
+priv fn Fold.authorize(f: Fold, e: Edition, roster: Roster, compacted: bool) -> () fails { Error } {
+    if e.rumor.pubkey == roster.owner {
+        return ()
+    }
+    if compacted {
+        // A compacted head's citation names a grant version the
+        // Refounding trimmed away, so it cannot be hash-pinned.
+        // Trust the current roster: the actor must hold the
+        // required bit right now.
+        let (pos, perms) = roster.rank(e.rumor.pubkey)
+        if pos == std.u32.MAX || perms == 0u64 || !required_bit_covered(e.clone(), perms) {
+            fail .Unauthorized
+        }
+        return ()
+    }
+    let vac = match e.vac.clone() {
+        .Some(v) => v,
+        .None => fail .Unauthorized,
+    }
+    let grant_chain = chain_of(f, vac.grant_eid)
+    if grant_chain.len() == 0u64 { fail .Unranked }
+    // Block-until-synced: the cited grant version must be present,
+    // and the citation hash must pin the held edition.
+    let cited: Option<FoldEntry> = .None
+    for entry in grant_chain.clone() {
+        if entry.edition.version == vac.version {
+            cited = .Some(entry.clone())
+        }
+    }
+    let cited_entry = match cited {
+        .Some(c) => c,
+        .None => fail .Unranked,
+    }
+    if cited_entry.hash != vac.hash { fail .Unranked }
+    // The citation must name the actor's own grant, resolved
+    // against the current roster.
+    let own_grant = roster.grants.clone()
+    let matches = false
+    for g in own_grant {
+        if grant_locator(roster.community_id, g.member) == vac.grant_eid && g.member == e.rumor.pubkey {
+            matches = true
+        }
+    }
+    if !matches { fail .Unauthorized }
+    let (pos, perms) = roster.rank(e.rumor.pubkey)
+    if pos == std.u32.MAX || perms == 0u64 {
+        fail .Unauthorized
+    }
+    if !required_bit_covered(e.clone(), perms) {
+        fail .Unauthorized
+    }
+    outranked(e, roster, pos)?
+}
+
+/// Enforces CORD-04 §3's hierarchy on Roster-mutating editions: no
+/// edition may claim a position at or above its signer, and a Grant
+/// must outrank every Role it hands out and its target
+/// (Go: outranked).
+priv fn outranked(e: Edition, roster: Roster, actor_pos: u32) -> () fails { Error } {
+    match e.vsk {
+        VskRole => {
+            let role = decode_role(e.clone())?
+            if actor_pos >= role.position { fail .Unauthorized }
+        }
+        VskGrant => {
+            let grant = decode_grant(content_str(e.content.clone()))?
+            for id in grant.role_ids.clone() {
+                let role = match find_role(roster.clone(), id) {
+                    .Some(r) => r,
+                    .None => fail .Unranked,
+                }
+                if actor_pos >= role.position { fail .Unauthorized }
+            }
+            let (target_pos, _perms) = roster.rank(grant.member)
+            if actor_pos >= target_pos { fail .Unauthorized }
+        }
+        _ => {}
+    }
+}
+
+/// Maps each entity type to the permission gating its edition
+/// (CORD-04 §3 staff bits and action bits)
+/// (Go: Fold.requiredBitCovered).
+pub fn required_bit_covered(e: Edition, perms: u64) -> bool {
+    let required: u64 = match e.vsk {
+        VskRole => PermManageRoles,
+        VskGrant => PermManageRoles,
+        VskChannel => PermManageChannels,
+        VskMetadata => PermManageMetadata,
+        VskBanlist => PermBan,
+        VskInviteRegistry => PermCreateInvite,
+        VskPinList => PermPinMessages,
+        _ => return false,
+    }
+    perms & required == required
+}
+
+/// The standing head of an entity: the last accepted edition of
+/// the linear chain, and its hash (Go: Fold.Head, v1 view).
+pub fn Fold.head(f: Fold, eid: [u8; 32]) -> Option<(Edition, [u8; 32])> {
+    let chain = chain_of(f, eid)
+    if chain.len() == 0u64 { return .None }
+    let last = chain[chain.len() - 1u64].clone()
+    .Some((last.edition, last.hash))
+}
+
+/// One accepted edition as recorded in the audit log: the Control
+/// Plane chain itself, where every action names its real-signature
+/// actor (CORD-04 §1) (Go: AuditEntry).
+@derive(Eq)
+pub struct AuditEntry {
+    pub entity: [u8; 32],
+    pub vsk: u64,
+    pub version: u64,
+    pub actor: nostr.PubKey,
+    pub hash: [u8; 32],
+    pub created_at: nostr.Timestamp,
+}
+
+/// One entity's accepted chain in version order (Go: Fold.History).
+pub fn Fold.history(f: Fold, eid: [u8; 32]) -> Vec<AuditEntry> {
+    let out: Vec<AuditEntry> = []
+    for entry in chain_of(f, eid) {
+        out.push(AuditEntry {
+            entity: eid,
+            vsk: entry.edition.vsk,
+            version: entry.edition.version,
+            actor: entry.edition.rumor.pubkey,
+            hash: entry.hash,
+            created_at: entry.edition.rumor.created_at,
+        })
+    }
+    out
+}
+
+/// Every accepted edition across entities, ordered by creation
+/// time then hash for determinism (Go: Fold.AuditLog).
+pub fn Fold.audit_log(f: Fold) -> Vec<AuditEntry> {
+    let out: Vec<AuditEntry> = []
+    for chain in f.entities.clone() {
+        for entry in f.history(chain.eid) {
+            out.push(entry.clone())
+        }
+    }
+    sort_audit(out)
+}
+
+priv fn sort_audit(items_in: Vec<AuditEntry>) -> Vec<AuditEntry> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && audit_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn audit_before(a: AuditEntry, b: AuditEntry) -> bool {
+    if a.created_at.secs != b.created_at.secs {
+        return a.created_at.secs < b.created_at.secs
+    }
+    id_less(a.hash, b.hash)
+}

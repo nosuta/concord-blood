@@ -1,0 +1,200 @@
+// Ported from ../concord-go/pkg/community/fold_test.go (the Fold
+// chain tests; TestRolePositionZeroRefused lives in
+// roster_tests.blood and TestPermissionsParsing in roles_tests).
+// The State-level outrank/audit tests land with the State slice.
+namespace concord.community
+
+priv fn fold_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn fold_id(first: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0u64] = first
+    out
+}
+
+// Assembles a signed 3308 rumor the way a client would, then
+// verifies it into an Edition plus its hash (Go: editionBuilder).
+priv fn build_edition(actor: nostr.SecretKey, vsk: u64, eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, vac: Option<Vac>, content: str) -> (Edition, [u8; 32]) needs { nostr.Shim } fails { Error } {
+    let rumor = edition_rumor(actor.public_key(), vsk, eid, version, prev, bytes_of(content), vac, nostr.Timestamp { secs: (100u64 + version).to_i64() })?
+    verify_edition(rumor)?
+}
+
+priv fn role_json(id: [u8; 32], position: u32, perms: u64) -> str {
+    "{\"role_id\":\"${hex32(id)}\",\"name\":\"mods\",\"position\":${position},\"permissions\":\"${perms}\",\"scope\":{\"kind\":\"server\"}}"
+}
+
+priv fn grant_json(member: nostr.PubKey, roles: Vec<[u8; 32]>) -> str {
+    let out = "{\"member\":\"${member.hex()}\",\"role_ids\":["
+    let first = true
+    for role in roles {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push("\"${hex32(role)}\"")
+    }
+    out.push("]}")
+    out
+}
+
+test "fold chain and tiebreak" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let fold = new_fold()
+
+        let mod_role = fold_id(0xa1u8)
+        // The owner mints the mod role at position 5 with MANAGE_ROLES.
+        let (e1, h1) = build_edition(fold_key(1u8), VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermManageRoles))?
+        roster.apply(e1.clone())?
+        fold.accept(e1, h1, roster.clone())?
+
+        // A member grant signed by the owner; the grantee then tries
+        // to edit the role above their own position.
+        let member = fold_key(2u8)
+        let member_pub = member.public_key()
+        let (e2, h2) = build_edition(fold_key(1u8), VskGrant, grant_locator(access.identity.id, member_pub), 1u64, .None, .None, grant_json(member_pub, [mod_role]))?
+        fold.accept(e2.clone(), h2, roster.clone())?
+        roster.apply(e2)?
+
+        let head_hash = match fold.head(mod_role) {
+            .Some((_edition, hash)) => hash,
+            .None => [0u8; 32],
+        }
+        let (self_promo, self_hash) = build_edition(member, VskRole, mod_role, 2u64, .Some(head_hash), .None, role_json(mod_role, 1u32, PermManageRoles))?
+        let rejected: bool = try { fold.accept(self_promo, self_hash, roster.clone())?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "vac citation gate" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let fold = new_fold()
+
+        let mod_role = fold_id(0xa1u8)
+        let (e1, h1) = build_edition(fold_key(1u8), VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermManageRoles))?
+        roster.apply(e1.clone())?
+        fold.accept(e1, h1, roster.clone())?
+
+        let member = fold_key(2u8)
+        let member_pub = member.public_key()
+        let grant_eid = grant_locator(access.identity.id, member_pub)
+        let (e2, h2) = build_edition(fold_key(1u8), VskGrant, grant_eid, 1u64, .None, .None, grant_json(member_pub, [mod_role]))?
+        fold.accept(e2.clone(), h2, roster.clone())?
+        roster.apply(e2)?
+
+        // The member cites their grant to authorize a role edition
+        // strictly below their own position.
+        let lower_role = fold_id(0xa2u8)
+        let vac = Vac { grant_eid: grant_eid, version: 1u64, hash: h2 }
+        let (good, good_hash) = build_edition(fold_key(2u8), VskRole, lower_role, 1u64, .None, .Some(vac.clone()), role_json(lower_role, 8u32, PermKick))?
+        fold.accept(good.clone(), good_hash, roster.clone())?
+        roster.apply(good)?
+
+        // A forged citation hash parks the edition (never resolves).
+        let lower_head = match fold.head(lower_role) {
+            .Some((_edition, hash)) => hash,
+            .None => [0u8; 32],
+        }
+        let bad_vac = Vac { grant_eid: grant_eid, version: 1u64, hash: [0u8; 32] }
+        let (bad, bad_hash) = build_edition(fold_key(2u8), VskRole, lower_role, 2u64, .Some(lower_head), .Some(bad_vac), role_json(lower_role, 8u32, PermBan))?
+        let rejected_bad: bool = try { fold.accept(bad, bad_hash, roster.clone())?; false } catch { Error.Unranked => true, _ => ? }
+        assert rejected_bad
+
+        // A missing bit is refused even with a valid citation.
+        let (no_bit, no_bit_hash) = build_edition(fold_key(2u8), VskChannel, fold_id(0xc1u8), 1u64, .None, .Some(vac.clone()), "{\"name\":\"x\",\"private\":false}")?
+        let rejected_no_bit: bool = try { fold.accept(no_bit, no_bit_hash, roster.clone())?; false } catch { Error.Unauthorized => true, _ => ? }
+        assert rejected_no_bit
+
+        // Owner needs no citation.
+        let (owner_edit, owner_hash) = build_edition(fold_key(1u8), VskChannel, fold_id(0xc2u8), 1u64, .None, .None, "{\"name\":\"general\",\"private\":false}")?
+        fold.accept(owner_edit, owner_hash, roster.clone())?
+    }
+}
+
+test "version no downgrade" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let fold = new_fold()
+
+        let meta = access.identity.id
+        let (e1, h1) = build_edition(fold_key(1u8), VskMetadata, meta, 1u64, .None, .None, "{\"name\":\"v1\"}")?
+        fold.accept(e1.clone(), h1, roster.clone())?
+        // Same version replay is refused (no downgrade / no duplicate).
+        let rejected_replay: bool = try { fold.accept(e1.clone(), h1, roster.clone())?; false } catch { Error.ChainBroken => true, _ => ? }
+        assert rejected_replay
+        let (e2, h2) = build_edition(fold_key(1u8), VskMetadata, meta, 2u64, .Some(h1), .None, "{\"name\":\"v2\"}")?
+        fold.accept(e2, h2, roster.clone())?
+        // An edition citing a superseded head is refused even at a
+        // higher version: the chain must extend the current head.
+        let (e3, h3) = build_edition(fold_key(1u8), VskMetadata, meta, 3u64, .Some(h1), .None, "{\"name\":\"v3\"}")?
+        let rejected_fork: bool = try { fold.accept(e3, h3, roster.clone())?; false } catch { Error.ChainBroken => true, _ => ? }
+        assert rejected_fork
+    }
+}
+
+test "compacted head seeds fold" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let fold = new_fold()
+
+        // A first-seen version above 1 with no prior chain is a
+        // compacted head: seed the fold from it (CORD-06 §3).
+        let meta = access.identity.id
+        let prev = fold_id(0xabu8)
+        let (e4, h4) = build_edition(fold_key(1u8), VskMetadata, meta, 4u64, .Some(prev), .None, "{\"name\":\"compacted\"}")?
+        fold.accept(e4, h4, roster.clone())?
+        match fold.head(meta) {
+            .Some((head, _hash)) => assert head.version == 4u64,
+            .None => { assert false },
+        }
+        // A stale genesis arriving after the seeded head is refused.
+        let (e1, h1) = build_edition(fold_key(1u8), VskMetadata, meta, 1u64, .None, .None, "{\"name\":\"v1\"}")?
+        let rejected_stale: bool = try { fold.accept(e1, h1, roster.clone())?; false } catch { Error.ChainBroken => true, _ => ? }
+        assert rejected_stale
+    }
+}
+
+test "accept compacted uses current roster" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let fold = new_fold()
+
+        // A Role and its Grant, both seeded as compacted heads.
+        let mod_role = fold_id(0xb1u8)
+        let (role, role_hash) = build_edition(fold_key(1u8), VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermManageChannels))?
+        fold.accept_compacted(role.clone(), role_hash, roster.clone())?
+        roster.apply(role)?
+
+        let member = fold_key(2u8)
+        let member_pub = member.public_key()
+        let grant_eid = grant_locator(access.identity.id, member_pub)
+        let (grant, grant_hash) = build_edition(fold_key(1u8), VskGrant, grant_eid, 3u64, .None, .None, grant_json(member_pub, [mod_role]))?
+        fold.accept_compacted(grant.clone(), grant_hash, roster.clone())?
+        roster.apply(grant)?
+
+        // The channel head cites grant version 1, which compaction
+        // removed: the strict path parks it, the compacted path
+        // authorizes against the current roster.
+        let stale_vac = Vac { grant_eid: grant_eid, version: 1u64, hash: [0u8; 32] }
+        let (ch, ch_hash) = build_edition(fold_key(2u8), VskChannel, fold_id(0xc3u8), 5u64, .None, .Some(stale_vac), "{\"name\":\"general\",\"private\":false}")?
+        let rejected_strict: bool = try { fold.accept(ch.clone(), ch_hash, roster.clone())?; false } catch { _ => true }
+        assert rejected_strict
+        fold.accept_compacted(ch, ch_hash, roster.clone())?
+    }
+}
