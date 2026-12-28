@@ -310,6 +310,12 @@ are this repo's gate (see AGENTS.md).
       TrimChannelHistory over chat scopes, wired into every
       sync pass; the Syncer paging landed in the same
       composition, see Phase 4).
+      Client rekey landed too (`client/rekey.blood`: adoptAccess
+      with prior-root retention and public-definition carry-over,
+      base/channel rotation adoption over fetches, the pending
+      catch-up walk with throttling, sever link retirement, and
+      the Refound send path over the staged publication; live
+      rekey watch scopes in the Run set remain).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so

@@ -156,6 +156,12 @@ pub struct Session {
     /// Non-standing posts held apart from history (Go:
     /// Session.heldPosts).
     pub held_posts: Vec<HeldPost>,
+    /// Last rotation catch-up probe (Go: rekeysCheckedAt);
+    /// 0 = never probed.
+    pub rekeys_checked_at: concord.wire.Millis,
+    /// A catch-up advanced the epoch since the last take
+    /// (Go: rekeysAdopted).
+    pub rekeys_adopted: bool,
     /// True while a held post is re-applied quietly (Go:
     /// Session.quietHeld).
     pub quiet_held: bool,
@@ -200,6 +206,8 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         shown_posts: [],
         held_posts: [],
         quiet_held: false,
+        rekeys_checked_at: concord.wire.Millis { v: 0i64 },
+        rekeys_adopted: false,
     }
 }
 

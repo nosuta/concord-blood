@@ -1,0 +1,436 @@
+// Client rekey tests: adoptAccess reset/prior-root/chatPast,
+// base-rotation adoption (member/staff blobs, prevcommit and
+// epoch gates), channel-rekey adoption, catch-up throttling,
+// sever link retirement, and the Refound publish gate.
+// Adapted from Go's rekey_test.go / rekey_catchup_test.go
+// vectors; opened rumors are constructed directly (the
+// session_tests pattern) because Pool.fetch has no offline
+// fake in Blood tests.
+namespace concord.client
+
+priv fn rk_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn rk_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn rk_session(account: nostr.PubKey, access: concord.community.Access) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    new_session(account, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+}
+
+priv fn rk_opened(rumor: nostr.Event) -> concord.stream.Opened {
+    concord.stream.Opened { wrap: rumor.clone(), seal: rumor.clone(), rumor: rumor.clone() }
+}
+
+priv fn rk_member_plain(to: concord.community.Access, staff: bool) -> Vec<u8> {
+    if staff {
+        let root: [u8; 32] = match to.control_root.clone() {
+            .Some(r) => r,
+            .None => [0u8; 32],
+        }
+        concord.rekey.BaseStaffBlob { scope_id: concord.rekey.BaseScopeID, epoch: to.root_epoch, new_root: to.community_root, new_control_pk: to.control_pk, new_control_root: root }.encode()
+    } else {
+        concord.rekey.BaseMemberBlob { scope_id: concord.rekey.BaseScopeID, epoch: to.root_epoch, new_root: to.community_root, new_control_pk: to.control_pk }.encode()
+    }
+}
+
+priv fn rk_base_rumor(rotator: nostr.SecretKey, prev_key: [u8; 32], new_epoch: u64, prev_epoch: u64, plain: Vec<u8>, recipient: nostr.PubKey, sever: bool) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let wrapped = concord.rekey.wrap_blob(plain, signer_copy_of(rotator.clone()), recipient)?
+    let rumors = concord.rekey.RekeyRumor {
+        rotator: rotator.public_key(),
+        scope_id: concord.rekey.BaseScopeID,
+        new_epoch: new_epoch,
+        prev_epoch: prev_epoch,
+        prev_key: prev_key,
+        blobs: [wrapped],
+        chunk_size: 0i64,
+        vac: .None,
+        sever: sever,
+    }.build(nostr.Timestamp { secs: 1700000000i64 })?
+    rumors[0u64].clone()
+}
+
+priv fn rk_channel_rumor(rotator: nostr.SecretKey, channel_id: [u8; 32], prev_key: [u8; 32], new_key: [u8; 32], recipient: nostr.PubKey) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let plain = concord.rekey.ChannelBlob { scope_id: channel_id, epoch: 1u64, new_key: new_key }.encode()
+    let wrapped = concord.rekey.wrap_blob(plain, signer_copy_of(rotator.clone()), recipient)?
+    let rumors = concord.rekey.RekeyRumor {
+        rotator: rotator.public_key(),
+        scope_id: channel_id,
+        new_epoch: 1u64,
+        prev_epoch: 0u64,
+        prev_key: prev_key,
+        blobs: [wrapped],
+        chunk_size: 0i64,
+        vac: .None,
+        sever: false,
+    }.build(nostr.Timestamp { secs: 1700000000i64 })?
+    rumors[0u64].clone()
+}
+
+test "adopt access resets fold keeps prior root and chatPast" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let access0 = concord.community.new_access(owner_pub)?
+            let comm = access0.identity.id
+            let s = rk_session(owner_pub, access0.clone())?
+            let cid: [u8; 32] = [7u8; 32]
+            let pid: [u8; 32] = [9u8; 32]
+            s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+            s.add_channel(concord.community.Channel { id: pid, private: true, key: .Some([3u8; 32]), epoch: 5u64 })?
+            let old_addr = s.chat_scope(cid)?.address
+            s.folded_ids = [nostr.ID.zero()]
+
+            let to = concord.community.roll_access(access0.clone())?
+            let updated = concord.community.Channel { id: pid, private: true, key: .Some([6u8; 32]), epoch: 6u64 }
+            s.adopt_access(to.clone(), [updated], concord.wire.Millis { v: 1000000i64 })?
+            assert s.access.root_epoch == 1u64
+            assert s.access.community_root == to.community_root
+            match s.prior_access.clone() {
+                .Some(p) => {
+                    assert p.root_epoch == 0u64
+                    assert p.community_root == access0.community_root
+                }
+                .None => { assert false },
+            }
+            assert s.folded_ids.len() == 0u64
+            assert s.epoch_at.v == 0i64
+            let past = s.chat_past_for(cid)
+            assert past.len() == 1u64
+            assert past[0u64].address == old_addr
+            let rotated = s.channels()
+            let found_key: Option<[u8; 32]> = .None
+            for ch in rotated.clone() {
+                if ch.id == pid {
+                    found_key = ch.key.clone()
+                    assert ch.epoch == 6u64
+                }
+            }
+            assert found_key == .Some([6u8; 32])
+            // The prior root persists for channel rekeys sealed
+            // under it after a restart.
+            let prior_raw = concord.store.Store.blob(prior_access_key(comm, owner_pub))?
+            match prior_raw {
+                .Some(bytes) => {
+                    match decode_access(bytes) {
+                        .Some(p) => assert p.root_epoch == 0u64,
+                        .None => { assert false },
+                    }
+                }
+                .None => { assert false },
+            }
+            // A closed session refuses adoption.
+            s.closed = true
+            let refused: bool = try { s.adopt_access(to.clone(), [], concord.wire.Millis { v: 1000000i64 })?; false } catch {
+                _ => true,
+            }
+            assert refused
+        }
+    }
+}
+
+test "adopt base rekey rumor advances epoch member and staff" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let alice = rk_key(2u8)
+            let alice_pub = alice.public_key()
+            let access0 = concord.community.new_access(owner_pub)?
+            let to = concord.community.roll_access(access0.clone())?
+            let cid: [u8; 32] = [7u8; 32]
+
+            // Member blob: alice adopts epoch 1 and keeps the
+            // pre-rotation scope.
+            let s = rk_session(alice_pub, access0.clone())?
+            s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+            let old_addr = s.chat_scope(cid)?.address
+            let rumor = rk_base_rumor(owner, access0.community_root, 1u64, 0u64, rk_member_plain(to.clone(), false), alice_pub, false)?
+            let c = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<(bool, Vec<ClientEvent>)> = try { .Some(s.adopt_base_rekey_opened(mut c, mut pool, rk_config(), rk_opened(rumor.clone()), alice.clone(), concord.wire.Millis { v: 1700000000000i64 }, 100u64)?) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            match outcome {
+                .Some((true, emitted)) => {
+                    assert s.access.root_epoch == 1u64
+                    assert s.access.community_root == to.community_root
+                    assert s.access.control_pk == to.control_pk
+                    assert s.chat_past_for(cid).len() == 1u64
+                    assert s.chat_past_for(cid)[0u64].address == old_addr
+                    let refounded = 0u64
+                    for ev in emitted.clone() {
+                        match ev.clone() {
+                            .Refounded(r) => {
+                                assert r.epoch == 1u64
+                                assert !r.sever
+                                refounded += 1u64
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert refounded == 1u64
+                }
+                _ => { assert false },
+            }
+
+            // Staff blob additionally lands the control root.
+            let s2 = rk_session(alice_pub, access0.clone())?
+            let staff_rumor = rk_base_rumor(owner, access0.community_root, 1u64, 0u64, rk_member_plain(to.clone(), true), alice_pub, false)?
+            let c2 = new_client(default_config())?
+            let pool2 = nostr.transport.Pool.new()
+            let outcome2: Option<(bool, Vec<ClientEvent>)> = try { .Some(s2.adopt_base_rekey_opened(mut c2, mut pool2, rk_config(), rk_opened(staff_rumor.clone()), alice.clone(), concord.wire.Millis { v: 1700000000000i64 }, 100u64)?) } catch {
+                _ => .None,
+            }
+            pool2.close("test")
+            match outcome2 {
+                .Some((true, _)) => {
+                    assert s2.access.control_root == to.control_root
+                }
+                _ => { assert false },
+            }
+        }
+    }
+}
+
+test "adopt base rekey rumor gates commitment epoch and recipient" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let alice = rk_key(2u8)
+            let alice_pub = alice.public_key()
+            let bob_pub = rk_key(3u8).public_key()
+            let access0 = concord.community.new_access(owner_pub)?
+            let to = concord.community.roll_access(access0.clone())?
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+
+            // Wrong prior key: the commitment does not match
+            // the held root.
+            let s = rk_session(alice_pub, access0.clone())?
+            let bad_commit = rk_base_rumor(owner, [9u8; 32], 1u64, 0u64, rk_member_plain(to.clone(), false), alice_pub, false)?
+            let c = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            let r1: Option<(bool, Vec<ClientEvent>)> = try { .Some(s.adopt_base_rekey_opened(mut c, mut pool, rk_config(), rk_opened(bad_commit), alice.clone(), now, 100u64)?) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            match r1 {
+                .Some((false, _)) => {},
+                _ => { assert false },
+            }
+            assert s.access.root_epoch == 0u64
+
+            // Epoch skip: prev_epoch is not the held epoch.
+            let s2 = rk_session(alice_pub, access0.clone())?
+            let skip = rk_base_rumor(owner, to.community_root, 2u64, 1u64, rk_member_plain(to.clone(), false), alice_pub, false)?
+            let c2 = new_client(default_config())?
+            let pool2 = nostr.transport.Pool.new()
+            let r2: Option<(bool, Vec<ClientEvent>)> = try { .Some(s2.adopt_base_rekey_opened(mut c2, mut pool2, rk_config(), rk_opened(skip), alice.clone(), now, 100u64)?) } catch {
+                _ => .None,
+            }
+            pool2.close("test")
+            match r2 {
+                .Some((false, _)) => {},
+                _ => { assert false },
+            }
+
+            // Sealed for bob: alice cannot open the blob.
+            let s3 = rk_session(alice_pub, access0.clone())?
+            let foreign = rk_base_rumor(owner, access0.community_root, 1u64, 0u64, rk_member_plain(to.clone(), false), bob_pub, false)?
+            let c3 = new_client(default_config())?
+            let pool3 = nostr.transport.Pool.new()
+            let r3: Option<(bool, Vec<ClientEvent>)> = try { .Some(s3.adopt_base_rekey_opened(mut c3, mut pool3, rk_config(), rk_opened(foreign), alice.clone(), now, 100u64)?) } catch {
+                _ => .None,
+            }
+            pool3.close("test")
+            match r3 {
+                .Some((false, _)) => {},
+                _ => { assert false },
+            }
+            assert s3.access.root_epoch == 0u64
+        }
+    }
+}
+
+test "adopt channel rekey rumor rotates key and remembers scope" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let alice = rk_key(2u8)
+            let alice_pub = alice.public_key()
+            let access0 = concord.community.new_access(owner_pub)?
+            let pid: [u8; 32] = [9u8; 32]
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+
+            let s = rk_session(alice_pub, access0.clone())?
+            let ch = concord.community.Channel { id: pid, private: true, key: .Some([3u8; 32]), epoch: 0u64 }
+            s.add_channel(ch.clone())?
+            let old_addr = s.chat_scope(pid)?.address
+            let rumor = rk_channel_rumor(owner, pid, [3u8; 32], [4u8; 32], alice_pub)?
+            let pool = nostr.transport.Pool.new()
+            let outcome = adopt_channel_rekey_rumor(mut s, mut pool, [], rk_config(), rk_opened(rumor.clone()), ch.clone(), alice.clone(), now, 100u64)
+            pool.close("test")
+            match outcome {
+                (true, _, false) => {},
+                _ => { assert false },
+            }
+            let kept = s.channels()
+            for got in kept.clone() {
+                if got.id == pid {
+                    assert got.key == .Some([4u8; 32])
+                    assert got.epoch == 1u64
+                }
+            }
+            assert s.chat_past_for(pid).len() == 1u64
+            assert s.chat_past_for(pid)[0u64].address == old_addr
+            assert s.state.private_epochs.len() == 1u64
+            assert s.state.private_epochs[0u64].epoch == 1u64
+
+            // Wrong prior key and wrong scope both skip.
+            let s2 = rk_session(alice_pub, access0.clone())?
+            s2.add_channel(ch.clone())?
+            let bad_prev = rk_channel_rumor(owner, pid, [9u8; 32], [4u8; 32], alice_pub)?
+            let pool2 = nostr.transport.Pool.new()
+            let r2 = adopt_channel_rekey_rumor(mut s2, mut pool2, [], rk_config(), rk_opened(bad_prev), ch.clone(), alice.clone(), now, 100u64)
+            pool2.close("test")
+            match r2 {
+                (false, _, false) => {},
+                _ => { assert false },
+            }
+            assert s2.channels()[0u64].key == .Some([3u8; 32])
+        }
+    }
+}
+
+test "catch up rekeys throttles and clears adoption flag" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let access0 = concord.community.new_access(owner_pub)?
+            let s = rk_session(owner_pub, access0.clone())?
+            let c = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let first = s.catch_up_rekeys(mut c, mut pool, rk_config(), owner.clone(), 100u64, now)
+            assert s.rekeys_checked_at.v == now.v
+            let second = s.catch_up_rekeys(mut c, mut pool, rk_config(), owner.clone(), 100u64, now)
+            pool.close("test")
+            match first {
+                (0u64, _) => {},
+                _ => { assert false },
+            }
+            match second {
+                (0u64, _) => {},
+                _ => { assert false },
+            }
+            assert !s.take_rekey_adoption()
+            s.rekeys_adopted = true
+            assert s.take_rekey_adoption()
+            assert !s.take_rekey_adoption()
+        }
+    }
+}
+
+priv fn rk_entry(token_first: u8, signer: nostr.SecretKey, community_id: [u8; 32], epoch: u64) -> concord.invite.InviteEntry {
+    let token: [u8; 16] = [0u8; 16]
+    token[0u64] = token_first
+    concord.invite.InviteEntry {
+        token: token,
+        signer_sk: signer.clone(),
+        community_id: community_id,
+        url: "".clone(),
+        label: "".clone(),
+        created_at: 100i64,
+        expires_at: 0i64,
+        epoch: epoch,
+        extra: Map.new(),
+    }
+}
+
+test "retire links on sever drops pre-sever entries only" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let comm: [u8; 32] = [7u8; 32]
+        let other: [u8; 32] = [8u8; 32]
+        let list = concord.invite.InviteList {
+            entries: [
+                rk_entry(1u8, rk_key(11u8), comm, 0u64),
+                rk_entry(2u8, rk_key(12u8), comm, 1u64),
+                rk_entry(3u8, rk_key(13u8), other, 0u64),
+            ],
+            tombstones: [],
+            extra: Map.new(),
+        }
+        let (updated, events) = retire_links_on_sever(list.clone(), comm, 1u64, concord.wire.Millis { v: 1700000000000i64 })?
+        assert events.len() == 1u64
+        assert events[0u64].pubkey == rk_key(11u8).public_key()
+        assert updated.entries.len() == 2u64
+        assert updated.entries[0u64].token[0u64] == 2u8
+        assert updated.entries[1u64].token[0u64] == 3u8
+    }
+}
+
+test "refound needs a reachable relay and does not adopt on failure" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let access0 = concord.community.new_access(owner_pub)?
+            let s = rk_session(owner_pub, access0.clone())?
+            let pid: [u8; 32] = [9u8; 32]
+            s.add_channel(concord.community.Channel { id: pid, private: true, key: .Some([3u8; 32]), epoch: 0u64 })?
+            let c = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            // Seed a control head so assembly reaches the
+            // publish stage (best-effort local publish).
+            let meta = concord.community.Metadata {
+                name: "Vector".clone(),
+                description: "".clone(),
+                relays: [],
+                icon: .None,
+                banner: .None,
+                message_expiration: 0u64,
+                custom: Map.new(),
+            }
+            let seeded: bool = try { s.set_metadata(mut pool, [], rk_config(), meta.clone(), concord.wire.Millis { v: 1000000i64 }, owner.clone(), 100u64, true)?; true } catch {
+                _ => false,
+            }
+            assert seeded
+            let heads_ok: bool = try { s.control_heads()?.len() >= 1u64 } catch {
+                _ => false,
+            }
+            assert heads_ok
+            let opts = RefoundOptions {
+                removed: [],
+                members: .None,
+                staff: .None,
+                at: concord.wire.Millis { v: 1700000000000i64 },
+                chunk_size: 0i64,
+                sever: false,
+            }
+            let outcome: Option<concord.community.Access> = try { let (to, _evs) = s.refound(mut c, mut pool, [], rk_config(), opts.clone(), owner.clone(), 100u64)?; .Some(to) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            assert outcome is .None
+            assert s.access.root_epoch == 0u64
+            match s.prior_access.clone() {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+        }
+    }
+}

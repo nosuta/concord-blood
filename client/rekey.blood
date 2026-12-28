@@ -1,0 +1,878 @@
+// Client-side CORD-06 rotations: adopting base and channel
+// rekeys, the catch-up walk for epochs missed while closed,
+// sever link retirement, resealing after a channel rekey, and
+// the Refound send path. Ported from
+// ../concord-go/client/rekey.go.
+//
+// Blood adaptations: the signer is an explicit author_key
+// parameter (manage-pattern) instead of the registry keyring
+// lookup behind Go's authorKeyer; adoption failures that Go
+// returns as errors fold into error events and stop the walk,
+// matching sync's tolerance; catch-up is an explicit call for
+// the frontend/Run driver (Go calls it from Sync, SyncChannel,
+// and Run start — Blood's sync signatures carry no signer, so
+// the composition stays with the caller). Live rekey watch
+// scopes in the Run subscription set (run.blood) remain
+// deferred. Discover unlisting on sever stays deferred with
+// the discover-publish slice (invite_links.blood).
+namespace concord.client
+
+/// Bounds how many base rotations one catch-up follows
+/// (Go: epochCatchUpLimit).
+pub const EpochCatchUpLimit: u64 = 32u64
+
+/// Bounds how often a session probes relays for rotations it
+/// missed while closed, in milliseconds (Go:
+/// rekeyCatchUpInterval, 30 seconds).
+pub const RekeyCatchUpIntervalMs: i64 = 30000i64
+
+/// Tunables for a refounding (Go: RefoundOptions). A None
+/// members/staff derives the recipient sets from folded state.
+pub struct RefoundOptions {
+    pub removed: Vec<nostr.PubKey>,
+    pub members: Option<Vec<nostr.PubKey>>,
+    pub staff: Option<Vec<nostr.PubKey>>,
+    pub at: concord.wire.Millis,
+    pub chunk_size: i64,
+    pub sever: bool,
+}
+
+priv fn rk_exclude(members: Vec<nostr.PubKey>, removed: Vec<nostr.PubKey>) -> Vec<nostr.PubKey> {
+    if removed.len() == 0u64 {
+        return members.clone()
+    }
+    let out: Vec<nostr.PubKey> = []
+    for pk in members.clone() {
+        let cut = false
+        for rm in removed.clone() {
+            if rm == pk {
+                cut = true
+            }
+        }
+        if !cut {
+            out.push(pk.clone())
+        }
+    }
+    out
+}
+
+priv fn rk_contains(haystack: Vec<nostr.PubKey>, needle: nostr.PubKey) -> bool {
+    for pk in haystack.clone() {
+        if pk == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// The staff recipients among members (Go: staffLocked): the
+/// owner and any member holding a staff bit.
+priv fn staff_of(s: Session, members: Vec<nostr.PubKey>) -> Vec<nostr.PubKey> {
+    let owner = s.access.identity.owner
+    let out: Vec<nostr.PubKey> = [owner]
+    for pk in members.clone() {
+        if pk == owner {
+            continue
+        }
+        let (_pos, perms) = s.state.roster.rank(pk)
+        if perms & concord.community.StaffBits != 0u64 && !rk_contains(out.clone(), pk) {
+            out.push(pk.clone())
+        }
+    }
+    out
+}
+
+/// The survivors who may view a private channel under the
+/// forced-private rules, always including the account and the
+/// owner (Go: channelViewersLocked).
+priv fn channel_viewers(s: Session, members: Vec<nostr.PubKey>, channel_id: [u8; 32]) -> Vec<nostr.PubKey> {
+    let out: Vec<nostr.PubKey> = []
+    let owner = s.access.identity.owner
+    if s.account != nostr.ZeroPK {
+        out.push(s.account)
+    }
+    if owner != s.account {
+        out.push(owner)
+    }
+    for member in members.clone() {
+        if member == nostr.ZeroPK {
+            continue
+        }
+        if rk_contains(out.clone(), member) {
+            continue
+        }
+        if s.state.would_view_private(member, channel_id) {
+            out.push(member.clone())
+        }
+    }
+    out
+}
+
+/// The root a channel rekey is sealed under: the retained
+/// prior root while it immediately precedes the current epoch,
+/// else the current root (Go: channelRekeyRoot).
+priv fn channel_rekey_root(s: Session) -> [u8; 32] {
+    match s.prior_access.clone() {
+        .Some(prior) => {
+            if prior.root_epoch + 1u64 == s.access.root_epoch {
+                return prior.community_root
+            }
+            s.access.community_root
+        }
+        .None => s.access.community_root,
+    }
+}
+
+/// The account's Invite Registry head, captured before an
+/// adoption resets the fold (Go: inviteRegistryHead): version,
+/// prev hash, and whether a head exists.
+priv fn invite_registry_head(s: Session) -> (u64, Option<[u8; 32]>, bool) {
+    let eid = concord.community.invite_registry_locator(s.community_id, s.account)
+    match s.state.fold.head(eid) {
+        .Some((e, h)) => (e.version, .Some(h), true),
+        .None => (0u64, .None, false),
+    }
+}
+
+/// Installs new epoch access (and any rotated channel keys),
+/// resets the folded state, and persists (Go: adoptAccess).
+/// Every channel's outgoing Chat Plane scope is retained
+/// first (chatpast.blood); already-folded public channel
+/// definitions carry across the reset so stale private keys
+/// drop immediately; caches derived from the old epoch clear.
+pub fn Session.adopt_access(mut s: Session, to: concord.community.Access, channels: Vec<concord.community.Channel>, now: concord.wire.Millis) -> () needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    if s.closed {
+        fail Error.Closed
+    }
+    let state = concord.community.new_state(to.clone(), now)?
+    let old_access = s.access.clone()
+    for ch in s.channels.clone() {
+        s.remember_channel_scope(ch.id, old_access.clone(), ch.clone())
+    }
+    for meta in s.state.channels.clone() {
+        if meta.deleted || meta.private {
+            continue
+        }
+        state.channels.push(concord.community.ChannelMetadata {
+            channel_id: meta.channel_id,
+            name: meta.name.clone(),
+            private: false,
+            deleted: false,
+            custom: meta.custom.clone(),
+            extra: meta.extra.clone(),
+            sealed: "".clone(),
+            sealed_epoch: 0u64,
+            sealed_prev: .None,
+            creator: meta.creator.clone(),
+            public_until: 0i64,
+        })
+    }
+    if to.root_epoch > old_access.root_epoch {
+        s.prior_access = .Some(old_access.clone())
+    }
+    s.access = to.clone()
+    for upd in channels.clone() {
+        let existing: Option<u64> = .None
+        let i = 0u64
+        while i < s.channels.len() {
+            if s.channels[i].id == upd.id {
+                existing = .Some(i)
+            }
+            i += 1u64
+        }
+        match existing {
+            .Some(idx) => s.channels[idx] = upd.clone(),
+            .None => s.channels.push(upd.clone()),
+        }
+    }
+    s.state = state
+    s.editions = []
+    s.seen_ids = []
+    s.folded_ids = []
+    s.latest = []
+    s.dissolved = false
+    s.epoch_at = concord.wire.Millis { v: 0i64 }
+    s.adopt_public_channels()
+    persist_session(s.clone())?
+}
+
+/// The highest accepted edition per entity from the stored
+/// Control Plane wraps, as opened plaintext seals, so a
+/// compaction can re-wrap them into the next epoch (Go:
+/// controlHeads). Reads the store rather than the live fold,
+/// so a freshly restored session can still refound.
+pub fn Session.control_heads(s: Session) -> Vec<concord.stream.Opened> needs { nostr.Shim, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let ctrl = concord.community.control_keys(s.access.clone())?
+    let scope = concord.store.Scope { community: s.community_id, address: ctrl.address }
+    let wraps = concord.store.Store.query(scope, concord.store.Query.new())?
+    let counters = concord.stream.Counters.new()
+    let eids: Vec<[u8; 32]> = []
+    let heads: Vec<concord.stream.Opened> = []
+    let versions: Vec<u64> = []
+    for wrap in wraps.clone() {
+        let opened_opt: Option<concord.stream.Opened> = try { .Some(concord.stream.open_event(wrap.clone(), ctrl.read_view(), counters)?) } catch {
+            _ => .None,
+        }
+        let opened = match opened_opt {
+            .Some(o) => o,
+            .None => continue,
+        }
+        let verified: Option<concord.community.Edition> = try { let (e, _h) = concord.community.verify_edition(opened.rumor.clone())?; .Some(e) } catch {
+            _ => .None,
+        }
+        let edition = match verified {
+            .Some(e) => e,
+            .None => continue,
+        }
+        let found: Option<u64> = .None
+        let i = 0u64
+        while i < eids.len() {
+            if eids[i] == edition.eid {
+                found = .Some(i)
+            }
+            i += 1u64
+        }
+        match found {
+            .Some(idx) => {
+                if edition.version > versions[idx] {
+                    heads[idx] = opened.clone()
+                    versions[idx] = edition.version
+                }
+            }
+            .None => {
+                eids.push(edition.eid)
+                heads.push(opened.clone())
+                versions.push(edition.version)
+            }
+        }
+    }
+    heads
+}
+
+/// Verifies one opened base-rotation rumor and adopts it when
+/// it is the next epoch over the held root and targets this
+/// account (Go: adoptBaseRekeyOpened). Returns whether the
+/// session advanced, plus events to surface (RefoundedEvent,
+/// sever-retire emissions).
+pub fn Session.adopt_base_rekey_opened(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, opened: concord.stream.Opened, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let parsed: Option<concord.rekey.RekeyHeader> = try { let (h, _b) = concord.rekey.parse_rekey_rumor(opened.rumor.clone())?; .Some(h) } catch {
+        _ => .None,
+    }
+    let header = match parsed {
+        .Some(h) => h,
+        .None => return (false, []),
+    }
+    if header.scope_id != concord.rekey.BaseScopeID || header.new_epoch != s.access.root_epoch + 1u64 || header.prev_epoch != s.access.root_epoch {
+        return (false, [])
+    }
+    if header.prev_commit != concord.rekey.epoch_key_commitment(s.access.root_epoch, s.access.community_root) {
+        return (false, [])
+    }
+    let holder = signer_copy_of(author_key.clone())
+    let plain_opt: Option<Vec<u8>> = try { .Some(concord.rekey.open_blob(opened.rumor.clone(), holder, opened.rumor.pubkey, concord.rekey.BaseScopeID, header.new_epoch, s.community_id)?) } catch {
+        _ => .None,
+    }
+    let plain = match plain_opt {
+        .Some(p) => p,
+        .None => return (false, []),
+    }
+    let new_root: [u8; 32] = [0u8; 32]
+    let new_control_pk: nostr.PubKey = nostr.ZeroPK
+    let new_control_root: Option<[u8; 32]> = .None
+    if plain.len() == concord.rekey.BlobBaseMemberSize {
+        let blob_opt: Option<concord.rekey.BaseMemberBlob> = try { .Some(concord.rekey.parse_base_member_blob(plain.clone())?) } catch {
+            _ => .None,
+        }
+        match blob_opt {
+            .Some(b) => {
+                new_root = b.new_root
+                new_control_pk = b.new_control_pk
+            }
+            .None => return (false, []),
+        }
+    } else if plain.len() == concord.rekey.BlobBaseStaffSize {
+        let blob_opt: Option<concord.rekey.BaseStaffBlob> = try { .Some(concord.rekey.parse_base_staff_blob(plain.clone())?) } catch {
+            _ => .None,
+        }
+        match blob_opt {
+            .Some(b) => {
+                new_root = b.new_root
+                new_control_pk = b.new_control_pk
+                new_control_root = .Some(b.new_control_root)
+            }
+            .None => return (false, []),
+        }
+    } else {
+        return (false, [])
+    }
+    let candidate = concord.community.BaseRotation {
+        rotator: opened.rumor.pubkey,
+        prev_epoch: header.prev_epoch,
+        prev_commit: header.prev_commit,
+        new_epoch: header.new_epoch,
+        new_root: new_root,
+        new_control_pk: new_control_pk,
+    }
+    if !concord.community.should_adopt_base_rotation(s.access.root_epoch, s.access.community_root, candidate.clone()) {
+        return (false, [])
+    }
+    let to = s.access.clone()
+    to.community_root = new_root
+    to.root_epoch = header.new_epoch
+    to.control_pk = new_control_pk
+    to.control_root = new_control_root.clone()
+    // A member view rebuilt from a Community List is flagged
+    // Legacy when the snapshot omitted control_pk; a split
+    // rotation supplies that key, so the candidate is split.
+    if to.legacy && new_control_pk != nostr.ZeroPK {
+        to.legacy = false
+    }
+    let (reg_version, reg_prev, had_reg) = invite_registry_head(s.clone())
+    s.adopt_access(to.clone(), [], now)?
+    let at = rumor_millis(opened.rumor.clone())
+    if at.v != 0i64 {
+        s.epoch_at = at
+    }
+    let sever = header.sever
+    let emitted: Vec<ClientEvent> = [.Refounded(RefoundedEvent {
+        community: s.community_id,
+        epoch: header.new_epoch,
+        removed: [],
+        sever: sever,
+    })]
+    if sever {
+        let retired = s.retire_links_on_sever(mut c, mut pool, config.clone(), header.new_epoch, reg_version, reg_prev, had_reg, author_key.clone(), now, timeout_ms)
+        for ev in retired.clone() {
+            emitted.push(ev.clone())
+        }
+    }
+    (true, emitted)
+}
+
+/// Fetches the next base rotation and adopts the first wrap
+/// that verifies for this account (Go: AdoptBaseRekey).
+/// Returns whether the session advanced.
+pub fn Session.adopt_base_rekey(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let keys_opt: Option<concord.stream.KeySet> = try { .Some(concord.rekey.base_rekey_read_view(s.access.community_root, s.community_id, s.access.root_epoch + 1u64)?) } catch {
+        _ => .None,
+    }
+    let keys = match keys_opt {
+        .Some(k) => k,
+        .None => return (false, emitted),
+    }
+    let filter = wrap_filter(keys.public_key, nostr.Timestamp { secs: 0i64 })
+    let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let counters = concord.stream.Counters.new()
+    for wrap in wraps.clone() {
+        let opened_opt: Option<concord.stream.Opened> = try { .Some(concord.stream.open_event(wrap.clone(), keys.clone(), counters)?) } catch {
+            _ => .None,
+        }
+        let opened = match opened_opt {
+            .Some(o) => o,
+            .None => continue,
+        }
+        let outcome: Option<(bool, Vec<ClientEvent>)> = try { .Some(s.adopt_base_rekey_opened(mut c, mut pool, config.clone(), opened.clone(), author_key.clone(), now, timeout_ms)?) } catch {
+            _ => .None,
+        }
+        match outcome {
+            .Some((true, evs)) => {
+                for ev in evs.clone() {
+                    emitted.push(ev.clone())
+                }
+                return (true, emitted)
+            }
+            .Some((false, _)) => {}
+            .None => {
+                emitted.push(error_event(s.community_id, "base-rekey".clone(), "adopt base rekey failed".clone()))
+                return (false, emitted)
+            }
+        }
+    }
+    (false, emitted)
+}
+
+/// Republishes a Private Channel's sealed metadata under the
+/// new epoch's key (Go: resealChannelAfterRekey). An
+/// unreadable old seal is skipped with an emitted error
+/// rather than replaced; a channel with no sealed head is a
+/// no-op.
+pub fn Session.reseal_channel_after_rekey(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, old: concord.community.Channel, updated: concord.community.Channel, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let meta_opt: Option<concord.community.ChannelMetadata> = .None
+    for m in s.state.channels.clone() {
+        if m.channel_id == old.id {
+            meta_opt = .Some(m.clone())
+        }
+    }
+    let meta = match meta_opt {
+        .Some(m) => m,
+        .None => return emitted,
+    }
+    if meta.sealed.len() == 0u64 {
+        return emitted
+    }
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(old.id)
+    let (edition, hash) = match head_opt {
+        .Some((e, h)) => (e, h),
+        .None => return emitted,
+    }
+    let done: bool = try {
+        let old_keys = concord.community.chat_keys(s.access.clone(), old.clone())?
+        let new_keys = concord.community.chat_keys(s.access.clone(), updated.clone())?
+        let sealed = concord.community.SealedChannel { epoch: meta.sealed_epoch, sealed: meta.sealed.clone(), deleted: meta.deleted }
+        let content = concord.community.reseal_sealed_channel(sealed, old_keys.conv_key, new_keys.conv_key, updated.epoch, .Some(hash))?
+        let vac = control_vac(s.clone())
+        let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskChannel, old.id, edition.version + 1u64, .Some(hash), str_to_bytes(content), vac, concord.community.edition_binding(s.community_id), nostr.Timestamp { secs: at.v / 1000i64 })?
+        let (_wrap, evs) = s.publish_control(mut pool, relays.clone(), config.clone(), rumor, author_key.clone(), timeout_ms, false)?
+        for ev in evs.clone() {
+            emitted.push(ev.clone())
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if !done {
+        emitted.push(error_event(s.community_id, "channel-reseal".clone(), "reseal channel after rekey failed".clone()))
+    }
+    emitted
+}
+
+/// Adopts one opened channel-rekey rumor for a held private
+/// Channel (Go: adoptChannelRekey's verify+install half). A
+/// wrap whose scope, epochs, or prior-key commitment does
+/// not match is skipped, never an error: channels are
+/// independent and one bad wrap must not strand the rest.
+/// Returns (advanced, emitted, failed).
+priv fn adopt_channel_rekey_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opened: concord.stream.Opened, ch: concord.community.Channel, author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>, bool) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let key_bytes: [u8; 32] = match ch.key.clone() {
+        .Some(k) => k,
+        .None => return (false, emitted, false),
+    }
+    let new_epoch = ch.epoch + 1u64
+    let parsed: Option<concord.rekey.RekeyHeader> = try { let (h, _b) = concord.rekey.parse_rekey_rumor(opened.rumor.clone())?; .Some(h) } catch {
+        _ => .None,
+    }
+    let header = match parsed {
+        .Some(h) => h,
+        .None => return (false, emitted, false),
+    }
+    if header.scope_id != ch.id || header.new_epoch != new_epoch || header.prev_epoch != ch.epoch {
+        return (false, emitted, false)
+    }
+    if header.prev_commit != concord.rekey.epoch_key_commitment(ch.epoch, key_bytes) {
+        return (false, emitted, false)
+    }
+    let holder = signer_copy_of(author_key.clone())
+    let plain_opt: Option<Vec<u8>> = try { .Some(concord.rekey.open_blob(opened.rumor.clone(), holder, opened.rumor.pubkey, ch.id, new_epoch, s.community_id)?) } catch {
+        _ => .None,
+    }
+    let plain = match plain_opt {
+        .Some(p) => p,
+        .None => return (false, emitted, false),
+    }
+    let blob_opt: Option<concord.rekey.ChannelBlob> = try { .Some(concord.rekey.parse_channel_blob(plain.clone())?) } catch {
+        _ => .None,
+    }
+    let blob = match blob_opt {
+        .Some(b) => b,
+        .None => return (false, emitted, false),
+    }
+    if blob.scope_id != ch.id {
+        return (false, emitted, false)
+    }
+    let updated = ch.clone()
+    updated.key = .Some(blob.new_key)
+    updated.epoch = new_epoch
+    let added: bool = try { s.add_channel(updated.clone())?; true } catch {
+        _ => false,
+    }
+    if !added {
+        emitted.push(error_event(s.community_id, "channel-rekey".clone(), "register rotated channel failed".clone()))
+        return (false, emitted, true)
+    }
+    // Pin the channel's private-epoch high-water mark.
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < s.state.private_epochs.len() {
+        if s.state.private_epochs[i].channel_id == ch.id {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    match found {
+        .Some(idx) => s.state.private_epochs[idx].epoch = new_epoch,
+        .None => s.state.private_epochs.push(concord.community.PrivateEpochEntry { channel_id: ch.id, epoch: new_epoch }),
+    }
+    let resealed = s.reseal_channel_after_rekey(mut pool, relays.clone(), config.clone(), ch.clone(), updated.clone(), at, author_key.clone(), timeout_ms)
+    for ev in resealed.clone() {
+        emitted.push(ev.clone())
+    }
+    (true, emitted, false)
+}
+
+/// Adopts one private Channel's next rotation sealed under
+/// `prior_root` (Go: adoptChannelRekey). Returns (advanced,
+/// emitted, failed).
+priv fn adopt_one_channel_rekey(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch: concord.community.Channel, prior_root: [u8; 32], author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>, bool) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let new_epoch = ch.epoch + 1u64
+    let keys_opt: Option<concord.stream.KeySet> = try { .Some(concord.rekey.channel_rekey_read_view(prior_root, ch.id, new_epoch)?) } catch {
+        _ => .None,
+    }
+    let keys = match keys_opt {
+        .Some(k) => k,
+        .None => return (false, emitted, false),
+    }
+    let filter = wrap_filter(keys.public_key, nostr.Timestamp { secs: 0i64 })
+    let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let counters = concord.stream.Counters.new()
+    for wrap in wraps.clone() {
+        let opened_opt: Option<concord.stream.Opened> = try { .Some(concord.stream.open_event(wrap.clone(), keys.clone(), counters)?) } catch {
+            _ => .None,
+        }
+        let opened = match opened_opt {
+            .Some(o) => o,
+            .None => continue,
+        }
+        let (advanced, evs, failed) = adopt_channel_rekey_rumor(mut s, mut pool, relays.clone(), config.clone(), opened, ch.clone(), author_key.clone(), at, timeout_ms)
+        for ev in evs.clone() {
+            emitted.push(ev.clone())
+        }
+        if advanced || failed {
+            return (advanced, emitted, failed)
+        }
+    }
+    (false, emitted, false)
+}
+
+/// Fetches the next epoch's rotation for every held private
+/// channel and installs fresh keys (Go: AdoptChannelRekeys).
+/// Channel rekeys seal under the prior root, so this runs
+/// before the base rotation advances it; after a base
+/// rotation it transparently uses the retained prior root.
+/// Returns (channels advanced, emitted).
+pub fn Session.adopt_channel_rekeys(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let advanced = 0u64
+    let root = channel_rekey_root(s.clone())
+    for ch in s.channels.clone() {
+        if !ch.private {
+            continue
+        }
+        match ch.key.clone() {
+            .Some(_) => {}
+            .None => continue,
+        }
+        let (ok, evs, failed) = adopt_one_channel_rekey(mut s, mut pool, relays.clone(), config.clone(), ch.clone(), root, author_key.clone(), at, timeout_ms)
+        for ev in evs.clone() {
+            emitted.push(ev.clone())
+        }
+        if ok {
+            advanced += 1u64
+        }
+        if failed {
+            break
+        }
+    }
+    (advanced, emitted)
+}
+
+/// Advances the session through every channel and base
+/// rotation it missed (Go: AdoptPendingRekeys): each step
+/// adopts channel rotations before the base rotation,
+/// because a channel rekey seals under the root it rotates
+/// away from. Returns (base epochs adopted, emitted).
+pub fn Session.adopt_pending_rekeys(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let advanced = 0u64
+    let step = 0u64
+    while step < EpochCatchUpLimit {
+        step += 1u64
+        let (_n, evs) = s.adopt_channel_rekeys(mut pool, relays.clone(), config.clone(), author_key.clone(), now, timeout_ms)
+        for ev in evs.clone() {
+            emitted.push(ev.clone())
+        }
+        let (adopted, evs2) = s.adopt_base_rekey(mut c, mut pool, relays.clone(), config.clone(), author_key.clone(), now, timeout_ms)
+        for ev in evs2.clone() {
+            emitted.push(ev.clone())
+        }
+        if !adopted {
+            return (advanced, emitted)
+        }
+        advanced += 1u64
+    }
+    (advanced, emitted)
+}
+
+/// Runs the pending-rekey walk at most once per catch-up
+/// interval; failures surface as an epoch-catchup error
+/// event instead of failing the caller's flow (Go:
+/// catchUpRekeys). Frontends and the Run driver call this
+/// before subscribing or syncing; Blood's sync signatures
+/// carry no signer, so the composition stays explicit.
+pub fn Session.catch_up_rekeys(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, author_key: nostr.SecretKey, timeout_ms: u64, now: concord.wire.Millis) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    if s.rekeys_checked_at.v != 0i64 && now.v - s.rekeys_checked_at.v < RekeyCatchUpIntervalMs {
+        return (0u64, emitted)
+    }
+    s.rekeys_checked_at = now
+    let (advanced, evs) = s.adopt_pending_rekeys(mut c, mut pool, s.relays.clone(), config.clone(), author_key.clone(), now, timeout_ms)
+    for ev in evs.clone() {
+        emitted.push(ev.clone())
+    }
+    if advanced > 0u64 {
+        // The adoption reset the fold; the caller refills it
+        // (sync, or the Run driver's state sync) before use.
+        s.rekeys_adopted = true
+    }
+    (advanced, emitted)
+}
+
+/// Whether a catch-up advanced the epoch since the last
+/// take, clearing the flag (Go: takeRekeyAdoption).
+pub fn Session.take_rekey_adoption(mut s: Session) -> bool {
+    let adopted = s.rekeys_adopted
+    s.rekeys_adopted = false
+    adopted
+}
+
+/// Retires this account's pre-sever public links for the
+/// community (Go: RetireLinksOnSever's pure half): revocation
+/// events are built at each link's own coordinate and the
+/// entries drop from the list, so no old mint data survives
+/// to be refreshed into the new epoch.
+pub fn retire_links_on_sever(list: concord.invite.InviteList, community_id: [u8; 32], new_epoch: u64, at: concord.wire.Millis) -> (concord.invite.InviteList, Vec<nostr.Event>) needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let updated = list.clone()
+    let retired = concord.invite.links_to_retire_on_sever(list.clone(), community_id, new_epoch)
+    let events: Vec<nostr.Event> = []
+    for entry in retired.clone() {
+        events.push(concord.invite.revocation_event(entry.signer_sk.clone(), nostr.Timestamp { secs: at.v / 1000i64 })?)
+        updated.revoke(entry.token, community_id)
+        let kept: Vec<concord.invite.InviteEntry> = []
+        for e in updated.entries.clone() {
+            if e.token != entry.token {
+                kept.push(e.clone())
+            }
+        }
+        updated.entries = kept
+    }
+    (updated, events)
+}
+
+/// The sever duty after an adoption or a local refounding
+/// (Go: Session.retireLinksOnSever): tombstone pre-sever
+/// links to the relays, persist the trimmed Invite List, and
+/// extend the Registry chain captured before the fold reset
+/// (a compaction carries the chain into the new epoch
+/// unchanged, so restarting at version 1 would fork it).
+/// Discover unlisting stays with the discover-publish slice.
+pub fn Session.retire_links_on_sever(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, new_epoch: u64, reg_version: u64, reg_prev: Option<[u8; 32]>, had_reg: bool, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
+        _ => .None,
+    }
+    let list = match list_opt {
+        .Some(l) => l,
+        .None => {
+            emitted.push(error_event(s.community_id, "sever-list".clone(), "load invite list failed".clone()))
+            return emitted
+        }
+    }
+    let built: Option<(concord.invite.InviteList, Vec<nostr.Event>)> = try { .Some(retire_links_on_sever(list.clone(), s.community_id, new_epoch, now)?) } catch {
+        _ => .None,
+    }
+    let (updated, revocations) = match built {
+        .Some(b) => b,
+        .None => {
+            emitted.push(error_event(s.community_id, "sever-list".clone(), "retire links failed".clone()))
+            return emitted
+        }
+    }
+    for ev in revocations.clone() {
+        if !publish_to_relays(mut pool, s.relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+            emitted.push(error_event(s.community_id, "sever-link".clone(), "publish revocation failed".clone()))
+        }
+    }
+    let signer = signer_copy_of(author_key.clone())
+    let saved: bool = try { c.save_invite_list(mut pool, config.clone(), s.account, updated.clone(), signer, now, timeout_ms)?; true } catch {
+        _ => false,
+    }
+    if !saved {
+        emitted.push(error_event(s.community_id, "sever-list".clone(), "save invite list failed".clone()))
+        return emitted
+    }
+    if !had_reg {
+        return emitted
+    }
+    // The Registry is the community's public/private source
+    // of truth; extending it without the retired signers is
+    // what makes the retirement stick.
+    let links: Vec<nostr.PubKey> = []
+    for entry in updated.entries.clone() {
+        if entry.community_id == s.community_id {
+            links.push(entry.signer_sk.public_key())
+        }
+    }
+    let vac = control_vac(s.clone())
+    let ts = nostr.Timestamp { secs: now.v / 1000i64 }
+    let published: bool = try {
+        let rumor = concord.community.registry_rumor(s.community_id, s.account, reg_version + 1u64, reg_prev.clone(), links.clone(), vac.clone(), ts)?
+        let (_wrap, evs) = s.publish_control(mut pool, s.relays.clone(), config.clone(), rumor, author_key.clone(), timeout_ms, false)?
+        for ev in evs.clone() {
+            emitted.push(ev.clone())
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if !published {
+        emitted.push(error_event(s.community_id, "sever-registry".clone(), "publish registry failed".clone()))
+    }
+    emitted
+}
+
+/// Performs a whole-community rekey from this session (Go:
+/// Session.Refound, CORD-06 §3): rolls the community_root and
+/// control_root to the next epoch, delivers the new material
+/// to every survivor, compacts the Control Plane into the new
+/// epoch, rotates every held private channel key, and seeds
+/// the new Guestbook. Only a split, staff-held access may
+/// refound. On success the session adopts the new epoch
+/// locally; the compacted Control Plane and Guestbook
+/// snapshot refill the reset fold. The staged publication
+/// drives the community layer's batches directly (base ->
+/// compaction -> channels -> snapshots) because the publish
+/// callback cannot capture the pool; a snapshot-stage failure
+/// is non-gating, as in Go.
+pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: RefoundOptions, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Access, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if s.access.legacy {
+        fail .NotStaff
+    }
+    match s.access.control_root.clone() {
+        .Some(_) => {}
+        .None => fail .NotStaff,
+    }
+    if s.closed {
+        fail Error.Closed
+    }
+    let to = concord.community.roll_access(s.access.clone())?
+    let heads = s.control_heads()?
+    let members0: Vec<nostr.PubKey> = match opts.members.clone() {
+        .Some(m) => m,
+        .None => s.members(),
+    }
+    let members = rk_exclude(members0, opts.removed.clone())
+    if !rk_contains(members.clone(), s.account) {
+        members.push(s.account)
+    }
+    let staff: Vec<nostr.PubKey> = match opts.staff.clone() {
+        .Some(st) => st,
+        .None => staff_of(s.clone(), members.clone()),
+    }
+    let vac = control_vac(s.clone())
+    let channels: Vec<concord.community.ChannelRekey> = []
+    let updates: Vec<concord.community.Channel> = []
+    for ch in s.channels.clone() {
+        if !ch.private {
+            continue
+        }
+        let old_key: [u8; 32] = match ch.key.clone() {
+            .Some(k) => k,
+            .None => continue,
+        }
+        let new_key = concord.community.new_channel_key()?
+        // A private channel's key is its read capability, so a
+        // refounding hands the next key only to survivors who
+        // may view the channel (forced-private rules); legacy
+        // epochs follow the survivor set.
+        let recipients: Vec<nostr.PubKey> = if s.state.roster.roles_v2_active() {
+            channel_viewers(s.clone(), members.clone(), ch.id)
+        } else {
+            members.clone()
+        }
+        channels.push(concord.community.ChannelRekey {
+            id: ch.id,
+            epoch: ch.epoch,
+            prev_key: old_key,
+            new_key: new_key,
+            members: recipients,
+        })
+        let updated = ch.clone()
+        updated.key = .Some(new_key)
+        updated.epoch = ch.epoch + 1u64
+        updates.push(updated.clone())
+    }
+    let snapshot_sk = nostr.SecretKey.generate()?
+    let snapshot_bytes: [u8] = snapshot_sk.bytes()
+    let snapshot_id: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        snapshot_id[i] = snapshot_bytes[i]
+        i += 1u64
+    }
+    let publication = concord.community.Refounding {
+        from: s.access.clone(),
+        to: to.clone(),
+        refounder: author_key.clone(),
+        roster: s.state.roster.clone(),
+        members: members.clone(),
+        staff: staff.clone(),
+        channels: channels.clone(),
+        heads: heads.clone(),
+        guestbook: .Some(s.state.guest.clone()),
+        removed: opts.removed.clone(),
+        snapshot_id: snapshot_id,
+        vac: vac.clone(),
+        sever: opts.sever,
+        at: opts.at,
+        chunk_size: opts.chunk_size,
+    }.build()?
+    let emitted: Vec<ClientEvent> = []
+    let snapshot_failed = false
+    let stage = 0u64
+    while stage < 4u64 {
+        let stage_events = publication.batches[stage].clone()
+        for ev in stage_events.clone() {
+            if !publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+                if stage == 3u64 {
+                    snapshot_failed = true
+                    break
+                }
+                fail .PublishFailed
+            }
+        }
+        if snapshot_failed {
+            break
+        }
+        stage += 1u64
+    }
+    if snapshot_failed {
+        emitted.push(error_event(s.community_id, "refounding snapshot".clone(), "snapshot publish failed".clone()))
+    }
+    // Snapshot the Registry head before the fold resets: a
+    // severing rotation must extend that chain (CORD-05 §5).
+    let (reg_version, reg_prev, had_reg) = invite_registry_head(s.clone())
+    s.adopt_access(to.clone(), updates.clone(), opts.at)?
+    s.epoch_at = opts.at
+    emitted.push(.Refounded(RefoundedEvent {
+        community: s.community_id,
+        epoch: to.root_epoch,
+        removed: opts.removed.clone(),
+        sever: opts.sever,
+    }))
+    if opts.sever {
+        // The refounder is a link creator too: retire its own
+        // pre-sever links, never refreshing them (CORD-06 §3).
+        let retired = s.retire_links_on_sever(mut c, mut pool, config.clone(), to.root_epoch, reg_version, reg_prev, had_reg, author_key.clone(), opts.at, timeout_ms)
+        for ev in retired.clone() {
+            emitted.push(ev.clone())
+        }
+    }
+    (to, emitted)
+}

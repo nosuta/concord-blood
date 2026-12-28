@@ -145,6 +145,6 @@ plain channels/categories, sealed channels, Roles v2
 activation, pins, DM core, direct invites, invite links and
 media upload, paged sync/run pump, leave tombstones, key backfills
 and held-post rejudgement, retained chatPast scopes,
-expired/trim maintenance); Run loop driver remains.
+expired/trim maintenance, client rekey); Run loop driver remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).
