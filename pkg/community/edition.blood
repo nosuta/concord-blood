@@ -59,6 +59,7 @@ pub enum Error {
     ControlWrap,
     ChannelBinding,
     GuestbookSnapshot,
+    Delivery,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

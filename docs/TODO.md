@@ -203,6 +203,9 @@ are this repo's gate (see AGENTS.md).
       GuestbookSnapshot.Build landed too (chunked snapshot wraps
       on the new epoch's guestbook plane with exclusion lists
       and strict input validation).
+      Key deliveries landed too (`delivery.blood`: access /
+      history / writer-secret deliveries over the rekey blob
+      layer, with cert-carrying writer deliveries).
       Remaining:
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors

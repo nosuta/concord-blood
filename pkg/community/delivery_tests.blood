@@ -1,0 +1,108 @@
+// Ported from ../concord-go/pkg/community/delivery_test.go.
+namespace concord.community
+
+priv fn delivery_ts() -> nostr.Timestamp {
+    nostr.Timestamp { secs: 1700000000i64 }
+}
+
+test "channel access delivery" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let rotator = fold_key(1u8)
+        let recipient = fold_key(2u8)
+        let recipient_pub = recipient.public_key()
+        let channel_id = fold_id(0x77u8)
+        let key = fold_id(0x42u8)
+        let epoch: u64 = 3u64
+        let cid = fold_id(0x99u8)
+
+        let rumor = channel_delivery_rumor(rotator, channel_id, epoch, key, recipient_pub, delivery_ts())?
+        let (header, blobs) = parse_delivery_rumor(rumor.clone())?
+        assert header.form == DeliveryAccess
+        assert header.scope_id == channel_id
+        assert header.epoch == epoch
+        assert blobs.len() == 1u64
+        let got = open_channel_delivery(rumor.clone(), recipient, channel_id, epoch, cid)?
+        assert got == key
+        let key_slice: [u8] = key
+        let id_slice: [u8] = channel_id
+        let derived = concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(epoch))?
+        assert channel_key_matches(got, channel_id, epoch, derived.public_key)
+        let rejected_other: bool = try { open_channel_delivery(rumor.clone(), fold_key(5u8), channel_id, epoch, cid)?; false } catch { _ => true }
+        assert rejected_other
+        // A delivery carrying rotation tags is malformed.
+        let bad = rumor.clone()
+        bad.tags.items.push(nostr.Tag { items: ["prevepoch".clone(), "2".clone()] })
+        bad.id = bad.get_id()
+        let rejected_rotation: bool = try { parse_delivery_rumor(bad)?; false } catch { Error.Delivery => true, _ => ? }
+        assert rejected_rotation
+    }
+}
+
+test "channel creation delivery key form" {
+    // A born-private Channel's key at epoch 1 must derive to its
+    // group address; the sealed first edition uses the same key.
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let channel_id = fold_id(0x77u8)
+        let key = fold_id(0x42u8)
+        let epoch: u64 = 1u64
+        let key_slice: [u8] = key
+        let id_slice: [u8] = channel_id
+        let derived = concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(epoch))?
+        let plain = blank_sealed_plain("staff")
+        let sealed_text = encode_sealed_channel(plain, derived.conv_key, epoch, false)?
+        let outer = match parse_sealed_channel(sealed_text) {
+            .Some(s) => s,
+            .None => fail Error.SealedChannel,
+        }
+        let opened = open_sealed_channel(outer, derived.conv_key, .None)?
+        assert opened.name == "staff"
+    }
+}
+
+test "history delivery" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let rotator = fold_key(1u8)
+        let recipient = fold_key(2u8)
+        let recipient_pub = recipient.public_key()
+        let channel_id = fold_id(0x77u8)
+        let past_key = fold_id(0x24u8)
+        let past_epoch: u64 = 2u64
+        let cid = fold_id(0x99u8)
+
+        let rumor = history_delivery_rumor(rotator, channel_id, past_epoch, past_key, recipient_pub, delivery_ts())?
+        let (epoch, address, conv) = open_history_delivery(rumor.clone(), recipient, channel_id, cid)?
+        assert epoch == past_epoch
+        let key_slice: [u8] = past_key
+        let id_slice: [u8] = channel_id
+        let derived = concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(past_epoch))?
+        assert address == derived.public_key
+        assert conv == derived.conv_key
+        // A different channel's history scope must not open this delivery.
+        let rejected_scope: bool = try { open_history_delivery(rumor.clone(), fold_key(2u8), fold_id(0x78u8), cid)?; false } catch { Error.Delivery => true, _ => ? }
+        assert rejected_scope
+    }
+}
+
+test "writer delivery with certificate" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let cid = fold_id(0x99u8)
+        let ch_id = fold_id(0x02u8)
+        let epoch: u64 = 1u64
+        let recipient = fold_key(7u8)
+        let recipient_pub = recipient.public_key()
+        let rotator = fold_key(1u8)
+        let rotator_pub = rotator.public_key()
+        let (secret, certifier, writer_address) = mint_writer(ch_id, epoch)?
+        let certifier_pub = certifier.public_key()
+        let sig = writer_cert_signature(certifier, cid, ch_id, epoch, recipient_pub)?
+        let rumor = writer_delivery_rumor(rotator, ch_id, epoch, secret, recipient_pub, sig.clone(), delivery_ts())?
+        let (got_epoch, got_secret, got_sig) = open_writer_delivery(rumor.clone(), recipient, ch_id, cid)?
+        assert got_epoch == epoch
+        assert got_secret == secret
+        assert got_sig == sig
+        assert verify_writer_cert(cid, ch_id, epoch, certifier_pub, recipient_pub, got_sig)
+        let derived = channel_writer_keys(got_secret, Channel { id: ch_id, private: false, key: .None, epoch: 0u64 }, epoch)?
+        assert derived.address == writer_address
+        assert rumor.pubkey == rotator_pub
+    }
+}

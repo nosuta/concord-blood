@@ -1,0 +1,287 @@
+// Key deliveries. Ported from
+// ../concord-go/pkg/community/delivery.go.
+//
+// A delivery is a kind-3303 rumor carrying one recipient's blob
+// (a Channel key, a past epoch's read scope, or a writer secret
+// with its certificate) on the Channel's access plane. Unlike a
+// rotation it carries no prevepoch/prevcommit/chunk tags and
+// advances no epoch (CORD-06 §1). Blob wrap/open ride
+// concord.rekey; Go's Keyer injection becomes a SecretKey here
+// (wrapped into a nostr.KeySigner at the call).
+namespace concord.community
+
+/// CORD-06 §1's form for a Channel key handed to a member who
+/// became entitled to read it (Go: DeliveryAccess).
+pub const DeliveryAccess: str = "access"
+
+/// CORD-06 §1's form for read-only earlier-epoch Chat scopes
+/// handed to a member who holds READ_MESSAGE_HISTORY (CORD-03 §5)
+/// (Go: DeliveryHistory).
+pub const DeliveryHistory: str = "history"
+
+/// The parsed envelope of a kind 3303 delivery (Go:
+/// DeliveryHeader). `channel` is retained for parity; the parser
+/// never sets it.
+@derive(Eq)
+pub struct DeliveryHeader {
+    pub scope_id: [u8; 32],
+    pub epoch: u64,
+    pub form: str,
+    pub channel: Option<[u8; 32]>,
+}
+
+/// Validates a delivery rumor. Unlike a rotation it must NOT
+/// carry prevepoch, prevcommit or chunk (CORD-06 §1)
+/// (Go: ParseDeliveryRumor).
+pub fn parse_delivery_rumor(rumor: nostr.Event) -> (DeliveryHeader, Vec<concord.rekey.WrappedBlob>) fails { Error } {
+    if rumor.kind != concord.rekey.KindRekey || !rumor.check_id() {
+        fail .Delivery
+    }
+    let header = DeliveryHeader { scope_id: [0u8; 32], epoch: 0u64, form: "".clone(), channel: .None }
+    let seen_scope = false
+    let seen_newepoch = false
+    let seen_form = false
+    let seen: Vec<str> = []
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() < 2u64 { fail .Delivery }
+        let name = tag.items[0u64].clone()
+        let dup = false
+        for seen_name in seen.clone() {
+            if seen_name == name { dup = true }
+        }
+        if dup { fail .Delivery }
+        seen.push(name.clone())
+        if name == "scope" {
+            let .Some(id) = decode_v2_hex32(tag.items[1u64].clone()) else { fail .Delivery }
+            header.scope_id = id
+            seen_scope = true
+        } else if name == "newepoch" {
+            let parsed: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => {
+                    if n == 0u64 { fail .Delivery }
+                    header.epoch = n
+                }
+                .None => fail .Delivery,
+            }
+            seen_newepoch = true
+        } else if name == "delivery" {
+            header.form = tag.items[1u64].clone()
+            seen_form = true
+        } else if name == "prevepoch" || name == "prevcommit" || name == "chunk" {
+            fail .Delivery // a delivery is never a rotation
+        }
+    }
+    if !seen_scope || !seen_newepoch || !seen_form || header.form.len() == 0u64 {
+        fail .Delivery
+    }
+    let blobs: Vec<concord.rekey.WrappedBlob> = try { concord.rekey.parse_wrapped_blobs(rumor.content.clone())? } catch {
+        _ => fail .Delivery,
+    }
+    if blobs.len() == 0u64 {
+        fail .Delivery
+    }
+    (header, blobs)
+}
+
+priv fn signer_copy(secret: nostr.SecretKey) -> nostr.KeySigner {
+    nostr.KeySigner.new(move nostr.SecretKey.from_slice(secret.bytes()) ?? nostr.SecretKey.zero())
+}
+
+priv fn be64_vec(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let shift = 56i64
+    while shift >= 0i64 {
+        out.push(((v >> shift.to_u64()) & 0xffu64).to_u8())
+        shift -= 8i64
+    }
+    out
+}
+
+/// Opens the 72-byte Channel form addressed to holder, checks
+/// scope/epoch against the rumor, and returns the key (the caller
+/// verifies it derives to the Channel's group address via
+/// channel_key_matches) (CORD-03 §5, CORD-06 §1)
+/// (Go: OpenChannelDelivery).
+pub fn open_channel_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, community_id: [u8; 32]) -> [u8; 32] needs { nostr.Shim } fails { Error } {
+    let (header, _blobs) = parse_delivery_rumor(rumor.clone())?
+    if header.form != DeliveryAccess || header.scope_id != channel_id || header.epoch != epoch {
+        fail .Delivery
+    }
+    let plain: Vec<u8> = try { concord.rekey.open_blob(rumor.clone(), signer_copy(holder), rumor.pubkey, channel_id, epoch, community_id)? } catch {
+        _ => fail .Delivery,
+    }
+    if plain.len() != concord.rekey.BlobChannelSize {
+        fail .Delivery
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { key[i] = plain[40u64 + i] }
+    key
+}
+
+/// Reports whether key is the Channel's group key at epoch for
+/// the expected address (CORD-03 §1) (Go: ChannelKeyMatches).
+pub fn channel_key_matches(key: [u8; 32], channel_id: [u8; 32], epoch: u64, expected: nostr.PubKey) -> bool needs { nostr.Shim } {
+    let key_slice: [u8] = key
+    let id_slice: [u8] = channel_id
+    let derived: Option<concord.ckdf.GroupKey> = try { .Some(concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(epoch))?) } catch {
+        _ => .None,
+    }
+    match derived {
+        .Some(k) => k.public_key == expected,
+        .None => false,
+    }
+}
+
+/// Builds a delivery rumor carrying one member's 72-byte Channel
+/// blob. The caller seals and publishes it on the Channel's
+/// access plane (CORD-03 §5) (Go: ChannelDeliveryRumor).
+pub fn channel_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, channel_key: [u8; 32], recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let plain: Vec<u8> = []
+    for c in channel_id { plain.push(c) }
+    for c in be64_vec(epoch) { plain.push(c) }
+    for c in channel_key { plain.push(c) }
+    let rotator_pub = rotator.public_key()
+    let blob = concord.rekey.wrap_blob(plain, nostr.KeySigner.new(move rotator), recipient)?
+    let content = concord.rekey.marshal_wrapped_blobs([blob])
+    let rumor = nostr.Event.new()
+    rumor.kind = concord.rekey.KindRekey
+    rumor.pubkey = rotator_pub
+    rumor.created_at = created_at
+    rumor.content = content
+    rumor.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["scope".clone(), hex32(channel_id)] },
+        nostr.Tag { items: ["newepoch".clone(), concord.wire.tag_number(epoch)] },
+        nostr.Tag { items: ["delivery".clone(), DeliveryAccess.clone()] },
+    ] }
+    rumor.id = rumor.get_id()
+    rumor
+}
+
+/// Builds a delivery carrying one past epoch's Chat address and
+/// conversation key — never the secret, so the recipient can
+/// decrypt that epoch's history but cannot sign into it
+/// (Go: HistoryDeliveryRumor).
+pub fn history_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], past_epoch: u64, past_key: [u8; 32], recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let key_slice: [u8] = past_key
+    let id_slice: [u8] = channel_id
+    let derived = concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(past_epoch))?
+    let scope = history_scope(channel_id)
+    let plain: Vec<u8> = []
+    for c in scope { plain.push(c) }
+    for c in be64_vec(past_epoch) { plain.push(c) }
+    for c in derived.public_key.bytes { plain.push(c) }
+    for c in derived.conv_key { plain.push(c) }
+    let rotator_pub = rotator.public_key()
+    let blob = concord.rekey.wrap_blob(plain, nostr.KeySigner.new(move rotator), recipient)?
+    let content = concord.rekey.marshal_wrapped_blobs([blob])
+    let rumor = nostr.Event.new()
+    rumor.kind = concord.rekey.KindRekey
+    rumor.pubkey = rotator_pub
+    rumor.created_at = created_at
+    rumor.content = content
+    rumor.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["scope".clone(), hex32(scope)] },
+        nostr.Tag { items: ["newepoch".clone(), concord.wire.tag_number(past_epoch)] },
+        nostr.Tag { items: ["delivery".clone(), DeliveryHistory.clone()] },
+    ] }
+    rumor.id = rumor.get_id()
+    rumor
+}
+
+/// Opens a read-only history blob addressed to holder. The scope
+/// must be the Channel's history scope; a plain base-rotation blob
+/// at the same width is not accepted as history (CORD-03 §5)
+/// (Go: OpenHistoryDelivery).
+pub fn open_history_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], community_id: [u8; 32]) -> (u64, nostr.PubKey, [u8; 32]) needs { nostr.Shim } fails { Error } {
+    let (header, _blobs) = parse_delivery_rumor(rumor.clone())?
+    if header.form != DeliveryHistory {
+        fail .Delivery
+    }
+    let scope = history_scope(channel_id)
+    if header.scope_id != scope {
+        fail .Delivery
+    }
+    let plain: Vec<u8> = try { concord.rekey.open_blob(rumor.clone(), signer_copy(holder), rumor.pubkey, scope, header.epoch, community_id)? } catch {
+        _ => fail .Delivery,
+    }
+    if plain.len() != concord.rekey.BlobBaseMemberSize {
+        fail .Delivery
+    }
+    let address: [u8; 32] = [0u8; 32]
+    let conv: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { address[i] = plain[40u64 + i] }
+    for i in 0..32u64 { conv[i] = plain[72u64 + i] }
+    (header.epoch, nostr.PubKey { bytes: address }, conv)
+}
+
+/// Delivers a writer secret and that recipient's BIP-340
+/// certificate on the Channel's access plane (CORD-03 §1). The
+/// 72-byte blob's scope is the writer scope, so it can never be
+/// mistaken for a read key (Go: WriterDeliveryRumor).
+pub fn writer_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, writer_secret: [u8; 32], recipient: nostr.PubKey, cert_sig: Vec<u8>, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let scope = writer_scope(channel_id)
+    let plain: Vec<u8> = []
+    for c in scope { plain.push(c) }
+    for c in be64_vec(epoch) { plain.push(c) }
+    for c in writer_secret { plain.push(c) }
+    let rotator_pub = rotator.public_key()
+    let blob = concord.rekey.wrap_blob(plain, nostr.KeySigner.new(move rotator), recipient)?
+    let content = concord.rekey.marshal_wrapped_blobs([blob])
+    let rumor = nostr.Event.new()
+    rumor.kind = concord.rekey.KindRekey
+    rumor.pubkey = rotator_pub
+    rumor.created_at = created_at
+    rumor.content = content
+    rumor.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["scope".clone(), hex32(scope)] },
+        nostr.Tag { items: ["newepoch".clone(), concord.wire.tag_number(epoch)] },
+        nostr.Tag { items: ["delivery".clone(), DeliveryAccess.clone()] },
+        nostr.Tag { items: ["cert".clone(), recipient.hex(), std.enc.hex_str(cert_sig)] },
+    ] }
+    rumor.id = rumor.get_id()
+    rumor
+}
+
+/// Opens a writer-secret delivery addressed to holder and returns
+/// its epoch, secret and certificate signature. The caller
+/// verifies the certificate against the folded ledger's certifier
+/// (Go: OpenWriterDelivery).
+pub fn open_writer_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], community_id: [u8; 32]) -> (u64, [u8; 32], Vec<u8>) needs { nostr.Shim } fails { Error } {
+    let (header, _blobs) = parse_delivery_rumor(rumor.clone())?
+    if header.form != DeliveryAccess {
+        fail .Delivery
+    }
+    let scope = writer_scope(channel_id)
+    if header.scope_id != scope {
+        fail .Delivery
+    }
+    let plain: Vec<u8> = try { concord.rekey.open_blob(rumor.clone(), signer_copy(holder), rumor.pubkey, scope, header.epoch, community_id)? } catch {
+        _ => fail .Delivery,
+    }
+    if plain.len() != concord.rekey.BlobChannelSize {
+        fail .Delivery
+    }
+    let secret: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { secret[i] = plain[40u64 + i] }
+    let holder_pub = holder.public_key()
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() == 3u64 && tag.items[0u64] == "cert" && tag.items[1u64] == holder_pub.hex() {
+            let sig: Option<Vec<u8>> = try { .Some(nostr.hex_decode(tag.items[2u64].clone())?) } catch {
+                _ => .None,
+            }
+            match sig {
+                .Some(bytes) => {
+                    if bytes.len() != 64u64 {
+                        fail .Delivery
+                    }
+                    return (header.epoch, secret, bytes)
+                }
+                .None => fail .Delivery,
+            }
+        }
+    }
+    fail .Delivery // a certificate-less delivery served nobody
+}

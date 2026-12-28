@@ -174,3 +174,66 @@ test "writer post stands" {
         assert !st.writer_post_stands(ch_id, channel_pk, writer_address, msg.clone(), 2000i64)
     }
 }
+
+test "writer fork switch rejudges post" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = v2_test_state()?
+        let cid = access.identity.id
+        let owner_pub = owner.public_key()
+        let every_content = Everyone { permissions: EveryoneDefaultPerms, legacy: [] }.encode()
+        let (every_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_locator(cid), 1u64, .None, every_content, .None)?
+        st.apply_edition(every_ed.rumor.clone())?
+
+        let ch_id = fold_id(0x02u8)
+        let channel_pk = fold_key(0x77u8).public_key()
+        let (_secret, certifier, writer_addr) = mint_writer(ch_id, 1u64)?
+        let certifier_pub = certifier.public_key()
+        let base_entry = writer_entry_at(1000i64, 1u64, writer_addr, owner_pub, certifier)
+        let base = WritersLedger { channel: ch_id, ledger: [base_entry], retired: [] }.encode()
+        let eid = writers_locator(cid, ch_id)
+        let rumor = edition_rumor_marked(owner_pub, VskWriters, eid, 1u64, .None, bytes_of(base), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(rumor)?
+        let prev = head_hash(st.clone(), eid)
+        let post = nostr.Event.new()
+        post.kind = nostr.KindSimpleGroupChatMessage
+        post.pubkey = fold_key(7u8).public_key()
+
+        let opened_content = {
+            let with_extra: Vec<LedgerEntry> = []
+            for entry in st.writers.clone() {
+                if entry.channel == ch_id {
+                    for existing in entry.ledger.ledger.clone() {
+                        with_extra.push(existing.clone())
+                    }
+                }
+            }
+            with_extra.push(LedgerEntry { kind: "open".clone(), at: 1100i64, epoch: 0u64, writer: [0u8; 32], by: [0u8; 32], certifier: .None, stop: [0u8; 32], from: 0i64, raw: "".clone() })
+            WritersLedger { channel: ch_id, ledger: with_extra, retired: [] }.encode()
+        }
+        let stopped_content = {
+            let with_extra: Vec<LedgerEntry> = []
+            for entry in st.writers.clone() {
+                if entry.channel == ch_id {
+                    for existing in entry.ledger.ledger.clone() {
+                        with_extra.push(existing.clone())
+                    }
+                }
+            }
+            with_extra.push(LedgerEntry { kind: "stop".clone(), at: 1500i64, epoch: 0u64, writer: [0u8; 32], by: [0u8; 32], certifier: .None, stop: fold_id(0x55u8), from: 0i64, raw: "".clone() })
+            WritersLedger { channel: ch_id, ledger: with_extra, retired: [] }.encode()
+        }
+        let opened_rumor = edition_rumor_marked(owner_pub, VskWriters, eid, 2u64, .Some(prev), bytes_of(opened_content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000001i64 })?
+        let stopped_rumor = edition_rumor_marked(owner_pub, VskWriters, eid, 2u64, .Some(prev), bytes_of(stopped_content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000001i64 })?
+        assert !st.writer_post_stands(ch_id, channel_pk, channel_pk, post.clone(), 1200i64)
+
+        let opened_is_loser = id_less(opened_rumor.id.bytes, stopped_rumor.id.bytes)
+        let loser = if opened_is_loser { opened_rumor.clone() } else { stopped_rumor.clone() }
+        let winner = if opened_is_loser { stopped_rumor.clone() } else { opened_rumor.clone() }
+        st.apply_edition(loser.clone())?
+        let after_loser = st.writer_post_stands(ch_id, channel_pk, channel_pk, post.clone(), 1200i64)
+        assert after_loser == opened_is_loser
+        st.apply_edition(winner.clone())?
+        let want_stand = !opened_is_loser
+        assert st.writer_post_stands(ch_id, channel_pk, channel_pk, post.clone(), 1200i64) == want_stand
+    }
+}
