@@ -27,7 +27,9 @@ pub fn fold_snapshot_key(account: nostr.PubKey, community_id: [u8; 32]) -> str {
 priv fn fold_state_scopes(scopes: Vec<PlaneScope>) -> Vec<PlaneScope> {
     let out: Vec<PlaneScope> = []
     for sc in scopes.clone() {
-        if sc.plane != concord.community.PlaneChat {
+        // Chat planes are history; the rekey watches are
+        // adopted separately (Go: foldStateScopes).
+        if sc.plane != concord.community.PlaneChat && sc.plane != PlaneBaseRekey && sc.plane != PlaneChannelRekey {
             out.push(sc.clone())
         }
     }

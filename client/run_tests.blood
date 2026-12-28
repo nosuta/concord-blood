@@ -32,12 +32,17 @@ test "run scopes cover control guestbook and channels" {
         let access = concord.community.new_access(owner_pub)?
         let s = run_session(owner_pub, access.clone())?
         let scopes = s.scopes()?
-        // Control + Guestbook + Dissolved + one chat scope per channel.
-        assert scopes.len() == 5u64
+        // Control + Guestbook + Dissolved + per channel (chat +
+        // access, plus the private channel's rekey watch) + the
+        // base rekey watch.
+        assert scopes.len() == 9u64
         let controls = 0u64
         let guests = 0u64
         let chats = 0u64
         let dissolved = 0u64
+        let accesses = 0u64
+        let channel_rekeys = 0u64
+        let base_rekeys = 0u64
         for sc in scopes.clone() {
             assert sc.address != nostr.ZeroPK
             if sc.plane == concord.community.PlaneControl {
@@ -49,12 +54,39 @@ test "run scopes cover control guestbook and channels" {
                 assert sc.has_channel
             } else if sc.plane == PlaneDissolved {
                 dissolved += 1u64
+            } else if sc.plane == PlaneAccess {
+                accesses += 1u64
+                assert sc.has_channel
+            } else if sc.plane == PlaneChannelRekey {
+                channel_rekeys += 1u64
+                assert sc.has_channel
+            } else if sc.plane == PlaneBaseRekey {
+                base_rekeys += 1u64
+                assert !sc.has_channel
             }
         }
         assert controls == 1u64
         assert guests == 1u64
         assert chats == 2u64
         assert dissolved == 1u64
+        assert accesses == 2u64
+        assert channel_rekeys == 1u64
+        assert base_rekeys == 1u64
+        // Watch addresses derive from the next-epoch read views.
+        let base_keys = concord.rekey.base_rekey_read_view(access.community_root, s.community_id, access.root_epoch + 1u64)?
+        let want_channel_keys = concord.rekey.channel_rekey_read_view(access.community_root, [9u8; 32], 1u64)?
+        let base_found = false
+        let channel_found = false
+        for sc in scopes.clone() {
+            if sc.plane == PlaneBaseRekey && sc.address == base_keys.public_key {
+                base_found = true
+            }
+            if sc.plane == PlaneChannelRekey && sc.address == want_channel_keys.public_key && sc.channel_id == [9u8; 32] {
+                channel_found = true
+            }
+        }
+        assert base_found
+        assert channel_found
     }
 }
 
@@ -65,14 +97,15 @@ test "run subscribe poll unsubscribe with no relays" {
             let owner_pub = owner.public_key()
             let access = concord.community.new_access(owner_pub)?
             let s = run_session(owner_pub, access.clone())?
+            let c = new_client(default_config())?
             let config = run_config()
             let pool = nostr.transport.Pool.new()
             let serials: Vec<i64> = try { s.run_subscribe(mut pool, [], config.clone())? } catch {
                 _ => []
             }
-            assert serials.len() == 5u64
-            assert s.subscriptions.len() == 5u64
-            let emitted = s.run_poll(mut pool, 0u64, concord.wire.Millis { v: 1000000i64 })
+            assert serials.len() == 9u64
+            assert s.subscriptions.len() == 9u64
+            let emitted = s.run_poll(mut c, mut pool, [], config.clone(), 0u64, concord.wire.Millis { v: 1000000i64 }, owner.clone())
             assert emitted.len() == 0u64
             s.run_unsubscribe(mut pool)
             assert s.subscriptions.len() == 0u64

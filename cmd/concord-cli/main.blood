@@ -846,7 +846,7 @@ priv fn cli_cmd_listen(mut c: concord.client.Client, mut pool: nostr.transport.P
     }
     let i = 0u64
     while i < std.u64.MAX {
-        let evs = s.run_once(mut pool, g.relays.clone(), cli_ws_config(), 1000u64, cli_now())
+        let evs = s.run_once(mut c, mut pool, g.relays.clone(), cli_ws_config(), 1000u64, cli_now(), author_key.clone())
         for ev in evs.clone() {
             cli_print_event(ev.clone())
         }

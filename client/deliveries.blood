@@ -1,0 +1,205 @@
+// Received Channel key deliveries: adopting a Channel key,
+// a read-only history scope, or a writer secret delivered on
+// the Channel access plane (CORD-03 §5, CORD-03 §1). Ported
+// from ../concord-go/client/session.go
+// (ApplyChannelDelivery, ApplyHistoryDelivery,
+// ApplyWriterDelivery, applyAccessDeliveryOpened).
+//
+// Blood adaptation: Go's authorKeyer (the registry signer for
+// the account) becomes the explicit author_key parameter,
+// whose secret also decrypts the delivery blob. Failures Go
+// returns as errors surface as error events (the live route's
+// emitError sites); an unparseable rumor is silently dropped,
+// exactly as Go's router drops it.
+namespace concord.client
+
+/// Adopts a delivered Channel key (Go:
+/// Session.ApplyChannelDelivery). The member must know the
+/// Channel and hold VIEW_CHANNEL there; the key must derive
+/// the Chat Plane address its epoch names. A delivery for an
+/// older epoch than the held Channel key is a no-op.
+pub fn Session.apply_channel_delivery(mut s: Session, rumor: nostr.Event, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let header: Option<concord.community.DeliveryHeader> = try { let (h, _b) = concord.community.parse_delivery_rumor(rumor.clone())?; .Some(h) } catch {
+        _ => .None,
+    }
+    let header = match header {
+        .Some(h) => h,
+        .None => return emitted,
+    }
+    if header.form != concord.community.DeliveryAccess {
+        return [error_event(s.community_id, "channel-delivery".clone(), "delivery form mismatch".clone())]
+    }
+    let known = false
+    for ch in s.channels.clone() {
+        if ch.id == header.scope_id {
+            known = true
+        }
+    }
+    if !known || !s.state.can_in_channel(s.account, header.scope_id, concord.community.PermViewChannel) {
+        return [error_event(s.community_id, "channel-delivery".clone(), "unknown or unentitled channel".clone())]
+    }
+    let key: Option<[u8; 32]> = try { .Some(concord.community.open_channel_delivery(rumor.clone(), author_key.clone(), header.scope_id, header.epoch, s.community_id)?) } catch {
+        _ => .None,
+    }
+    let key = match key {
+        .Some(k) => k,
+        .None => return [error_event(s.community_id, "channel-delivery".clone(), "open delivery failed".clone())],
+    }
+    let candidate = concord.community.Channel {
+        id: header.scope_id,
+        private: true,
+        key: .Some(key),
+        epoch: header.epoch,
+    }
+    let keys: Option<concord.community.PlaneKeys> = try { .Some(concord.community.chat_keys(s.access.clone(), candidate.clone())?) } catch {
+        _ => .None,
+    }
+    let keys = match keys {
+        .Some(k) => k,
+        .None => return [error_event(s.community_id, "channel-delivery".clone(), "derive chat plane failed".clone())],
+    }
+    if !concord.community.channel_key_matches(key, header.scope_id, header.epoch, keys.address) {
+        return [error_event(s.community_id, "channel-delivery".clone(), "key does not match epoch address".clone())]
+    }
+    let idx: Option<u64> = .None
+    let i = 0u64
+    while i < s.channels.len() {
+        if s.channels[i].id == header.scope_id {
+            idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let idx = match idx {
+        .Some(k) => k,
+        .None => return emitted,
+    }
+    if s.channels[idx].epoch > header.epoch {
+        // A newer key already adopted.
+        return emitted
+    }
+    s.channels[idx].private = true
+    s.channels[idx].key = .Some(key)
+    s.channels[idx].epoch = header.epoch
+    let sealed_ok: bool = try { s.state.open_sealed_channel(header.scope_id, key)?; true } catch {
+        _ => false,
+    }
+    if !sealed_ok {
+        emitted.push(error_event(s.community_id, "channel-seal".clone(), "open sealed channel failed".clone()))
+    }
+    let persisted: bool = try { persist_session(s.clone())?; true } catch {
+        _ => false,
+    }
+    if !persisted {
+        emitted.push(error_event(s.community_id, "channel-delivery".clone(), "persist session failed".clone()))
+    }
+    emitted
+}
+
+/// Adopts a read-only history delivery for a past epoch (Go:
+/// Session.ApplyHistoryDelivery). The member must hold
+/// READ_MESSAGE_HISTORY; the delivery grants decryption of
+/// old wraps, never the secret to sign into the old plane.
+pub fn Session.apply_history_delivery(mut s: Session, rumor: nostr.Event, channel_id: [u8; 32], author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let known = false
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            known = true
+        }
+    }
+    if !known || !s.state.can_in_channel(s.account, channel_id, concord.community.PermReadMessageHist) {
+        return [error_event(s.community_id, "history-delivery".clone(), "unknown or unentitled channel".clone())]
+    }
+    let opened: Option<(u64, nostr.PubKey, [u8; 32])> = try { .Some(concord.community.open_history_delivery(rumor.clone(), author_key.clone(), channel_id, s.community_id)?) } catch {
+        _ => .None,
+    }
+    let (_epoch, address, conv) = match opened {
+        .Some(v) => v,
+        .None => return [error_event(s.community_id, "history-delivery".clone(), "open delivery failed".clone())],
+    }
+    s.remember_chat_scope(channel_id, address, conv)
+    let persisted: bool = try { persist_chat_past(s.clone())?; true } catch {
+        _ => false,
+    }
+    if !persisted {
+        emitted.push(error_event(s.community_id, "history-delivery".clone(), "persist chat past failed".clone()))
+    }
+    emitted
+}
+
+/// Adopts a writer secret and this account's certificate for
+/// a restricted Channel epoch (Go:
+/// Session.ApplyWriterDelivery). The certificate is checked
+/// against the folded ledger's certifier before anything is
+/// stored.
+pub fn Session.apply_writer_delivery(mut s: Session, rumor: nostr.Event, channel_id: [u8; 32], author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let opened: Option<(u64, [u8; 32], Vec<u8>)> = try { .Some(concord.community.open_writer_delivery(rumor.clone(), author_key.clone(), channel_id, s.community_id)?) } catch {
+        _ => .None,
+    }
+    let (epoch, secret, sig) = match opened {
+        .Some(v) => v,
+        .None => return [error_event(s.community_id, "writer-delivery".clone(), "open delivery failed".clone())],
+    }
+    let certifier: Option<[u8; 32]> = .None
+    for entry in s.state.writers.clone() {
+        if entry.channel == channel_id {
+            for le in entry.ledger.ledger.clone() {
+                if le.kind == "writer" && le.epoch == epoch {
+                    certifier = le.certifier.clone()
+                }
+            }
+        }
+    }
+    let certifier = match certifier {
+        .Some(c) => c,
+        .None => return [error_event(s.community_id, "writer-delivery".clone(), "no certifier for epoch".clone())],
+    }
+    let certifier_pk = nostr.PubKey { bytes: certifier }
+    if !concord.community.verify_writer_cert(s.community_id, channel_id, epoch, certifier_pk, s.account, sig.clone()) {
+        return [error_event(s.community_id, "writer-delivery".clone(), "certificate does not verify".clone())]
+    }
+    let replaced = false
+    let i = 0u64
+    while i < s.writer_keys.len() {
+        if s.writer_keys[i].channel == channel_id && s.writer_keys[i].epoch == epoch {
+            s.writer_keys[i].secret = secret
+            s.writer_keys[i].cert = sig.clone()
+            replaced = true
+        }
+        i += 1u64
+    }
+    if !replaced {
+        s.writer_keys.push(WriterKeyEntry {
+            channel: channel_id,
+            epoch: epoch,
+            secret: secret,
+            cert: sig.clone(),
+        })
+    }
+    emitted
+}
+
+/// Routes one opened access-plane wrap to its delivery form
+/// (Go: Session.applyAccessDeliveryOpened). An unparseable
+/// rumor drops silently; a form/scope mismatch drops too.
+pub fn Session.apply_access_delivery_opened(mut s: Session, channel_id: [u8; 32], opened: concord.stream.Opened, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
+    let header: Option<concord.community.DeliveryHeader> = try { let (h, _b) = concord.community.parse_delivery_rumor(opened.rumor.clone())?; .Some(h) } catch {
+        _ => .None,
+    }
+    let header = match header {
+        .Some(h) => h,
+        .None => return [],
+    }
+    if header.form == concord.community.DeliveryAccess && header.scope_id == channel_id {
+        return s.apply_channel_delivery(opened.rumor.clone(), author_key.clone())
+    }
+    if header.form == concord.community.DeliveryAccess && header.scope_id == concord.community.writer_scope(channel_id) {
+        return s.apply_writer_delivery(opened.rumor.clone(), channel_id, author_key.clone())
+    }
+    if header.form == concord.community.DeliveryHistory && header.scope_id == concord.community.history_scope(channel_id) {
+        return s.apply_history_delivery(opened.rumor.clone(), channel_id, author_key.clone())
+    }
+    []
+}

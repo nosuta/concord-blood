@@ -1,0 +1,256 @@
+// Received delivery adoption tests: Channel key, history
+// scope, and writer secret deliveries wrapped on the access
+// plane, plus an env-gated live channel-rekey route through
+// the Run pump. Adapted from Go's delivery adoption vectors.
+namespace concord.client
+
+priv fn dv_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn dv_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn dv_session(owner_pub: nostr.PubKey, access: concord.community.Access, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+/// Wraps a delivery rumor on the Channel access plane and
+/// opens it with the read view, as the live pump would.
+priv fn dv_opened(access: concord.community.Access, ch: concord.community.Channel, rumor: nostr.Event, signer_key: nostr.SecretKey) -> concord.stream.Opened needs { nostr.Shim, std.sys.Random } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let keys = concord.community.channel_access_keys(access.clone(), ch.clone())?
+    let set = keys.key_set()?
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+    let copy = nostr.SecretKey.from_slice(signer_key.bytes()) ?? nostr.SecretKey.zero()
+    let signer = nostr.KeySigner.new(move copy)
+    let wrap = concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+    concord.stream.open_event(wrap, keys.read_view(), concord.stream.Counters.new())?
+}
+
+test "channel delivery adopts key" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = dv_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [9u8; 32]
+            let s = dv_session(owner_pub, access.clone(), cid)?
+            let new_key: [u8; 32] = [0x77u8; 32]
+            let rotator_copy = nostr.SecretKey.from_slice(owner.bytes()) ?? nostr.SecretKey.zero()
+            let rumor = concord.community.channel_delivery_rumor(move rotator_copy, cid, 1u64, new_key, owner_pub, nostr.Timestamp { secs: 1000i64 })?
+            let ch = concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 }
+            let opened = dv_opened(access.clone(), ch.clone(), rumor.clone(), owner.clone())?
+            let evs = s.apply_access_delivery_opened(cid, opened, owner.clone())
+            assert evs.len() == 0u64
+            let adopted = false
+            for entry in s.channels.clone() {
+                if entry.id == cid {
+                    adopted = entry.private && entry.epoch == 1u64 && entry.key == .Some(new_key)
+                }
+            }
+            assert adopted
+            // The session persisted (channels blob written).
+            let blob: Option<Vec<u8>> = concord.store.Store.blob(channels_key(s.community_id, owner_pub))?
+            match blob {
+                .Some(_) => {}
+                .None => { assert false },
+            }
+            // An older-epoch delivery afterwards is a no-op.
+            let old_copy = nostr.SecretKey.from_slice(owner.bytes()) ?? nostr.SecretKey.zero()
+            let old_rumor = concord.community.channel_delivery_rumor(move old_copy, cid, 0u64, [0x55u8; 32], owner_pub, nostr.Timestamp { secs: 1001i64 })?
+            let opened_old = dv_opened(access.clone(), ch.clone(), old_rumor.clone(), owner.clone())?
+            let evs2 = s.apply_access_delivery_opened(cid, opened_old, owner.clone())
+            assert evs2.len() == 0u64
+            let still = false
+            for entry in s.channels.clone() {
+                if entry.id == cid {
+                    still = entry.epoch == 1u64 && entry.key == .Some(new_key)
+                }
+            }
+            assert still
+        }
+    }
+}
+
+test "history delivery remembers chat scope" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = dv_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [9u8; 32]
+            let s = dv_session(owner_pub, access.clone(), cid)?
+            let past_key: [u8; 32] = [0x55u8; 32]
+            let rotator_copy = nostr.SecretKey.from_slice(owner.bytes()) ?? nostr.SecretKey.zero()
+            let rumor = concord.community.history_delivery_rumor(move rotator_copy, cid, 1u64, past_key, owner_pub, nostr.Timestamp { secs: 1000i64 })?
+            let ch = concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 }
+            let opened = dv_opened(access.clone(), ch.clone(), rumor.clone(), owner.clone())?
+            let (hdr, _blobs) = concord.community.parse_delivery_rumor(rumor.clone())?
+            assert hdr.form == concord.community.DeliveryHistory
+            assert hdr.scope_id == concord.community.history_scope(cid)
+            let open_ok: bool = try { concord.community.open_history_delivery(rumor.clone(), owner.clone(), cid, s.community_id)?; true } catch {
+                _ => false,
+            }
+            assert open_ok
+            let evs = s.apply_access_delivery_opened(cid, opened.clone(), owner.clone())
+            assert evs.len() == 0u64
+            let past = s.chat_past_for(cid)
+            assert past.len() == 1u64
+            let (_epoch, want_address, _conv) = concord.community.open_history_delivery(rumor.clone(), owner.clone(), cid, s.community_id)?
+            assert past[0u64].address == want_address
+        }
+    }
+}
+
+test "writer delivery stores verified secret" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = dv_key(1u8)
+            let owner_pub = owner.public_key()
+            let certifier = dv_key(5u8)
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [9u8; 32]
+            let s = dv_session(owner_pub, access.clone(), cid)?
+            s.state.writers.push(concord.community.WritersEntry {
+                channel: cid,
+                ledger: concord.community.WritersLedger {
+                    channel: cid,
+                    ledger: [concord.community.LedgerEntry {
+                        kind: "writer".clone(),
+                        at: 1000i64,
+                        epoch: 1u64,
+                        writer: [7u8; 32],
+                        by: [0u8; 32],
+                        certifier: .Some(certifier.public_key().bytes),
+                        stop: [0u8; 32],
+                        from: 0i64,
+                        raw: "".clone(),
+                    }],
+                    retired: [],
+                },
+            })
+            let sig = concord.community.writer_cert_signature(certifier.clone(), s.community_id, cid, 1u64, owner_pub)?
+            let secret: [u8; 32] = [0x66u8; 32]
+            let rotator_copy = nostr.SecretKey.from_slice(owner.bytes()) ?? nostr.SecretKey.zero()
+            let rumor = concord.community.writer_delivery_rumor(move rotator_copy, cid, 1u64, secret, owner_pub, sig.clone(), nostr.Timestamp { secs: 1000i64 })?
+            let ch = concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 }
+            let opened = dv_opened(access.clone(), ch.clone(), rumor.clone(), owner.clone())?
+            let evs = s.apply_access_delivery_opened(cid, opened.clone(), owner.clone())
+            assert evs.len() == 0u64
+            assert s.writer_keys.len() == 1u64
+            assert s.writer_keys[0u64].secret == secret
+            assert s.writer_keys[0u64].cert == sig
+
+            // A delivery with a forged certificate (signed by
+            // someone else) stores nothing new.
+            let impostor = dv_key(6u8)
+            let bad_sig = concord.community.writer_cert_signature(impostor.clone(), s.community_id, cid, 1u64, owner_pub)?
+            let rotator2 = nostr.SecretKey.from_slice(owner.bytes()) ?? nostr.SecretKey.zero()
+            let bad_rumor = concord.community.writer_delivery_rumor(move rotator2, cid, 1u64, [0x99u8; 32], owner_pub, bad_sig, nostr.Timestamp { secs: 1001i64 })?
+            let opened_bad = dv_opened(access.clone(), ch.clone(), bad_rumor.clone(), owner.clone())?
+            let evs2 = s.apply_access_delivery_opened(cid, opened_bad, owner.clone())
+            assert evs2.len() == 1u64
+            assert s.writer_keys.len() == 1u64
+            assert s.writer_keys[0u64].secret == secret
+        }
+    }
+}
+
+// Live channel rotation (opt-in via BLOOD_LIVE_RELAY): a
+// rotation published by one session is adopted by a second
+// session through its run_poll watch route.
+test "live channel rekey adopts through run poll" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = nostr.SecretKey.generate()?
+            let owner_copy = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [61u8; 32]
+            let at = concord.wire.Millis { v: 1700000000000i64 }
+            let a = dv_session(owner_pub, access.clone(), cid)?
+            a.add_channel(concord.community.Channel { id: cid, private: true, key: .Some([3u8; 32]), epoch: 0u64 })?
+            let b = dv_session(owner_pub, access.clone(), cid)?
+            b.add_channel(concord.community.Channel { id: cid, private: true, key: .Some([3u8; 32]), epoch: 0u64 })?
+            let client_b = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            let new_key: [u8; 32] = [0x42u8; 32]
+            let rotator_copy = nostr.SecretKey.from_slice(owner.bytes()) ?? nostr.SecretKey.zero()
+            let built: Option<Vec<nostr.Event>> = try { .Some(concord.community.build_channel_rekey(move rotator_copy, access.community_root, concord.community.ChannelRekey { id: cid, epoch: 0u64, prev_key: [3u8; 32], new_key: new_key, members: [owner_pub] }, nostr.Timestamp { secs: at.v / 1000i64 }, 0i64, .None)?) } catch {
+                _ => .None,
+            }
+            let published = false
+            match built.clone() {
+                .Some(wraps) => {
+                    if wraps.len() != 0u64 {
+                        published = true
+                        for wrap in wraps.clone() {
+                            if !publish_to_relays(mut pool, [relay.clone()], wrap.clone(), 20000u64, dv_config()) {
+                                published = false
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            // Publish before subscribing: the relay replays
+            // the stored wrap on REQ. (Publishing through the
+            // same pool after subscribing can lose the push to
+            // the publish pump.) The pump polls serials in
+            // order, so keep the per-serial wait small.
+            let subscribed: Option<Vec<i64>> = try { .Some(b.run_subscribe(mut pool, [relay.clone()], dv_config())?) } catch {
+                _ => .None,
+            }
+            let polled: Option<Vec<ClientEvent>> = .Some(b.run_poll(mut client_b, mut pool, [relay.clone()], dv_config(), 2000u64, at, owner_copy.clone()))
+            let epoch_after_poll = 0u64
+            for entry in b.channels.clone() {
+                if entry.id == cid {
+                    epoch_after_poll = entry.epoch
+                }
+            }
+            let (fetch_n, _fetch_evs) = b.adopt_channel_rekeys(mut pool, [relay.clone()], dv_config(), owner_copy.clone(), at, 20000u64)
+            let fetch_advanced: Option<u64> = .Some(fetch_n)
+            pool.close("test")
+            assert epoch_after_poll == 1u64
+            match fetch_advanced {
+                .Some(n) => assert n == 0u64,
+                .None => { assert false },
+            }
+            assert published
+            match subscribed.clone() {
+                .Some(serials) => assert serials.len() != 0u64,
+                .None => { assert false },
+            }
+            match polled.clone() {
+                .Some(_evs) => {}
+                .None => { assert false },
+            }
+            let adopted = false
+            for entry in b.channels.clone() {
+                if entry.id == cid {
+                    adopted = entry.epoch == 1u64
+                }
+            }
+            assert adopted
+            let _ = owner
+            let _ = a
+        }
+    }
+}

@@ -10,9 +10,11 @@
 // will use. Differential sync/cursors (sync.blood), key
 // backfills (backfill.blood), fetch-based rekey adoption
 // (rekey.blood), and the dissolution watch scope have since
-// landed. Still deferred: live rekey/access adoption watch
-// scopes in the subscription set, presence expiry sweeps,
-// and the long-running Run driver (frontends pump run_once
+// landed, as have the live rekey/access adoption watch
+// scopes in the subscription set (deliveries.blood applies
+// received deliveries; run_poll routes watch wraps to
+// adoption). Still deferred: presence expiry sweeps and
+// the long-running Run driver (frontends pump run_once
 // from a scoped task, calling catch_up_rekeys first).
 namespace concord.client
 
@@ -20,6 +22,19 @@ namespace concord.client
 /// planeScope.dissolved flag; the scope's plane field is this
 /// client-internal marker, never a wire value).
 pub const PlaneDissolved: u64 = 3u64
+
+/// Routing value for the next-epoch base-rotation watch
+/// scope (Go: planeScope.rekey; adopted, never folded).
+pub const PlaneBaseRekey: u64 = 4u64
+
+/// Routing value for a private Channel's next-rotation watch
+/// scope (Go: planeScope.channelRekey; adopted, never folded).
+pub const PlaneChannelRekey: u64 = 5u64
+
+/// Routing value for a Channel's key-delivery access scope
+/// (Go: planeScope.access; deliveries are adopted as keys,
+/// never folded as messages).
+pub const PlaneAccess: u64 = 6u64
 
 /// One stream plane address and its read keys (Go: planeScope,
 /// live subset).
@@ -122,9 +137,10 @@ priv fn writer_scopes(s: Session, channel_id: [u8; 32], primary: PlaneScope) -> 
 
 /// Every plane scope this session reads live: control (when
 /// the address is non-zero), guestbook, the dissolution watch
-/// scope, and per known channel its chat scope plus writer
-/// scopes (Go: Session.scopes, minus the live rekey/access
-/// adoption watch scopes).
+/// scope, per known channel its chat scope, writer scopes,
+/// access-delivery scope, and next-rotation watch scope,
+/// and finally the next-epoch base-rotation watch (Go:
+/// Session.scopes).
 pub fn Session.scopes(s: Session) -> Vec<PlaneScope> needs { nostr.Shim } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let out: Vec<PlaneScope> = []
     let ctrl = concord.community.control_keys(s.access.clone())?
@@ -166,6 +182,71 @@ pub fn Session.scopes(s: Session) -> Vec<PlaneScope> needs { nostr.Shim } fails 
             }
             .None => {}
         }
+        // Every member can derive a Channel's access plane
+        // from the root; deliveries waiting there adopt as
+        // keys, never as messages (Go: scopes).
+        let access_keys: Option<concord.community.PlaneKeys> = try { .Some(concord.community.channel_access_keys(s.access.clone(), ch.clone())?) } catch {
+            _ => .None,
+        }
+        match access_keys {
+            .Some(keys) => {
+                out.push(PlaneScope {
+                    plane: PlaneAccess,
+                    channel_id: ch.id,
+                    has_channel: true,
+                    address: keys.address,
+                    keys: keys.read_view(),
+                    alt_keys: [],
+                })
+            }
+            .None => {}
+        }
+        // Watch the Channel's next rotation: a rotation that
+        // arrives live after the base wrap must still adopt.
+        // Channel rekeys seal under the prior root once a base
+        // rotation has landed (Go: scopes).
+        match ch.key.clone() {
+            .Some(_) => {
+                if ch.private {
+                    let rekey_keys: Option<concord.stream.KeySet> = try { .Some(concord.rekey.channel_rekey_read_view(channel_rekey_root(s.clone()), ch.id, ch.epoch + 1u64)?) } catch {
+                        _ => .None,
+                    }
+                    match rekey_keys {
+                        .Some(keys) => {
+                            out.push(PlaneScope {
+                                plane: PlaneChannelRekey,
+                                channel_id: ch.id,
+                                has_channel: true,
+                                address: keys.public_key,
+                                keys: keys.clone(),
+                                alt_keys: [],
+                            })
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    // The next epoch's base-rotation address: a member
+    // watches it for the refounding that advances the
+    // Community (Go: scopes).
+    let base_keys: Option<concord.stream.KeySet> = try { .Some(concord.rekey.base_rekey_read_view(s.access.community_root, s.community_id, s.access.root_epoch + 1u64)?) } catch {
+        _ => .None,
+    }
+    match base_keys {
+        .Some(keys) => {
+            out.push(PlaneScope {
+                plane: PlaneBaseRekey,
+                channel_id: [0u8; 32],
+                has_channel: false,
+                address: keys.public_key,
+                keys: keys.clone(),
+                alt_keys: [],
+            })
+        }
+        .None => {}
     }
     out
 }
@@ -253,12 +334,14 @@ priv fn persist_opened(s: Session, scope: PlaneScope, opened: concord.stream.Ope
 
 /// One pump pass over every live subscription: polls the
 /// pool, opens wraps with the scope keys (alt keys on
-/// failure), persists wrap (and chat rumors), folds through
-/// apply_opened, and returns the events to publish. Pool
-/// failures fold to empty polls; unopenable wraps drop
-/// silently, matching the live path's tolerance (Go: Run's
-/// pump loop).
-pub fn Session.run_poll(mut s: Session, mut pool: nostr.transport.Pool, timeout_ms: u64, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, concord.store.Store } {
+/// failure), persists them, folds through apply_opened,
+/// and routes watch-scope wraps to adoption (Go: Run's pump
+/// loop + applyOpenedLive). Base/channel rekey and access
+/// delivery routing needs the account signer and the client
+/// (Go reads them off the client; Blood params them).
+/// Fold-plane failures fold to empty polls; unopenable wraps
+/// drop silently, matching the live path's tolerance.
+pub fn Session.run_poll(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
     let counters = concord.stream.Counters.new()
     for sub in s.subscriptions.clone() {
@@ -268,18 +351,53 @@ pub fn Session.run_poll(mut s: Session, mut pool: nostr.transport.Pool, timeout_
         for out in outs.clone() {
             match out {
                 .Event { pool_serial, relay_url, event } => {
-                    let _ = pool_serial
                     let _ = relay_url
-                    match try_open_scope(sub.scope.clone(), event.clone(), counters) {
+                    // Polling one serial pumps the shared relay
+                    // connections, so outs arrive tagged with
+                    // the subscription they belong to: route by
+                    // the tag, never by the serial being polled
+                    // (Go: the pump's per-subscription loops).
+                    let target_serial = match pool_serial {
+                        .Some(sid) => sid,
+                        .None => continue,
+                    }
+                    let target_scope: Option<PlaneScope> = .None
+                    for candidate in s.subscriptions.clone() {
+                        if candidate.serial == target_serial {
+                            target_scope = .Some(candidate.scope.clone())
+                        }
+                    }
+                    let scope = match target_scope.clone() {
+                        .Some(sc) => sc,
+                        .None => continue,
+                    }
+                    match try_open_scope(scope.clone(), event.clone(), counters) {
                         .Some(opened) => {
-                            if !persist_opened(s.clone(), sub.scope.clone(), opened.clone()) {
-                                emitted.push(error_event(s.community_id, "store".clone(), "persist opened wrap failed".clone()))
-                            }
-                            let folded: Vec<ClientEvent> = try { s.apply_opened(sub.scope.plane, sub.scope.channel_id, opened.clone(), now)? } catch {
-                                _ => [error_event(s.community_id, "apply".clone(), "apply opened failed".clone())]
-                            }
-                            for ev in folded.clone() {
-                                emitted.push(ev.clone())
+                            if scope.plane == PlaneBaseRekey {
+                                let routed = live_base_rekey(mut s, mut c, mut pool, relays.clone(), config.clone(), opened.clone(), author_key.clone(), now, timeout_ms)
+                                for ev in routed.clone() {
+                                    emitted.push(ev.clone())
+                                }
+                            } else if scope.plane == PlaneChannelRekey {
+                                let routed = live_channel_rekey(mut s, mut pool, relays.clone(), config.clone(), scope.channel_id, author_key.clone(), now, timeout_ms)
+                                for ev in routed.clone() {
+                                    emitted.push(ev.clone())
+                                }
+                            } else if scope.plane == PlaneAccess {
+                                let routed = s.apply_access_delivery_opened(scope.channel_id, opened.clone(), author_key.clone())
+                                for ev in routed.clone() {
+                                    emitted.push(ev.clone())
+                                }
+                            } else {
+                                if !persist_opened(s.clone(), scope.clone(), opened.clone()) {
+                                    emitted.push(error_event(s.community_id, "store".clone(), "persist opened wrap failed".clone()))
+                                }
+                                let folded: Vec<ClientEvent> = try { s.apply_opened(scope.plane, scope.channel_id, opened.clone(), now)? } catch {
+                                    _ => [error_event(s.community_id, "apply".clone(), "apply opened failed".clone())]
+                                }
+                                for ev in folded.clone() {
+                                    emitted.push(ev.clone())
+                                }
                             }
                         }
                         .None => {}
@@ -288,6 +406,77 @@ pub fn Session.run_poll(mut s: Session, mut pool: nostr.transport.Pool, timeout_
                 _ => {}
             }
         }
+    }
+    emitted
+}
+
+/// Live base rotation route (Go: applyOpenedLive's rekey
+/// arm): when the wrap names the next base epoch, adopt
+/// every held channel's pending rotation first — it seals
+/// under the prior root, unreadable the moment the base
+/// rotation lands — then adopt the base rotation itself.
+priv fn live_base_rekey(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opened: concord.stream.Opened, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let next_base = s.access.root_epoch + 1u64
+    let header: Option<concord.rekey.RekeyHeader> = try { let (h, _b) = concord.rekey.parse_rekey_rumor(opened.rumor.clone())?; .Some(h) } catch {
+        _ => .None,
+    }
+    match header.clone() {
+        .Some(h) => {
+            if h.scope_id == concord.rekey.BaseScopeID && h.new_epoch == next_base {
+                let (_advanced, evs) = s.adopt_channel_rekeys(mut pool, relays.clone(), config.clone(), author_key.clone(), now, timeout_ms)
+                for ev in evs.clone() {
+                    emitted.push(ev.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    let adopted: Option<(bool, Vec<ClientEvent>)> = try { .Some(s.adopt_base_rekey_opened(mut c, mut pool, config.clone(), opened.clone(), author_key.clone(), now, timeout_ms)?) } catch {
+        _ => .None,
+    }
+    match adopted {
+        .Some((adopted_flag, evs)) => {
+            let _ = adopted_flag
+            for ev in evs.clone() {
+                emitted.push(ev.clone())
+            }
+        }
+        .None => emitted.push(error_event(s.community_id, "rekey".clone(), "live base rekey adoption failed".clone())),
+    }
+    emitted
+}
+
+/// Live channel rotation route (Go: applyOpenedLive's
+/// channelRekey arm): a wrap on the next-epoch stream
+/// triggers the held private Channel's adoption fetch.
+priv fn live_channel_rekey(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let held: Option<concord.community.Channel> = .None
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            held = .Some(ch.clone())
+        }
+    }
+    let ch = match held.clone() {
+        .Some(c2) => c2,
+        .None => return emitted,
+    }
+    match ch.key.clone() {
+        .Some(_) => {}
+        .None => return emitted,
+    }
+    if !ch.private {
+        return emitted
+    }
+    let root = channel_rekey_root(s.clone())
+    let (ok, evs, failed) = adopt_one_channel_rekey(mut s, mut pool, relays.clone(), config.clone(), ch.clone(), root, author_key.clone(), now, timeout_ms)
+    let _ = ok
+    for ev in evs.clone() {
+        emitted.push(ev.clone())
+    }
+    if failed {
+        emitted.push(error_event(s.community_id, "channel-rekey".clone(), "live channel rekey adoption failed".clone()))
     }
     emitted
 }

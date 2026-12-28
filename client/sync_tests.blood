@@ -134,8 +134,9 @@ test "run once subscribes and polls empty" {
             let owner_pub = owner.public_key()
             let access = concord.community.new_access(owner_pub)?
             let s = syn_session(access.clone(), owner_pub, [7u8; 32])?
+            let c = new_client(default_config())?
             let pool = nostr.transport.Pool.new()
-            let emitted = s.run_once(mut pool, [], syn_config(), 0u64, concord.wire.Millis { v: 1000000i64 })
+            let emitted = s.run_once(mut c, mut pool, [], syn_config(), 0u64, concord.wire.Millis { v: 1000000i64 }, owner.clone())
             assert emitted.len() == 0u64
             assert s.subscriptions.len() != 0u64
             pool.close("test")

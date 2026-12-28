@@ -180,6 +180,21 @@ pub struct Session {
     /// True while a held post is re-applied quietly (Go:
     /// Session.quietHeld).
     pub quiet_held: bool,
+    /// Adopted writer secrets with this account's certificates,
+    /// per restricted Channel epoch (Go: Session.writerSecrets/
+    /// writerCerts; in-memory only, restored by delivery replay
+    /// on open — the writers-send path consumes them later).
+    pub writer_keys: Vec<WriterKeyEntry>,
+}
+
+/// One adopted writer secret and certificate (Go: the
+/// writerSecrets/writerCerts map pair).
+@derive(Eq)
+pub struct WriterKeyEntry {
+    pub channel: [u8; 32],
+    pub epoch: u64,
+    pub secret: [u8; 32],
+    pub cert: Vec<u8>,
 }
 
 /// Creates a session over fresh folded state (Go: newSession;
@@ -226,6 +241,7 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         loaded: false,
         fold_snapshot_saved: false,
         fold_snapshot_digest: "".clone(),
+        writer_keys: [],
     }
 }
 
@@ -846,6 +862,12 @@ priv fn observe_author(mut s: Session, pk: nostr.PubKey, at: concord.wire.Millis
 pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], opened: concord.stream.Opened, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } fails { Error } {
     if s.closed {
         fail .Closed
+    }
+    // Watch scopes (base/channel rekey, access deliveries) are
+    // adopted by the live route, never folded here (Go:
+    // applyOpenedLive routing; Load skips them in its fold).
+    if plane == PlaneBaseRekey || plane == PlaneChannelRekey || plane == PlaneAccess {
+        return []
     }
     // Skip wraps already opened and folded into state.
     if session_is_folded(s.clone(), opened.wrap.id) {

@@ -349,6 +349,17 @@ are this repo's gate (see AGENTS.md).
       the live inbox subscription loop rides the frontend Run
       task). pkg/join gained an inline-predicate view variant
       so client closures can capture session state.
+      Live rekey watch scopes landed too (`client/run.blood`
+      scopes + pump routing, `client/deliveries.blood`:
+      per-channel access scopes, next-epoch channel-rekey
+      watches sealed under the prior root, and the base-rekey
+      watch join the subscription set; run_poll routes by
+      pool serial tag and adopts channel/base rotations and
+      channel/history/writer deliveries live; sync skips the
+      rotation watches and never folds access deliveries.
+      Writer keys are held in memory for the writers-send
+      slice). run_poll/run_once now take the client and the
+      account signer explicitly.
       History frontier/backfill landed too (`client/historyfrontier.blood`:
       persisted per-channel frontier proofs with covers()
       ordering, BackfillChannelBefore probing every retained

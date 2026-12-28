@@ -219,6 +219,11 @@ priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<
     let total_stored = 0u64
     let max_cursor = nostr.Timestamp { secs: 0i64 }
     for scope in scopes.clone() {
+        // Rotations are adopted, not fetched, stored, or
+        // folded here (Go: sync's plane filter).
+        if scope.plane == PlaneBaseRekey || scope.plane == PlaneChannelRekey {
+            continue
+        }
         let (stored, scope_cursor, cursor_failed) = sync_scope_pages(mut s, mut pool, relays.clone(), config.clone(), scope.clone(), timeout_ms, page_size, stop_on_short)
         total_stored += stored
         if cursor_failed {
@@ -229,9 +234,13 @@ priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<
         }
         // Fold everything stored for this plane (idempotent:
         // already-folded wraps are skipped by apply_opened).
-        let folded = fold_scope_wraps(mut s, scope.clone(), now)
-        for ev in folded.clone() {
-            emitted.push(ev.clone())
+        // Access deliveries are adopted as keys by the live
+        // route / delivery replay, never folded as messages.
+        if scope.plane != PlaneAccess {
+            let folded = fold_scope_wraps(mut s, scope.clone(), now)
+            for ev in folded.clone() {
+                emitted.push(ev.clone())
+            }
         }
     }
     // CORD-08 §3 maintenance (Go: Sync's purge then trim):
@@ -321,7 +330,7 @@ pub fn Session.sync_channel(mut s: Session, mut pool: nostr.transport.Pool, rela
 /// every live subscription once, then release held messages
 /// whose time has arrived (Go: Run's loop body). Frontends
 /// drive this from a scoped task.
-pub fn Session.run_once(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Session.run_once(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
     if s.subscriptions.len() == 0u64 {
         let subscribed: Vec<i64> = try { s.run_subscribe(mut pool, relays.clone(), config.clone())? } catch {
@@ -329,7 +338,7 @@ pub fn Session.run_once(mut s: Session, mut pool: nostr.transport.Pool, relays: 
         }
         let _ = subscribed
     }
-    let polled = s.run_poll(mut pool, timeout_ms, now)
+    let polled = s.run_poll(mut c, mut pool, relays.clone(), config.clone(), timeout_ms, now, author_key.clone())
     for ev in polled.clone() {
         emitted.push(ev.clone())
     }
