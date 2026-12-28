@@ -1,0 +1,198 @@
+// Retained chatPast scope tests: remember dedupe/cap/order,
+// history spanning a channel rekey, published-history planes,
+// and the persist/restore round-trip. Adapted from Go's
+// history_epochs_test.go vectors (TestHistorySpansRekey,
+// TestHistoryReadsPublishedChannelHistory); Blood has no
+// Refound client path yet, so the rotation is driven through
+// add_channel re-registration.
+namespace concord.client
+
+priv fn cp_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn cp_addr(first: u8) -> nostr.PubKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.PubKey { bytes: bytes }
+}
+
+priv fn cp_rumor(sk: nostr.SecretKey, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = nostr.KindSimpleGroupChatMessage
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: [concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 })] }
+    e.id = e.get_id()
+    e
+}
+
+priv fn cp_seed(scope: concord.store.Scope, rumor: nostr.Event) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: rumor.clone() }])?
+    concord.store.Store.put_rumors([concord.store.Rumor { scope: scope.clone(), id: rumor.id, event: rumor.clone() }])?
+}
+
+priv fn cp_session(owner_pub: nostr.PubKey, access: concord.community.Access, ch: concord.community.Channel) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(ch)?
+    s
+}
+
+test "remember_chat_scope dedups caps newest-first and skips zero" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = cp_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let mut_s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        mut_s.remember_chat_scope(cid, nostr.ZeroPK, [9u8; 32])
+        assert mut_s.chat_past_for(cid).len() == 0u64
+        mut_s.remember_chat_scope(cid, cp_addr(1u8), [1u8; 32])
+        mut_s.remember_chat_scope(cid, cp_addr(2u8), [2u8; 32])
+        // A duplicate address is not recorded twice.
+        mut_s.remember_chat_scope(cid, cp_addr(1u8), [8u8; 32])
+        let past = mut_s.chat_past_for(cid)
+        assert past.len() == 2u64
+        assert past[0u64].address == cp_addr(2u8)
+        assert past[1u64].address == cp_addr(1u8)
+        assert past[1u64].conv_key == [1u8; 32]
+        // Other channels keep their own retained scopes.
+        mut_s.remember_chat_scope([8u8; 32], cp_addr(3u8), [3u8; 32])
+        assert mut_s.chat_past_for(cid).len() == 2u64
+        assert mut_s.chat_past_for([8u8; 32]).len() == 1u64
+        // The cap drops the oldest scopes beyond MaxChatPastEpochs.
+        let i = 10u64
+        while i < 28u64 {
+            mut_s.remember_chat_scope(cid, cp_addr(i.to_u8()), [0u8; 32])
+            i += 1u64
+        }
+        let capped = mut_s.chat_past_for(cid)
+        assert capped.len() == MaxChatPastEpochs
+        assert capped[0u64].address == cp_addr(27u8)
+    }
+}
+
+test "history spans a channel rekey remembered by add_channel" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = cp_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let alice = cp_key(3u8)
+            let s = cp_session(owner_pub, access.clone(), concord.community.Channel { id: cid, private: true, key: .Some([3u8; 32]), epoch: 1u64 })?
+            let now = concord.wire.Millis { v: 1500000i64 }
+
+            let old_scope = s.chat_scope(cid)?
+            cp_seed(old_scope.clone(), cp_rumor(alice, "before".clone(), 1000i64))?
+
+            // A CORD-06 channel rekey re-registers the channel
+            // under a new key/epoch; the outgoing scope is kept.
+            s.add_channel(concord.community.Channel { id: cid, private: true, key: .Some([4u8; 32]), epoch: 2u64 })?
+            let past = s.chat_past_for(cid)
+            assert past.len() == 1u64
+            assert past[0u64].address == old_scope.address
+            assert past[0u64].channel_id == cid
+            let new_scope = s.chat_scope(cid)?
+            assert new_scope.address != old_scope.address
+
+            // The same registration again changes no scope.
+            s.add_channel(concord.community.Channel { id: cid, private: true, key: .Some([4u8; 32]), epoch: 2u64 })?
+            assert s.chat_past_for(cid).len() == 1u64
+
+            cp_seed(new_scope, cp_rumor(alice, "after".clone(), 1001i64))?
+            let all = s.history(cid, 0u64, now)?
+            assert all.len() == 2u64
+            assert all[0u64].content == "before"
+            assert all[1u64].content == "after"
+        }
+    }
+}
+
+test "history reads published channel history planes" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = cp_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let alice = cp_key(3u8)
+            let s = cp_session(owner_pub, access.clone(), concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+            let now = concord.wire.Millis { v: 1500000i64 }
+
+            // The Channel publishes an earlier plane (epoch 0 group
+            // secret) in its metadata Extra (CORD-03 §2).
+            let secret: [u8; 32] = [5u8; 32]
+            let extra: Map<str, str> = Map.new()
+            extra.insert("history".clone(), "[[0,\"${persist_hex32(secret)}\"]]".clone())
+            let meta = concord.community.ChannelMetadata {
+                channel_id: cid,
+                name: "general".clone(),
+                private: false,
+                deleted: false,
+                custom: Map.new(),
+                extra: extra,
+                sealed: "".clone(),
+                sealed_epoch: 0u64,
+                sealed_prev: .None,
+                creator: .None,
+                public_until: 0i64,
+            }
+            s.state.channels = [meta.clone()]
+            let planes = concord.community.published_history(meta.clone())
+            assert planes.len() == 1u64
+
+            cp_seed(concord.store.Scope { community: s.community_id, address: planes[0u64].address }, cp_rumor(alice, "before".clone(), 1000i64))?
+            let current = s.chat_scope(cid)?
+            cp_seed(current.clone(), cp_rumor(alice, "after".clone(), 1001i64))?
+
+            let scopes = s.chat_scopes(cid)?
+            assert scopes.len() == 2u64
+            let all = s.history(cid, 0u64, now)?
+            assert all.len() == 2u64
+            assert all[0u64].content == "before"
+            assert all[1u64].content == "after"
+        }
+    }
+}
+
+test "chatPast persists with the session and restores on warm open" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = cp_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let comm_id = access.identity.id
+            let cid: [u8; 32] = [9u8; 32]
+            let s = cp_session(owner_pub, access.clone(), concord.community.Channel { id: cid, private: true, key: .Some([3u8; 32]), epoch: 5u64 })?
+            s.add_channel(concord.community.Channel { id: cid, private: true, key: .Some([6u8; 32]), epoch: 6u64 })?
+            let past_before = s.chat_past_for(cid)
+            assert past_before.len() == 1u64
+            persist_session(s.clone())?
+
+            let loaded = load_chat_past(comm_id, owner_pub)
+            assert loaded.len() == past_before.len()
+            assert loaded[0u64].channel_id == past_before[0u64].channel_id
+            assert loaded[0u64].address == past_before[0u64].address
+            assert loaded[0u64].conv_key == past_before[0u64].conv_key
+
+            // A restart keeps the superseded epoch's scope.
+            let c2 = new_client(default_config())?
+            let _added = c2.add_account(move owner)?
+            let restored = c2.restore(concord.wire.Millis { v: 1000000i64 })?
+            assert restored == 1u64
+            match c2.session_for(owner_pub, comm_id) {
+                .Some(sess) => {
+                    let past = sess.chat_past_for(cid)
+                    assert past.len() == 1u64
+                    assert past[0u64].address == past_before[0u64].address
+                    assert past[0u64].conv_key == past_before[0u64].conv_key
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}

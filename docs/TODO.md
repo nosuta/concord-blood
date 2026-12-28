@@ -275,8 +275,8 @@ are this repo's gate (see AGENTS.md).
       publication, reduction tenures wired into Grant). Leave tombstones landed
       (`client/leave.blood`: local records, open gate, join
       clear, LeaveCommunity/ForgetAccount local halves).
-      Remaining: the Run loop driver (frontend task), key
-      backfills, and chatPast scopes. Held/shown rejudgement landed (`client/heldposts.blood`: writers gate hold, quiet release, shown retraction on stop). Key
+      Remaining: the Run loop driver (frontend task) and key
+      backfills. Held/shown rejudgement landed (`client/heldposts.blood`: writers gate hold, quiet release, shown retraction on stop). Key
       backfill cores landed (`client/backfill.blood`: view
       snapshots on edition/guestbook folds, lost-view rotation
       suggestions, gained-view queue with drain delivery,
@@ -291,12 +291,16 @@ are this repo's gate (see AGENTS.md).
       access/channel/relay/name/order blob formats plus the
       session index), as did warm-open Restore
       (`client/warmopen.blood`: refs walk with skip rules,
-      hint/prior-root patching, ReadyEvent; chatPast scopes and
-      the leave tombstone ride later slices).
+      hint/prior-root patching, ReadyEvent).
       History core landed (`client/history.blood`:
       store-backed History/HistoryBefore/MessageByID/
       LatestMessageAt with expiration and delete filtering;
-      widening windows and retained epoch scopes ride later).
+      widening windows ride later).
+      Retained chatPast scopes landed too
+      (`client/chatpast.blood`: remember on add_channel rekey,
+      newest-first cap 16, persisted blob and warm-open restore,
+      history reads over current + retained + published-history
+      + writer scopes).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so

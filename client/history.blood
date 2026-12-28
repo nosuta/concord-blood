@@ -2,9 +2,10 @@
 // ../concord-go/client/history.go (History, HistoryBefore,
 // MessageByID, LatestMessageAt, historyMessage).
 //
-// Blood adaptation: reads run against the single current chat
-// scope (retained superseded epoch scopes ride the rekey
-// slice) and read every stored wrap in the window in one pass
+// Blood adaptation: reads run against every chat read scope
+// (the current plane plus retained superseded scopes, published
+// history planes, and writer addresses; see chatpast.blood)
+// and read every stored wrap in the window in one pass
 // (Go's widening-window scan is a store-traffic optimization).
 // Opened rows are the store's cached rumors: a wrap with no
 // cached rumor is skipped, exactly as Go drops wraps it cannot
@@ -119,18 +120,25 @@ priv fn history_message(s: Session, channel_id: [u8; 32], rumor: nostr.Event) ->
 }
 
 priv fn history_rows(s: Session, channel_id: [u8; 32], before: HistoryCursor) -> Vec<concord.store.OpenedEvent> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
-    let scope = s.chat_scope(channel_id)?
-    let q = concord.store.Query.new()
-    if !before.is_zero() {
-        // A wrap's created_at mirrors the rumor's second, a
-        // sound lower bound for paging backward (Go).
-        q.until = nostr.Timestamp { secs: before.at.v / 1000i64 }
+    let scopes = s.chat_scopes(channel_id)?
+    let queries: Vec<concord.store.ScopeQuery> = []
+    for scope in scopes.clone() {
+        let q = concord.store.Query.new()
+        if !before.is_zero() {
+            // A wrap's created_at mirrors the rumor's second, a
+            // sound lower bound for paging backward (Go).
+            q.until = nostr.Timestamp { secs: before.at.v / 1000i64 }
+        }
+        queries.push(concord.store.ScopeQuery { scope: scope, query: q })
     }
-    let nested = concord.store.Store.query_scopes([concord.store.ScopeQuery { scope: scope, query: q }])?
-    if nested.len() == 0u64 {
-        return []
+    let nested = concord.store.Store.query_scopes(queries)?
+    let out: Vec<concord.store.OpenedEvent> = []
+    for rows in nested.clone() {
+        for row in rows.clone() {
+            out.push(row.clone())
+        }
     }
-    nested[0u64].clone()
+    out
 }
 
 priv fn collect_deletes(s: Session, rows: Vec<concord.store.OpenedEvent>) -> Vec<DeletedMessage> {

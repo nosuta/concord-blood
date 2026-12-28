@@ -141,6 +141,9 @@ pub struct Session {
     /// Live plane subscriptions and their pool serials (Go:
     /// Session.Run's subscription set).
     pub subscriptions: Vec<RunSubscription>,
+    /// Retained superseded Chat Plane scopes per channel,
+    /// newest first (Go: Session.chatPast).
+    pub chat_past: Vec<ChatPastScope>,
     /// Members who lost view of a private channel at its
     /// current epoch (Go: Session.keyWarnings).
     pub key_warnings: Vec<KeyWarning>,
@@ -191,6 +194,7 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         deleted_messages: [],
         threads: [],
         subscriptions: [],
+        chat_past: [],
         key_warnings: [],
         auto_backfill: [],
         shown_posts: [],
@@ -637,10 +641,12 @@ pub fn Session.channel_name(s: Session, id: [u8; 32]) -> str {
 }
 
 /// Registers or replaces a known channel (Go: Session.AddChannel,
-/// minus the chat-scope cache invalidation and persistence,
-/// which ride their slices). A private channel must carry its
-/// independent key.
-pub fn Session.add_channel(mut s: Session, ch: concord.community.Channel) -> () fails { Error } {
+/// minus the chat-scope cache invalidation and the latest
+/// watermark drop, which ride their slices). A re-registration
+/// carrying a new key/epoch (a CORD-06 channel rekey) remembers
+/// the outgoing Chat Plane scope so its history stays readable.
+/// A private channel must carry its independent key.
+pub fn Session.add_channel(mut s: Session, ch: concord.community.Channel) -> () needs { nostr.Shim } fails { Error } {
     match ch.key.clone() {
         .Some(_) => {}
         .None => {
@@ -659,7 +665,13 @@ pub fn Session.add_channel(mut s: Session, ch: concord.community.Channel) -> () 
         i += 1u64
     }
     match existing {
-        .Some(idx) => s.channels[idx] = ch.clone(),
+        .Some(idx) => {
+            let old = s.channels[idx].clone()
+            if !same_channel(old.clone(), ch.clone()) {
+                s.remember_channel_scope(ch.id, s.access.clone(), old)
+            }
+            s.channels[idx] = ch.clone()
+        }
         .None => s.channels.push(ch.clone()),
     }
     for meta in s.state.channels.clone() {
@@ -684,7 +696,7 @@ pub fn Session.add_channel(mut s: Session, ch: concord.community.Channel) -> () 
 /// channel's definition, so a folded public channel drops any
 /// stale private key (Go: Session.adoptPublicChannels, minus
 /// persistence).
-pub fn Session.adopt_public_channels(mut s: Session) -> () {
+pub fn Session.adopt_public_channels(mut s: Session) -> () needs { nostr.Shim } {
     for meta in s.state.active_channels() {
         if meta.private {
             continue

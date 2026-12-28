@@ -144,6 +144,6 @@ send options, send variants, create/join, manage core and
 plain channels/categories, sealed channels, Roles v2
 activation, pins, DM core, direct invites, invite links and
 media upload, sync/run pump, leave tombstones, key backfills
-and held-post rejudgement); Run loop driver remains.
+and held-post rejudgement, retained chatPast scopes); Run loop driver remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).

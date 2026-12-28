@@ -1,0 +1,151 @@
+// Retained superseded Chat Plane scopes (chatPast) and the full
+// chat read-scope set. Ported from ../concord-go/client/session.go
+// (rememberChatScopeLocked, chatScopeForChannel, chatScopesFor);
+// the blob codecs live in persistence.blood.
+//
+// A CORD-06 rekey/refound moves a channel to a new Chat Plane
+// address; scopes remembered here keep history stored under the
+// old address reachable (newest first, capped at
+// MaxChatPastEpochs per channel). The live plane only ever uses
+// the current scope; retained scopes are read-only history.
+namespace concord.client
+
+/// How many superseded Chat Plane scopes a channel keeps
+/// (Go: maxChatPastEpochs).
+pub const MaxChatPastEpochs: u64 = 16u64
+
+/// One retained superseded Chat Plane read scope (Go:
+/// chatScopeRecord's in-memory form).
+@derive(Eq)
+pub struct ChatPastScope {
+    pub channel_id: [u8; 32],
+    pub address: nostr.PubKey,
+    pub conv_key: [u8; 32],
+}
+
+/// Whether two channel entries describe the same key/epoch, so
+/// no Chat Plane scope changed (Go: sameChannel).
+priv fn same_channel(a: concord.community.Channel, b: concord.community.Channel) -> bool {
+    if a.private != b.private || a.epoch != b.epoch {
+        return false
+    }
+    match a.key.clone() {
+        .Some(ka) => match b.key.clone() {
+            .Some(kb) => ka == kb,
+            .None => false,
+        },
+        .None => match b.key.clone() {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+/// Records a superseded Chat Plane scope so history under it
+/// stays reachable (Go: rememberChatScopeLocked). Deduplicated
+/// by (channel, address), newest first, capped per channel; a
+/// zero address names nothing and is dropped.
+pub fn Session.remember_chat_scope(mut s: Session, channel_id: [u8; 32], address: nostr.PubKey, conv_key: [u8; 32]) -> () {
+    if address == nostr.ZeroPK {
+        return ()
+    }
+    for existing in s.chat_past.clone() {
+        if existing.channel_id == channel_id && existing.address == address {
+            return ()
+        }
+    }
+    let out: Vec<ChatPastScope> = [ChatPastScope { channel_id: channel_id, address: address, conv_key: conv_key }]
+    for existing in s.chat_past.clone() {
+        if existing.channel_id == channel_id && out.len() < MaxChatPastEpochs {
+            out.push(existing.clone())
+        }
+    }
+    for existing in s.chat_past.clone() {
+        if existing.channel_id != channel_id {
+            out.push(existing.clone())
+        }
+    }
+    s.chat_past = out
+}
+
+/// Derives a channel entry's Chat Plane scope under `access`
+/// and remembers it as superseded (Go: chatScopeForChannel +
+/// rememberChatScopeLocked). An underivable entry (a private
+/// channel without its key) remembers nothing.
+pub fn Session.remember_channel_scope(mut s: Session, channel_id: [u8; 32], access: concord.community.Access, ch: concord.community.Channel) -> () needs { nostr.Shim } {
+    let keys: Option<concord.community.PlaneKeys> = try { .Some(concord.community.chat_keys(access.clone(), ch.clone())?) } catch {
+        _ => .None,
+    }
+    match keys {
+        .Some(k) => s.remember_chat_scope(channel_id, k.address, k.conv_key),
+        .None => {}
+    }
+}
+
+/// The channel's retained superseded scopes, newest first.
+pub fn Session.chat_past_for(s: Session, channel_id: [u8; 32]) -> Vec<ChatPastScope> {
+    let out: Vec<ChatPastScope> = []
+    for entry in s.chat_past.clone() {
+        if entry.channel_id == channel_id {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn push_scope_address(addresses: Vec<nostr.PubKey>, address: nostr.PubKey) -> Vec<nostr.PubKey> {
+    if address == nostr.ZeroPK {
+        return addresses.clone()
+    }
+    for existing in addresses.clone() {
+        if existing == address {
+            return addresses.clone()
+        }
+    }
+    let out = addresses.clone()
+    out.push(address)
+    out
+}
+
+/// Every store scope a channel's history reads: the current
+/// Chat Plane, retained superseded scopes (newest first), the
+/// Channel's published history planes (CORD-03 §2), and any
+/// writer addresses of a restricted channel (Go:
+/// Session.chatScopesFor; its altKeys only matter for opening
+/// wraps, while store reads here key on address alone). Fails
+/// UnknownChannel when the session holds no such channel.
+pub fn Session.chat_scopes(s: Session, channel_id: [u8; 32]) -> Vec<concord.store.Scope> needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let current: Option<concord.community.Channel> = .None
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            current = .Some(ch.clone())
+        }
+    }
+    let channel = match current.clone() {
+        .Some(ch) => ch,
+        .None => fail .UnknownChannel,
+    }
+    let addresses: Vec<nostr.PubKey> = []
+    let keys = concord.community.chat_keys(s.access.clone(), channel.clone())?
+    addresses = push_scope_address(addresses, keys.address)
+    for entry in s.chat_past.clone() {
+        if entry.channel_id == channel_id {
+            addresses = push_scope_address(addresses, entry.address)
+        }
+    }
+    for meta in s.state.channels.clone() {
+        if meta.channel_id == channel_id {
+            for plane in concord.community.published_history(meta.clone()) {
+                addresses = push_scope_address(addresses, plane.address)
+            }
+        }
+    }
+    for addr in writer_addresses(s.clone(), channel_id) {
+        addresses = push_scope_address(addresses, addr)
+    }
+    let out: Vec<concord.store.Scope> = []
+    for address in addresses.clone() {
+        out.push(concord.store.Scope { community: s.community_id, address: address })
+    }
+    out
+}

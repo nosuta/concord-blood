@@ -4,14 +4,12 @@
 //
 // Blood adaptation: opening goes through the registry's
 // open_session over the persisted access/channels/relays, then
-// the name/order hints and prior root are patched onto the
-// registered session and the session is re-persisted and
-// announced with a ReadyEvent. Retained superseded chat scopes
-// (chatPast) ride the rekey slice; the local leave tombstone
-// rides the leave slice.
+// the name/order hints, prior root, and retained chatPast
+// scopes are patched onto the registered session and the
+// session is re-persisted and announced with a ReadyEvent.
 namespace concord.client
 
-priv fn warmopen_patch(mut c: Client, account: nostr.PubKey, id: [u8; 32], name: str, order: str, order_at: i64, prior: Option<concord.community.Access>) -> () {
+priv fn warmopen_patch(mut c: Client, account: nostr.PubKey, id: [u8; 32], name: str, order: str, order_at: i64, prior: Option<concord.community.Access>, past: Vec<ChatPastScope>) -> () {
     let idx_found: Option<u64> = .None
     let i = 0u64
     while i < c.sessions.len() {
@@ -32,6 +30,9 @@ priv fn warmopen_patch(mut c: Client, account: nostr.PubKey, id: [u8; 32], name:
             match prior.clone() {
                 .Some(p) => sess.prior_access = .Some(p),
                 .None => {}
+            }
+            if past.len() != 0u64 {
+                sess.chat_past = past.clone()
             }
             c.sessions[idx] = sess
         }
@@ -93,7 +94,10 @@ priv fn restore_ref(mut c: Client, r: SessionRef, now: concord.wire.Millis) -> b
         }
         .None => .None,
     }
-    warmopen_patch(mut c, account, id, name.clone(), order, order_at, prior_ok)
+    // Retained superseded Chat Plane scopes keep pre-rotation
+    // history readable across a restart (CORD-06).
+    let past = load_chat_past(id, account)
+    warmopen_patch(mut c, account, id, name.clone(), order, order_at, prior_ok, past)
     // Re-persist outside any registry lock equivalent: on
     // failure the registration is dropped, as in Go.
     let sess: Session = match c.session_for(account, id) {

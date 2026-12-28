@@ -2,10 +2,10 @@
 // ../concord-go/client/client.go (access persistence section).
 //
 // This slice is the on-disk formats and the blob reads/writes:
-// access JSON, channel records, relays, the community name and
-// rail-order hints, and the session index refs. Warm-open
-// Restore and the retained chatPast scopes ride the next slice
-// (Session has no chatPast field yet). The JSON here is the
+// access JSON, channel records, retained chatPast scopes,
+// relays, the community name and rail-order hints, and the
+// session index refs. Warm-open Restore lives in
+// warmopen.blood. The JSON here is the
 // engine's own blob format, parsed by a small flat-object
 // scanner sized to these shapes (hex ids, urls, names).
 namespace concord.client
@@ -55,7 +55,7 @@ pub fn channels_key(id: [u8; 32], account: nostr.PubKey) -> str {
 }
 
 /// Blob key for retained superseded chat scopes (Go:
-/// chatPastKey; the records ride the rekey slice).
+/// chatPastKey).
 pub fn chat_past_key(id: [u8; 32], account: nostr.PubKey) -> str {
     scoped_key("concord/chat-past/".clone(), id, account)
 }
@@ -576,6 +576,50 @@ pub fn decode_channels(data: Vec<u8>) -> (Vec<concord.community.Channel>, Vec<Ch
     (channels, names)
 }
 
+// ---- chatPast records ----
+
+/// Encodes retained superseded chat scopes to their blob JSON
+/// (Go: persistChatPast's chatScopeRecord marshaling; field
+/// order mirrors the Go struct).
+priv fn encode_chat_past(past: Vec<ChatPastScope>) -> Vec<u8> {
+    let json = "[".clone()
+    let first = true
+    for entry in past.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("{\"channel\":\"${persist_hex32(entry.channel_id)}\",\"address\":\"${entry.address.hex()}\",\"conv_key\":\"${persist_hex32(entry.conv_key)}\"}".clone())
+    }
+    json.push("]".clone())
+    str_to_bytes(json)
+}
+
+/// Decodes chatPast records (Go: loadChatPast's decode half).
+/// Records with unparsable hex fields are skipped.
+priv fn decode_chat_past(data: Vec<u8>) -> Vec<ChatPastScope> needs { nostr.Shim } {
+    let out: Vec<ChatPastScope> = []
+    for fields in parse_object_array(bytes_to_str(data)) {
+        let channel: [u8; 32] = match parse_hex32(jstr(fields.clone(), "channel".clone())) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let address_parsed: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(jstr(fields.clone(), "address".clone()))?) } catch {
+            _ => .None,
+        }
+        let address: nostr.PubKey = match address_parsed {
+            .Some(pk) => pk,
+            .None => continue,
+        }
+        let conv_key: [u8; 32] = match parse_hex32(jstr(fields.clone(), "conv_key".clone())) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        out.push(ChatPastScope { channel_id: channel, address: address, conv_key: conv_key })
+    }
+    out
+}
+
 // ---- store-backed blob wiring ----
 
 priv fn encode_refs(refs: Vec<SessionRef>) -> Vec<u8> {
@@ -726,9 +770,27 @@ pub fn load_channels(id: [u8; 32], account: nostr.PubKey) -> (Vec<concord.commun
     }
 }
 
+/// Persists the session's retained superseded chat scopes
+/// (Go: persistChatPast).
+pub fn persist_chat_past(s: Session) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put_blob(chat_past_key(s.community_id, s.account), encode_chat_past(s.chat_past.clone()))?
+}
+
+/// Restores retained superseded chat scopes; a missing or
+/// corrupt blob reads empty (Go: loadChatPast).
+pub fn load_chat_past(id: [u8; 32], account: nostr.PubKey) -> Vec<ChatPastScope> needs { nostr.Shim, concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(chat_past_key(id, account))? } catch {
+        _ => .None,
+    }
+    match raw {
+        .Some(bytes) => decode_chat_past(bytes),
+        .None => [],
+    }
+}
+
 /// Writes the session's access material (and prior root when
-/// held), channel records, relays, and index entry (Go:
-/// persistSession, minus chatPast).
+/// held), channel records, retained chatPast scopes, relays,
+/// and index entry (Go: persistSession).
 pub fn persist_session(s: Session) -> () needs { concord.store.Store } fails { concord.store.Error } {
     concord.store.Store.put_blob(access_key(s.community_id, s.account), encode_access(s.access.clone()))?
     match s.prior_access.clone() {
@@ -736,6 +798,7 @@ pub fn persist_session(s: Session) -> () needs { concord.store.Store } fails { c
         .None => concord.store.Store.delete_blob(prior_access_key(s.community_id, s.account))?,
     }
     concord.store.Store.put_blob(channels_key(s.community_id, s.account), encode_channels(channel_records(s.clone())))?
+    persist_chat_past(s.clone())?
     persist_relays(s.community_id, s.account, s.relays.clone())?
     let refs = load_refs()?
     let updated = upsert_ref(refs, SessionRef {
