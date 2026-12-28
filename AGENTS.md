@@ -76,7 +76,7 @@ suites define correctness. This repository depends on `../nostr-blood`
 ```sh
 # Scoped per package (this repo's gate):
 blood check concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli
-blood test concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli
+blood test concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli --all-reaching
 # Wasm builds need the wasi environment first:
 source ~/.local/wasi-sdk-env.sh
 ```
@@ -153,6 +153,6 @@ and held-post rejudgement, retained chatPast scopes,
 expired/trim maintenance, client rekey, CLI verification shell
 (remaining commands ported) + cross-impl checks, dissolution
 ingest, genesis, discover, fold snapshot, communitylist sync,
-invite refresh/prune/rotation, kind-0 profiles, join requests, received-invite inbox, history frontier/backfill, live rekey watch scopes, presence reads, call lifecycle, invite list recovery, reference fetches, emoji lists, relay lists, blossom media upload, bunker RPC/registration, mentions inbox, warmup, chat tails, live groups, latest watermarks, leave durability); Run loop driver remains.
+invite refresh/prune/rotation, kind-0 profiles, join requests, received-invite inbox, history frontier/backfill, live rekey watch scopes, presence reads, call lifecycle, invite list recovery, reference fetches, emoji lists, relay lists, blossom media upload, bunker RPC/registration, mentions inbox, warmup, chat tails, live groups, latest watermarks, leave durability, Run driver semantics in run_once/run_start); frontend task composition remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).

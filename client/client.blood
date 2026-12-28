@@ -189,6 +189,14 @@ pub struct Session {
     /// writerCerts; in-memory only, restored by delivery replay
     /// on open — the writers-send path consumes them later).
     pub writer_keys: Vec<WriterKeyEntry>,
+    /// Run-driver resubscribe pacing (Go: Run's retryDelay):
+    /// current backoff in milliseconds, when the next
+    /// subscribe is allowed, when the live set was built,
+    /// and the scope signature it was built from.
+    pub run_retry_delay_ms: i64,
+    pub run_next_retry_at: concord.wire.Millis,
+    pub run_subscribed_at: concord.wire.Millis,
+    pub run_scope_sig: str,
 }
 
 /// One adopted writer secret and certificate (Go: the
@@ -246,6 +254,10 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         fold_snapshot_saved: false,
         fold_snapshot_digest: "".clone(),
         writer_keys: [],
+        run_retry_delay_ms: 1000i64,
+        run_next_retry_at: concord.wire.Millis { v: 0i64 },
+        run_subscribed_at: concord.wire.Millis { v: 0i64 },
+        run_scope_sig: "".clone(),
     }
 }
 

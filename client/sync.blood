@@ -331,21 +331,95 @@ pub fn Session.sync_channel(mut s: Session, mut pool: nostr.transport.Pool, rela
 /// every live subscription once, then release held messages
 /// whose time has arrived (Go: Run's loop body). Frontends
 /// drive this from a scoped task.
+/// One Run pump step with driver semantics (Go: Run's loop
+/// body): rebuild the subscription set at once when the
+/// scope set changed (a channel or relay adopted), poll
+/// one pass, drop subscriptions every relay CLOSED and
+/// gate the next subscribe behind the resubscribe backoff,
+/// and release due held messages. Frontends drive this
+/// from a scoped task; a throttled pass still releases
+/// held messages. Never fails: subscribe/poll failures
+/// fold to empty passes.
 pub fn Session.run_once(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
-    if s.subscriptions.len() == 0u64 {
-        let subscribed: Vec<i64> = try { s.run_subscribe(mut pool, relays.clone(), config.clone())? } catch {
-            _ => []
-        }
-        let _ = subscribed
+    let sig: str = try { run_scope_signature(s.clone())? } catch {
+        _ => "".clone(),
     }
-    let polled = s.run_poll(mut c, mut pool, relays.clone(), config.clone(), timeout_ms, now, author_key.clone())
-    for ev in polled.clone() {
-        emitted.push(ev.clone())
+    let scope_changed = s.subscriptions.len() != 0u64 && sig.len() != 0u64 && sig != s.run_scope_sig
+    if scope_changed {
+        s.run_unsubscribe(mut pool)
+        s.run_scope_sig = "".clone()
+    }
+    if s.subscriptions.len() == 0u64 {
+        let throttled = !scope_changed && s.run_next_retry_at.v > now.v
+        if !throttled {
+            let subscribed: Vec<i64> = try { s.run_subscribe(mut pool, relays.clone(), config.clone())? } catch {
+                _ => []
+            }
+            if subscribed.len() != 0u64 {
+                s.run_scope_sig = sig.clone()
+                s.run_subscribed_at = now
+            }
+        }
+    }
+    if s.subscriptions.len() != 0u64 {
+        let (polled, ended) = run_poll_inner(mut s, mut c, mut pool, relays.clone(), config.clone(), timeout_ms, now, author_key.clone())
+        for ev in polled.clone() {
+            emitted.push(ev.clone())
+        }
+        if ended.len() != 0u64 {
+            let kept: Vec<RunSubscription> = []
+            for sub in s.subscriptions.clone() {
+                let is_ended = false
+                for ended_serial in ended.clone() {
+                    if ended_serial == sub.serial {
+                        is_ended = true
+                    }
+                }
+                if is_ended {
+                    pool.unsubscribe(sub.serial)
+                } else {
+                    kept.push(sub.clone())
+                }
+            }
+            s.subscriptions = kept
+            let lasted = if s.run_subscribed_at.v > 0i64 {
+                now.v - s.run_subscribed_at.v
+            } else {
+                0i64
+            }
+            s.run_retry_delay_ms = next_run_resubscribe_delay(s.run_retry_delay_ms, lasted)
+            s.run_next_retry_at = concord.wire.Millis { v: now.v + s.run_retry_delay_ms }
+            s.run_scope_sig = "".clone()
+        }
     }
     let released = s.release_due_holds(now)
     for ev in released.clone() {
         emitted.push(ev.clone())
     }
+    emitted
+}
+
+/// Cold-start repair before going live (Go: Run's start):
+/// adopt rotations missed while closed, refill the fold
+/// with a state sync when adoption reset it, then adopt
+/// any public channels. Frontends call this once before
+/// their run_once loop.
+pub fn Session.run_start(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let (advanced, evs) = s.catch_up_rekeys(mut c, mut pool, config.clone(), author_key.clone(), timeout_ms, now)
+    for ev in evs.clone() {
+        emitted.push(ev.clone())
+    }
+    let adopted_flag = s.take_rekey_adoption()
+    if advanced > 0u64 || adopted_flag {
+        let synced: bool = try { s.sync_state(mut pool, relays.clone(), config.clone(), timeout_ms, now)?; true } catch {
+            _ => false
+        }
+        if !synced {
+            emitted.push(error_event(s.community_id, "epoch-catchup-sync".clone(), "state refill after rekey adoption failed".clone()))
+        }
+    }
+    s.adopt_public_channels()
     emitted
 }

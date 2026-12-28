@@ -489,7 +489,9 @@ under option (B).
       Test-only gaps where
       the implementation exists: (none known — remaining items
       are the Run driver and transport-backed bunker signing).
-      Ported so far: leave durability matrix (tombstone publish
+      Ported so far: Run driver semantics (run_start catch-up
+      composition, scope-change resubscribe, closed-plane
+      backoff gate in run_once), leave durability matrix (tombstone publish
       on forget too, dead-relay tolerance, remote tombstone
       blocks re-adoption after local wipe, rejoin clears),
       latest-message persisted watermarks,

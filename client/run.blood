@@ -310,6 +310,47 @@ priv fn wrap_filter(address: nostr.PubKey, since: nostr.Timestamp) -> nostr.Filt
     f
 }
 
+/// Resubscribe pacing floor in milliseconds (Go:
+/// runResubscribeMinDelay = 1s).
+pub const RunResubscribeMinDelayMs: i64 = 1000i64
+
+/// Resubscribe pacing ceiling in milliseconds (Go:
+/// runResubscribeMaxDelay = 30s).
+pub const RunResubscribeMaxDelayMs: i64 = 30000i64
+
+/// How long a subscription set must survive to count as
+/// healthy and reset the backoff (Go:
+/// runResubscribeHealthyAfter = 30s), in milliseconds.
+pub const RunResubscribeHealthyAfterMs: i64 = 30000i64
+
+/// The wait before the next resubscribe (Go:
+/// nextRunResubscribeDelay): the floor after a healthy
+/// run, otherwise double up to the ceiling.
+priv fn next_run_resubscribe_delay(delay_ms: i64, lasted_ms: i64) -> i64 {
+    if lasted_ms >= RunResubscribeHealthyAfterMs {
+        return RunResubscribeMinDelayMs
+    }
+    let next = delay_ms * 2i64
+    if next > RunResubscribeMaxDelayMs || next <= 0i64 {
+        return RunResubscribeMaxDelayMs
+    }
+    next
+}
+
+/// A stable signature of the live scope set, so the driver
+/// can tell a rebuild is due when channels or relays are
+/// adopted mid-run (Go: Run's wake channel).
+priv fn run_scope_signature(s: Session) -> str needs { nostr.Shim } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let sig = "".clone()
+    for sc in s.scopes()?.clone() {
+        if sig.len() != 0u64 {
+            sig.push(",".clone())
+        }
+        sig.push("${sc.plane}:${sc.address.hex()}".clone())
+    }
+    sig
+}
+
 /// The live-only floor for a subscription's start point:
 /// session start minus the backfill slack, or 0 when the
 /// session just started (Go: liveOnlySince).
@@ -471,8 +512,9 @@ priv fn persist_opened(s: Session, scope: PlaneScope, opened: concord.stream.Ope
 /// (Go reads them off the client; Blood params them).
 /// Fold-plane failures fold to empty polls; unopenable wraps
 /// drop silently, matching the live path's tolerance.
-pub fn Session.run_poll(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+priv fn run_poll_inner(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> (Vec<ClientEvent>, Vec<i64>) needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
+    let closed_pairs: Vec<(i64, str)> = []
     let counters = concord.stream.Counters.new()
     for sub in s.subscriptions.clone() {
         let outs: Vec<nostr.transport.PoolOut> = try { pool.poll(sub.serial, timeout_ms)? } catch {
@@ -543,10 +585,47 @@ pub fn Session.run_poll(mut s: Session, mut c: Client, mut pool: nostr.transport
                         }
                     }
                 }
+                .Closed { pool_serial, relay_url, reason } => {
+                    let _ = reason
+                    match pool_serial {
+                        .Some(sid) => closed_pairs.push((sid, relay_url.clone())),
+                        .None => {}
+                    }
+                }
                 _ => {}
             }
         }
     }
+    // A subscription ended when every relay answered CLOSED
+    // for it this pass (Go: the subscription channel closing).
+    let ended: Vec<i64> = []
+    if relays.len() != 0u64 {
+        for sub in s.subscriptions.clone() {
+            let all_closed = true
+            for relay in relays.clone() {
+                let closed_here = false
+                for (sid, closed_relay) in closed_pairs.clone() {
+                    if sid == sub.serial && closed_relay == relay {
+                        closed_here = true
+                    }
+                }
+                if !closed_here {
+                    all_closed = false
+                }
+            }
+            if all_closed {
+                ended.push(sub.serial)
+            }
+        }
+    }
+    (emitted.clone(), ended.clone())
+}
+
+/// One pump pass over every live subscription (Go: Run's
+/// pump loop body). Poll failures fold to empty polls;
+/// unopenable wraps drop silently.
+pub fn Session.run_poll(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let (emitted, _ended) = run_poll_inner(mut s, mut c, mut pool, relays.clone(), config.clone(), timeout_ms, now, author_key.clone())
     emitted
 }
 

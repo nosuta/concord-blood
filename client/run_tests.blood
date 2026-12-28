@@ -205,6 +205,94 @@ test "live since for scope resumes state planes from cursor" {
     }
 }
 
+test "run resubscribe delay doubles and resets when healthy" {
+    provide { nostr.Shim } {
+        assert next_run_resubscribe_delay(1000i64, 0i64) == 2000i64
+        assert next_run_resubscribe_delay(2000i64, 1000i64) == 4000i64
+        assert next_run_resubscribe_delay(20000i64, 1000i64) == RunResubscribeMaxDelayMs
+        assert next_run_resubscribe_delay(0i64, 1000i64) == RunResubscribeMaxDelayMs
+        assert next_run_resubscribe_delay(8000i64, RunResubscribeHealthyAfterMs) == RunResubscribeMinDelayMs
+    }
+}
+
+test "run once resubscribes when the scope set changes" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = run_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = run_session(owner_pub, access.clone())?
+            let c = new_client(default_config())?
+            let config = run_config()
+            let pool = nostr.transport.Pool.new()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let _first = s.run_once(mut c, mut pool, [], config.clone(), 0u64, now, owner.clone())
+            assert s.subscriptions.len() == 2u64
+            let first_serials: Vec<i64> = []
+            for sub in s.subscriptions.clone() {
+                first_serials.push(sub.serial)
+            }
+            let added_third: bool = try { s.add_channel(concord.community.Channel { id: [10u8; 32], private: false, key: .None, epoch: 0u64 })?; true } catch {
+                _ => false
+            }
+            let _second = s.run_once(mut c, mut pool, [], config.clone(), 0u64, now, owner.clone())
+            pool.close("test")
+            assert s.subscriptions.len() == 2u64
+            let changed = false
+            for sub in s.subscriptions.clone() {
+                for old in first_serials.clone() {
+                    if sub.serial == old {
+                        changed = true
+                    }
+                }
+            }
+            assert added_third
+            // Same coalesced count, but a fresh subscription set.
+            assert !changed
+        }
+    }
+}
+
+test "run once honors the resubscribe throttle gate" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = run_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = run_session(owner_pub, access.clone())?
+            let c = new_client(default_config())?
+            let config = run_config()
+            let pool = nostr.transport.Pool.new()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            s.run_next_retry_at = concord.wire.Millis { v: now.v + 5000i64 }
+            let _early = s.run_once(mut c, mut pool, [], config.clone(), 0u64, now, owner.clone())
+            assert s.subscriptions.len() == 0u64
+            let _later = s.run_once(mut c, mut pool, [], config.clone(), 0u64, concord.wire.Millis { v: now.v + 5000i64 }, owner.clone())
+            pool.close("test")
+            assert s.subscriptions.len() == 2u64
+        }
+    }
+}
+
+test "run start stamps the rekey catch-up probe" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = run_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = run_session(owner_pub, access.clone())?
+            let c = new_client(default_config())?
+            let config = run_config()
+            let pool = nostr.transport.Pool.new()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            assert s.rekeys_checked_at.v == 0i64
+            let _evs = s.run_start(mut c, mut pool, [], config.clone(), owner.clone(), now, 100u64)
+            pool.close("test")
+            assert s.rekeys_checked_at.v == now.v
+        }
+    }
+}
+
 test "publish with no relays accepts nothing" {
     provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let pool = nostr.transport.Pool.new()
