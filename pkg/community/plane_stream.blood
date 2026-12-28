@@ -1,0 +1,85 @@
+// Plane streams. Ported from
+// ../concord-go/pkg/community/plane_stream.go (minus the
+// Pool-bound Send surface, which lands with the client transport).
+//
+// A PlaneStream binds a stream KeySet to one plane; publish
+// enforces the seal kind the plane requires (CORD-02 §5). The
+// pure publish/open cores live in concord.stream.
+namespace concord.community
+
+/// A stream bound to one plane's keys and relays (Go:
+/// PlaneStream). `relays` are carried for the client-phase send
+/// surface; publishing here is the pure seal+wrap step.
+pub struct PlaneStream {
+    pub key_set: concord.stream.KeySet,
+    pub plane: u64,
+    pub relays: Vec<str>,
+}
+
+/// Binds a stream to a plane's key set (Go: NewPlaneStream).
+pub fn new_plane_stream(set: concord.stream.KeySet, plane: u64, relays: Vec<str>) -> PlaneStream {
+    PlaneStream { key_set: set.clone(), plane: plane, relays: relays.clone() }
+}
+
+priv fn PlaneStream.check_seal_kind(ps: PlaneStream, kind: nostr.Kind) -> () fails { Error } {
+    let want = plane_seal_kind(ps.plane)?
+    if kind != want {
+        fail .InvalidPlane
+    }
+}
+
+/// Seals and wraps a rumor with the plane's enforced seal kind
+/// (Go: PlaneStream.Publish).
+pub fn PlaneStream.publish(ps: PlaneStream, seal_kind: nostr.Kind, rumor: nostr.Event, author: nostr.SecretKey, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    ps.check_seal_kind(seal_kind)?
+    concord.stream.publish(ps.key_set.clone(), seal_kind, rumor, author, extra_tags)?
+}
+
+/// Publish for a caller that holds no raw secret key (for example
+/// a NIP-07 browser extension): the seal is signed through the
+/// signer (Go: PlaneStream.PublishSigner).
+pub fn PlaneStream.publish_signer(ps: PlaneStream, seal_kind: nostr.Kind, rumor: nostr.Event, signer: nostr.KeySigner, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    ps.check_seal_kind(seal_kind)?
+    concord.stream.publish_signer(ps.key_set.clone(), seal_kind, rumor, signer, extra_tags)?
+}
+
+/// Opens a chat wrap and enforces CORD-03 §3's channel and epoch
+/// binding: both tags MUST strictly equal the channel and epoch
+/// whose key decrypted the wrap (Go: OpenChatEvent). `counters`
+/// is Blood's explicit open-census handle (Go's are process
+/// globals).
+pub fn open_chat_event(wrap: nostr.Event, key: concord.stream.KeySet, ch: Channel, root_epoch: u64, counters: concord.stream.Counters) -> concord.stream.Opened needs { nostr.Shim } fails { Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error } {
+    let opened = concord.stream.open_event(wrap, key, counters)?
+    let want_epoch: u64 = if ch.private { ch.epoch } else { root_epoch }
+    let got_channel = "".clone()
+    let got_epoch: u64 = 0u64
+    let bound_channel = false
+    let bound_epoch = false
+    for tag in opened.rumor.tags.items.clone() {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        if tag.items[0u64] == "channel" {
+            if bound_channel { fail .ChannelBinding }
+            bound_channel = true
+            got_channel = tag.items[1u64].clone()
+        } else if tag.items[0u64] == "epoch" {
+            if bound_epoch { fail .ChannelBinding }
+            bound_epoch = true
+            let parsed: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => got_epoch = n,
+                .None => fail .ChannelBinding,
+            }
+        }
+    }
+    if !bound_channel || !bound_epoch {
+        fail .ChannelBinding
+    }
+    if got_channel != hex32(ch.id) || got_epoch != want_epoch {
+        fail .ChannelBinding
+    }
+    opened
+}

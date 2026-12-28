@@ -1,0 +1,57 @@
+// Tests for plane_stream.blood: the enforced seal kind on
+// publish and the CORD-03 §3 channel/epoch binding on open.
+namespace concord.community
+
+priv fn plane_stream_key_set(secret: [u8; 32], channel_id: [u8; 32], epoch: u64) -> concord.stream.KeySet needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let secret_slice: [u8] = secret
+    let id_slice: [u8] = channel_id
+    let gk = concord.ckdf.new_group_key(LabelChannel, secret_slice, id_slice, .Some(epoch))?
+    concord.stream.KeySet { public_key: gk.public_key, secret_key: gk.secret_key, conv_key: gk.conv_key }
+}
+
+priv fn chat_rumor(author: nostr.SecretKey, channel_id: [u8; 32], epoch: u64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = nostr.KindSimpleGroupChatMessage
+    e.pubkey = author.public_key()
+    e.created_at = nostr.Timestamp { secs: 100i64 }
+    e.content = "hello".clone()
+    e.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["channel".clone(), hex32(channel_id)] },
+        nostr.Tag { items: ["epoch".clone(), "${epoch}"] },
+    ] }
+    e.id = e.get_id()
+    e
+}
+
+test "plane stream publish and open chat binding" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let channel_id = fold_id(0x5cu8)
+        let secret = fold_id(0x31u8)
+        let key_set = plane_stream_key_set(secret, channel_id, 1u64)?
+        let ps = new_plane_stream(key_set.clone(), PlaneChat, [])
+        let author = fold_key(3u8)
+        let ch = Channel { id: channel_id, private: true, key: .Some(secret), epoch: 1u64 }
+        let counters = concord.stream.Counters.new()
+
+        // The wrong seal kind for the plane is refused at publish.
+        let rumor = chat_rumor(author, channel_id, 1u64)
+        let rejected_kind: bool = try { ps.publish(concord.giftwrap.KindSealPlaintext, rumor.clone(), author, nostr.Tags { items: [] })?; false } catch { _ => true }
+        assert rejected_kind
+
+        let wrap = ps.publish(concord.giftwrap.KindSealEncrypted, rumor, author, nostr.Tags { items: [] })?
+        let opened = open_chat_event(wrap.clone(), key_set.clone(), ch.clone(), 0u64, counters)?
+        assert opened.rumor.content == "hello"
+
+        // A rumor bound to another channel does not open here.
+        let wrong_channel = chat_rumor(author, fold_id(0x99u8), 1u64)
+        let wrong_wrap = ps.publish(concord.giftwrap.KindSealEncrypted, wrong_channel, author, nostr.Tags { items: [] })?
+        let rejected_channel: bool = try { open_chat_event(wrong_wrap, key_set.clone(), ch.clone(), 0u64, counters)?; false } catch { Error.ChannelBinding => true, _ => ? }
+        assert rejected_channel
+
+        // A rumor with the wrong epoch does not open either.
+        let wrong_epoch = chat_rumor(author, channel_id, 2u64)
+        let wrong_epoch_wrap = ps.publish(concord.giftwrap.KindSealEncrypted, wrong_epoch, author, nostr.Tags { items: [] })?
+        let rejected_epoch: bool = try { open_chat_event(wrong_epoch_wrap, key_set.clone(), ch.clone(), 0u64, counters)?; false } catch { Error.ChannelBinding => true, _ => ? }
+        assert rejected_epoch
+    }
+}

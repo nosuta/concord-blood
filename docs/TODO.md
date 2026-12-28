@@ -196,7 +196,10 @@ are this repo's gate (see AGENTS.md).
       Roster.v2 and Fold.v2 are kept in sync by State). The v2
       writing helpers landed too (`v2writer.blood`: BetweenRank,
       LegacyRankKeys, migration projections, marked rumor
-      builders).
+      builders). Plane streams and control wraps landed too
+      (`plane_stream.blood`, `controlwrap.blood`: enforced seal
+      kinds, chat channel/epoch binding on open, staff-key wraps
+      over raw-byte NIP-44).
       Remaining:
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
