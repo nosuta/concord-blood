@@ -13,9 +13,11 @@
 // landed, as have the live rekey/access adoption watch
 // scopes in the subscription set (deliveries.blood applies
 // received deliveries; run_poll routes watch wraps to
-// adoption). Still deferred: presence expiry sweeps and
-// the long-running Run driver (frontends pump run_once
-// from a scoped task, calling catch_up_rekeys first).
+// adoption) and the presence read surface
+// (presence.blood: participants/rendezvous with read-side
+// StaleAfter expiry). Still deferred: the long-running Run
+// driver (frontends pump run_once from a scoped task,
+// calling catch_up_rekeys first).
 namespace concord.client
 
 /// Routing value for the dissolution watch scope (Go:

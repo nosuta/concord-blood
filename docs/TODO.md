@@ -349,6 +349,11 @@ are this repo's gate (see AGENTS.md).
       the live inbox subscription loop rides the frontend Run
       task). pkg/join gained an inline-predicate view variant
       so client closures can capture session state.
+      Presence expiry surface landed too (`client/presence.blood`:
+      VoiceKeys/VoiceRoom/SenderKey plus CallParticipants and
+      CallRendezvous — expiry is read-side via the tracker's
+      StaleAfter window, matching Go; no sweep events exist
+      in Go either).
       Live rekey watch scopes landed too (`client/run.blood`
       scopes + pump routing, `client/deliveries.blood`:
       per-channel access scopes, next-epoch channel-rekey

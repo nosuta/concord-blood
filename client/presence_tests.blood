@@ -1,0 +1,157 @@
+// Voice presence read-surface tests: voice keys/room/sender
+// key derivation gates, participant expiry at read time
+// (the sweep frontends poll), identity conflicts, and
+// rendezvous convergence. Adapted from Go's voice_test.go
+// and pkg/voice state vectors.
+namespace concord.client
+
+priv fn pv_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn pv_session(owner_pub: nostr.PubKey, access: concord.community.Access, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+test "voice keys room and sender key" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = pv_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = pv_session(owner_pub, access.clone(), cid)?
+        let ch = concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 }
+        let want_keys = concord.voice.keys_for(access.clone(), ch.clone())?
+        let keys = s.voice_keys(cid)?
+        assert keys.signer.public_key == want_keys.signer.public_key
+        assert keys.media_key == want_keys.media_key
+        assert s.voice_room(cid)? == want_keys.signer.public_key.hex()
+        let sender = s.sender_key(cid, "id-1".clone())?
+        assert sender == concord.voice.sender_key_for(want_keys.clone(), "id-1".clone())?
+        // Empty identity refuses (it would collapse publishers).
+        let empty_rejected: bool = try { s.sender_key(cid, "".clone())?; false } catch {
+            _ => true,
+        }
+        assert empty_rejected
+        // Unknown channel refuses.
+        let unknown: bool = try { s.voice_keys([9u8; 32])?; false } catch {
+            _ => true,
+        }
+        assert unknown
+    }
+}
+
+test "call participants expire at read time" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = pv_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = pv_session(owner_pub, access.clone(), cid)?
+        let t0 = concord.wire.Millis { v: 1000000i64 }
+        let alice = pv_key(3u8).public_key()
+        let bob = pv_key(4u8).public_key()
+        let rumor_a = concord.voice.presence_rumor(alice, cid, 0u64, concord.voice.VerbJoined, "id-a".clone(), "https://a.example".clone(), t0)?
+        let _e1 = s.apply_presence(cid, rumor_a, t0)
+        let rumor_b = concord.voice.presence_rumor(bob, cid, 0u64, concord.voice.VerbJoined, "id-b".clone(), "https://b.example".clone(), t0)?
+        let _e2 = s.apply_presence(cid, rumor_b, t0)
+        let live = s.call_participants(cid, t0)
+        assert live.len() == 2u64
+        // Sorted by author hex for determinism.
+        assert live[0u64].author.hex() < live[1u64].author.hex()
+        assert live[0u64].verified
+        assert live[1u64].verified
+        // Still fresh just inside the 90s window.
+        let fresh = s.call_participants(cid, concord.wire.Millis { v: 1000000i64 + 89000i64 })
+        assert fresh.len() == 2u64
+        // Past the window both announcements aged out: the
+        // read-side sweep the frontend polls.
+        let stale = s.call_participants(cid, concord.wire.Millis { v: 1000000i64 + 91000i64 })
+        assert stale.len() == 0u64
+        // Unknown channel reads empty.
+        assert s.call_participants([9u8; 32], t0).len() == 0u64
+    }
+}
+
+test "call participants leave and identity conflict" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = pv_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = pv_session(owner_pub, access.clone(), cid)?
+        let t0 = concord.wire.Millis { v: 1000000i64 }
+        let alice = pv_key(3u8).public_key()
+        let bob = pv_key(4u8).public_key()
+        let carol = pv_key(5u8).public_key()
+        let rumor_a = concord.voice.presence_rumor(alice, cid, 0u64, concord.voice.VerbJoined, "id-a".clone(), "https://a.example".clone(), t0)?
+        let _e1 = s.apply_presence(cid, rumor_a, t0)
+        let rumor_b = concord.voice.presence_rumor(bob, cid, 0u64, concord.voice.VerbJoined, "id-b".clone(), "https://b.example".clone(), t0)?
+        let _e2 = s.apply_presence(cid, rumor_b, t0)
+        // Carol claims Alice's identity: both render unverified.
+        let rumor_c = concord.voice.presence_rumor(carol, cid, 0u64, concord.voice.VerbJoined, "id-a".clone(), "https://c.example".clone(), concord.wire.Millis { v: 1001000i64 })?
+        let _e3 = s.apply_presence(cid, rumor_c, concord.wire.Millis { v: 1001000i64 })
+        let conflicted = s.call_participants(cid, concord.wire.Millis { v: 1002000i64 })
+        assert conflicted.len() == 3u64
+        let verified_count = 0u64
+        for part in conflicted.clone() {
+            if part.verified {
+                verified_count += 1u64
+            }
+            if part.author == bob {
+                assert part.verified
+            }
+        }
+        assert verified_count == 1u64
+        // Alice leaves: her claim stops counting and Carol's
+        // identical claim verifies.
+        let left_rumor = concord.voice.presence_rumor(alice, cid, 0u64, concord.voice.VerbLeft, "".clone(), "".clone(), concord.wire.Millis { v: 1003000i64 })?
+        let _e4 = s.apply_presence(cid, left_rumor, concord.wire.Millis { v: 1003000i64 })
+        let after = s.call_participants(cid, concord.wire.Millis { v: 1004000i64 })
+        assert after.len() == 2u64
+        for part in after.clone() {
+            assert part.author != alice
+            assert part.verified
+        }
+    }
+}
+
+test "call rendezvous converges and ages out" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = pv_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = pv_session(owner_pub, access.clone(), cid)?
+        let t0 = concord.wire.Millis { v: 1000000i64 }
+        // Nobody present: keep the caller's own origin.
+        let alone = s.call_rendezvous(cid, "https://own.example".clone(), t0)?
+        assert alone.target == "https://own.example"
+        assert !alone.migrate
+        // Bob is live on another broker: converge onto it.
+        let bob = pv_key(4u8).public_key()
+        let rumor_b = concord.voice.presence_rumor(bob, cid, 0u64, concord.voice.VerbJoined, "id-b".clone(), "https://b.example".clone(), t0)?
+        let _e = s.apply_presence(cid, rumor_b, t0)
+        let joined = s.call_rendezvous(cid, "https://own.example".clone(), concord.wire.Millis { v: 1001000i64 })?
+        assert joined.target == "https://b.example"
+        assert joined.migrate
+        // After Bob ages out the room is empty again.
+        let aged = s.call_rendezvous(cid, "https://own.example".clone(), concord.wire.Millis { v: 1000000i64 + 91000i64 })?
+        assert aged.target == "https://own.example"
+        assert !aged.migrate
+        // An empty own origin is rejected.
+        let rejected: bool = try { s.call_rendezvous(cid, "".clone(), t0)?; false } catch {
+            _ => true,
+        }
+        assert rejected
+        // Unknown channel is rejected (voice keys come first).
+        let unknown: bool = try { s.call_rendezvous([9u8; 32], "https://own.example".clone(), t0)?; false } catch {
+            _ => true,
+        }
+        assert unknown
+    }
+}

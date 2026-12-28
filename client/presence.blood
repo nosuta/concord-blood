@@ -1,0 +1,71 @@
+// Voice presence read surface: per-Channel voice keys/room,
+// sender keys, and the expiry-filtered participant and
+// rendezvous reads frontends poll while a call runs.
+// Ported from ../concord-go/client/session.go (VoiceKeys,
+// VoiceRoom, SenderKey, CallParticipants, CallRendezvous).
+//
+// Expiry is read-side, as in Go: announcements age out of
+// Tracker.Live (voice.StaleAfter past arrival) every time
+// participants/brokers are computed, so a frontend polling
+// call_participants watches members vanish without any
+// sweep event. The tracker itself is never expired-pruned
+// (Go keeps the latest announcement per author).
+namespace concord.client
+
+/// The Channel's voice keys (Go: Session.VoiceKeys). Fails
+/// UnknownChannel for a channel this session does not hold.
+pub fn Session.voice_keys(s: Session, channel_id: [u8; 32]) -> concord.voice.Keys needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            return concord.voice.keys_for(s.access.clone(), ch.clone())?
+        }
+    }
+    fail .UnknownChannel
+}
+
+/// The SFU room name for a Channel: the x-only hex of the
+/// voice signer pubkey (Go: Session.VoiceRoom).
+pub fn Session.voice_room(s: Session, channel_id: [u8; 32]) -> str needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let keys = s.voice_keys(channel_id)?
+    keys.signer.public_key.hex()
+}
+
+/// A publisher's per-sender frame key for a Channel given
+/// the broker-assigned SFU identity (Go:
+/// Session.SenderKey). The media root never leaves the
+/// session; callers receive only per-identity material.
+pub fn Session.sender_key(s: Session, channel_id: [u8; 32], identity: str) -> [u8; 32] needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, nostr.nip44.Nip44Error } {
+    let keys = s.voice_keys(channel_id)?
+    concord.voice.sender_key_for(keys.clone(), identity.clone())?
+}
+
+/// The fresh call participants of a Channel as of now:
+/// joined announcements within the staleness window,
+/// identities claimed by more than one author rendering
+/// unverified (Go: Session.CallParticipants). An unknown
+/// Channel reads empty, as in Go's nil tracker.
+pub fn Session.call_participants(mut s: Session, channel_id: [u8; 32], now: concord.wire.Millis) -> Vec<concord.voice.Participant> needs { nostr.Shim } {
+    match s.channel_epoch(channel_id) {
+        .Some(epoch) => {
+            let idx = ensure_presence_tracker(mut s, channel_id, epoch)
+            s.presence[idx].tracker.participants(now)
+        }
+        .None => [],
+    }
+}
+
+/// Resolves which broker this session converges on for a
+/// Channel given its own preferred origin and the live
+/// presence hints (Go: Session.CallRendezvous). The
+/// tie-break room is the voice signer pubkey, as in Go.
+pub fn Session.call_rendezvous(mut s: Session, channel_id: [u8; 32], own_origin: str, now: concord.wire.Millis) -> concord.voice.Convergence needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, nostr.nip44.Nip44Error } {
+    let keys = s.voice_keys(channel_id)?
+    let brokers: Vec<str> = match s.channel_epoch(channel_id) {
+        .Some(epoch) => {
+            let idx = ensure_presence_tracker(mut s, channel_id, epoch)
+            s.presence[idx].tracker.brokers(now)
+        }
+        .None => [],
+    }
+    concord.voice.decide(keys.signer.public_key.bytes, own_origin.clone(), brokers.clone())?
+}
