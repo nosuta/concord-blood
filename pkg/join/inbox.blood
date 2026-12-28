@@ -291,6 +291,17 @@ priv fn request_view_before(a: RequestView, b: RequestView) -> bool {
 /// nobody banned / everybody authorized — Blood callers pass
 /// named fns for those).
 pub fn Inbox.view(i: Inbox, now: concord.wire.Millis, epoch: u64, banned: fn(nostr.PubKey) -> bool, authorized: fn(nostr.PubKey) -> bool) -> InboxView {
+    i.view_core(now, epoch, { pk => banned(pk) }, { pk => authorized(pk) })
+}
+
+/// Same fold with inline predicate parameters, so callers can
+/// pass closures capturing their session state (a captureless
+/// fn pointer cannot).
+pub fn Inbox.view_with(i: Inbox, now: concord.wire.Millis, epoch: u64, banned: nostr.PubKey -> bool, authorized: nostr.PubKey -> bool) -> InboxView {
+    i.view_core(now, epoch, banned, authorized)
+}
+
+priv fn Inbox.view_core(i: Inbox, now: concord.wire.Millis, epoch: u64, banned: nostr.PubKey -> bool, authorized: nostr.PubKey -> bool) -> InboxView {
     let valid: Vec<Decision> = []
     for dec in i.decisions.clone() {
         if dec.root_epoch != epoch {

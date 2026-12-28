@@ -58,6 +58,12 @@ pub enum Error {
     CommunityLeft,
     DiscoverListing,
     InviteNotInList,
+    PublicCardNotFound,
+    JoinLaneUnavailable,
+    JoinRequestNotFound,
+    JoinRequestClosed,
+    JoinRequestNotApproved,
+    JoinInviteSuppressed,
 }
 
 /// A remembered channel display name (Go: Session.names entries).

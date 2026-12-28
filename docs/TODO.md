@@ -342,6 +342,13 @@ are this repo's gate (see AGENTS.md).
       snapshots, name/short-npub matching, publish with
       unknown-field merge and same-second created_at bump;
       stale refresh is synchronous rather than background).
+      Join requests landed too (`client/joinrequests.blood`:
+      Public Card publish/fetch/list/verify, staff Join Inbox
+      read with view evaluation, send/withdraw requests,
+      approve/decline with Direct Invite delivery, resend;
+      the live inbox subscription loop rides the frontend Run
+      task). pkg/join gained an inline-predicate view variant
+      so client closures can capture session state.
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so

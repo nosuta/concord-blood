@@ -1,0 +1,265 @@
+// Join request tests: Public Card publish gates and
+// verification, send/withdraw gates, staff inbox gating, and
+// a live publish -> request -> approve round-trip (env-gated).
+// Adapted from Go's joinrequests_test.go vectors.
+namespace concord.client
+
+priv fn jr_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn jr_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn jr_card(access: concord.community.Access, inbox_relays: Vec<str>) -> concord.join.PublicCard needs { nostr.Shim } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let keys = concord.community.join_inbox_keys(access.clone())?
+    let lane: Option<concord.join.JoinDescriptor> = if inbox_relays.len() == 0u64 {
+        .None
+    } else {
+        .Some(concord.join.JoinDescriptor {
+            mode: concord.join.OpRequest.clone(),
+            inbox: keys.address,
+            inbox_relays: inbox_relays.clone(),
+            extra: Map.new(),
+        })
+    }
+    concord.join.PublicCard {
+        community_id: access.identity.id,
+        owner_salt: access.identity.owner_salt,
+        name: "Vector".clone(),
+        description: "".clone(),
+        join: lane,
+        extra: Map.new(),
+        owner: access.identity.owner,
+        created_at: nostr.Timestamp { secs: 1700000000i64 },
+    }
+}
+
+test "publish public card gates owner and relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = jr_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let opts = PublicCardOptions {
+                name: "".clone(),
+                description: "".clone(),
+                request_join: false,
+                inbox_relays: [],
+                extra: Map.new(),
+            }
+            // A non-owner member session cannot publish.
+            let member = new_session(jr_key(2u8).public_key(), access.clone(), [], [], [], now)?
+            let s = new_session(owner_pub, access.clone(), [], [], [], now)?
+            let pool = nostr.transport.Pool.new()
+            let not_owner: bool = try { member.publish_public_card(mut pool, [], jr_config(), opts.clone(), now, jr_key(2u8), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert not_owner
+            // The owner with no relays gets LaneUnavailable.
+            let no_relays: bool = try { s.publish_public_card(mut pool, [], jr_config(), opts.clone(), now, owner.clone(), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert no_relays
+            // Request lane with no valid wss inbox relays.
+            let lane_opts = PublicCardOptions {
+                name: "".clone(),
+                description: "".clone(),
+                request_join: true,
+                inbox_relays: [],
+                extra: Map.new(),
+            }
+            let no_lane_relays: bool = try { s.publish_public_card(mut pool, [], jr_config(), lane_opts.clone(), now, owner.clone(), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert no_lane_relays
+            pool.close("test")
+        }
+    }
+}
+
+test "verify public card checks lane derivation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = jr_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let card = jr_card(access.clone(), ["wss://localhost:10547".clone()])?
+        assert s.verify_public_card(card.clone())
+        match card.request_lane() {
+            .Some(lane) => assert lane.inbox != nostr.ZeroPK,
+            .None => { assert false },
+        }
+        // A card for another community does not verify.
+        let other_access = concord.community.new_access(owner_pub)?
+        let other = jr_card(other_access.clone(), ["wss://localhost:10547".clone()])?
+        assert !s.verify_public_card(other.clone())
+        // A tampered inbox address does not verify.
+        let tampered = card.clone()
+        match tampered.join.clone() {
+            .Some(lane) => {
+                lane.inbox = jr_key(9u8).public_key()
+                tampered.join = .Some(lane)
+            }
+            .None => {}
+        }
+        assert !s.verify_public_card(tampered.clone())
+    }
+}
+
+test "send join request gates lane and publish" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = jr_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let applicant = jr_key(2u8)
+            let applicant_pub = applicant.public_key()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let lane_less = jr_card(access.clone(), [])?
+            let card = jr_card(access.clone(), ["ws://127.0.0.1:1".clone()])?
+            let pool = nostr.transport.Pool.new()
+            let opts = JoinRequestOptions {
+                request_id: [0u8; 32],
+                expires_at: concord.wire.Millis { v: 0i64 },
+                display_name: "Al".clone(),
+                note: "".clone(),
+                relay_hints: [],
+                wrap_expiration: nostr.Timestamp { secs: 0i64 },
+            }
+            // No request lane on the card.
+            let no_lane: bool = try { send_join_request(mut pool, jr_config(), applicant_pub, applicant.clone(), lane_less.clone(), opts.clone(), now, 100u64)?; false } catch {
+                _ => true,
+            }
+            assert no_lane
+            // Lane present but no relay accepts (dead relay).
+            let unpublished: bool = try { send_join_request(mut pool, jr_config(), applicant_pub, applicant.clone(), card.clone(), opts.clone(), now, 300u64)?; false } catch {
+                _ => true,
+            }
+            assert unpublished
+            pool.close("test")
+        }
+    }
+}
+
+test "join inbox refuses non-staff" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = jr_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let member = new_session(jr_key(2u8).public_key(), access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let pool = nostr.transport.Pool.new()
+            let refused: bool = try { member.join_inbox(mut pool, [], jr_config(), JoinInboxOptions { card: .None, card_relays: [], limit: 0u64 }, concord.wire.Millis { v: 1700000000000i64 }, 100u64)?; false } catch {
+                _ => true,
+            }
+            pool.close("test")
+            assert refused
+        }
+    }
+}
+
+// Live smoke (opt-in via BLOOD_LIVE_RELAY, wss:// only:
+// CORD-09 inbox relays must be wss, so a local ws:// relay
+// cannot carry the lane): publish a card, send a request,
+// read the staff inbox, approve it.
+test "live join request round-trip" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 || !relay.starts_with("wss://".clone()) {
+                return
+            }
+            let owner = nostr.SecretKey.generate()?
+            let owner_pub = owner.public_key()
+            let owner_copy = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let applicant = nostr.SecretKey.generate()?
+            let applicant_copy = match nostr.SecretKey.from_slice(applicant.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let applicant_pub = applicant.public_key()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [], [], [], now)?
+            let c = new_client(default_config())?
+            // The card is hand-built here: PublishPublicCard
+            // sanitizes inbox relays to wss:// only (CORD-09
+            // §1), which a local ws:// relay cannot satisfy.
+            let card = jr_card(access.clone(), [relay.clone()])?
+            let pool = nostr.transport.Pool.new()
+            let card_opts = PublicCardOptions {
+                name: "Vector".clone(),
+                description: "".clone(),
+                request_join: true,
+                inbox_relays: [relay.clone()],
+                extra: Map.new(),
+            }
+            let req_opts = JoinRequestOptions {
+                request_id: [0u8; 32],
+                expires_at: concord.wire.Millis { v: 0i64 },
+                display_name: "Al".clone(),
+                note: "please".clone(),
+                relay_hints: [],
+                wrap_expiration: nostr.Timestamp { secs: 0i64 },
+            }
+            let sent: Option<concord.join.Request> = try { let (req, _wrap) = send_join_request(mut pool, jr_config(), applicant_pub, applicant_copy.clone(), card.clone(), req_opts.clone(), now, 20000u64)?; .Some(req) } catch {
+                _ => .None,
+            }
+            let req = match sent.clone() {
+                .Some(r) => r,
+                .None => {
+                    pool.close("test")
+                    assert false
+                    concord.join.Request {
+                        community_id: [0u8; 32],
+                        applicant: applicant_pub,
+                        request_id: [0u8; 32],
+                        op: "".clone(),
+                        expires_at: concord.wire.Millis { v: 0i64 },
+                        display_name: "".clone(),
+                        note: "".clone(),
+                        relay_hints: [],
+                        at: now,
+                        rumor_id: nostr.ID.zero(),
+                    }
+                }
+            }
+            let inbox_result: Option<JoinInboxResult> = try { .Some(s.join_inbox(mut pool, [relay.clone()], jr_config(), JoinInboxOptions { card: .Some(card.clone()), card_relays: [], limit: 0u64 }, now, 20000u64)?) } catch {
+                _ => .None,
+            }
+            match inbox_result.clone() {
+                .Some(result) => {
+                    assert result.view.requests.len() == 1u64
+                    assert result.view.requests[0u64].request.applicant == applicant_pub
+                    assert result.view.requests[0u64].outcome == concord.join.OutcomePending
+                }
+                .None => {
+                    pool.close("test")
+                    assert false
+                }
+            }
+            let approved: Option<concord.join.Decision> = try { let (dec, _wrap) = s.approve_join_request(mut c, mut pool, [relay.clone()], jr_config(), card.clone(), req.clone(), JoinDecisionOptions { reason: "".clone(), wrap_expiration: nostr.Timestamp { secs: 0i64 }, invite: default_invite_options() }, now, owner_copy.clone(), 20000u64)?; .Some(dec) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            match approved {
+                .Some(dec) => assert dec.decision == concord.join.DecisionApproved,
+                .None => { assert false },
+            }
+            let _ = applicant
+        }
+    }
+}

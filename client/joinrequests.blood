@@ -1,0 +1,715 @@
+// CORD-09 join requests: Public Cards, the staff Join Inbox,
+// and applicant request/withdraw flows. Ported from
+// ../concord-go/client/joinrequests.go.
+//
+// Blood adaptation: pool/relays/author key are explicit
+// parameters (Go reads them off the client config/keyring);
+// fetch paths are best-effort (empty results on failure, like
+// sync); decision failures that Go returns as sentinel errors
+// map onto client Error variants (plus concord.join.Error
+// where Go returns the pkg error directly). RunJoinInbox's
+// live subscription loop is deferred: frontends drive
+// join_inbox from their Run task (run_once pattern).
+namespace concord.client
+
+/// Bounds one Inbox fetch per relay when the caller asks for
+/// no limit (Go: DefaultJoinInboxLimit, CORD-09 §8).
+pub const DefaultJoinInboxLimit: u64 = 500u64
+
+/// Bounds decryption work from a flooded Inbox regardless of
+/// how many wraps relays return (Go: joinInboxMaxEvents).
+pub const JoinInboxMaxEvents: u64 = 2000u64
+
+/// Bounds one directory read of Public Cards per relay when
+/// the caller asks for no limit (Go:
+/// DefaultPublicCardListLimit).
+pub const DefaultPublicCardListLimit: u64 = 100u64
+
+/// Tunables for an owner-published CORD-09 Public Card. Empty
+/// name/description fall back to folded Community metadata.
+pub struct PublicCardOptions {
+    pub name: str,
+    pub description: str,
+    /// Advertises join.mode "request" with the current-epoch
+    /// Join Inbox derived from control_root.
+    pub request_join: bool,
+    /// Where applicants send requests; empty uses the
+    /// session's and configured relays, sanitized.
+    pub inbox_relays: Vec<str>,
+    /// Unknown top-level fields to round-trip (CORD-02 §6).
+    pub extra: Map<str, str>,
+}
+
+/// Tunables for an applicant's CORD-09 Join Request. A zero
+/// request_id mints 32 random bytes; a zero expires_at uses
+/// the recommended 7 days after at.
+pub struct JoinRequestOptions {
+    pub request_id: [u8; 32],
+    pub expires_at: concord.wire.Millis,
+    pub display_name: str,
+    pub note: str,
+    pub relay_hints: Vec<str>,
+    pub wrap_expiration: nostr.Timestamp,
+}
+
+/// Tunables for a reviewer's Join Decision and the Direct
+/// Invite delivered after approval.
+pub struct JoinDecisionOptions {
+    pub reason: str,
+    pub wrap_expiration: nostr.Timestamp,
+    /// The Direct Invite sent after approval; its relay hints
+    /// merge with the request's bootstrap hints.
+    pub invite: InviteOptions,
+}
+
+/// Tunables for a staff Inbox read. A None card fetches the
+/// owner-signed Public Card from relays first.
+pub struct JoinInboxOptions {
+    pub card: Option<concord.join.PublicCard>,
+    pub card_relays: Vec<str>,
+    pub limit: u64,
+}
+
+/// One folded Inbox read plus the card and epoch it used
+/// (Go: JoinInboxResult).
+pub struct JoinInboxResult {
+    pub card: concord.join.PublicCard,
+    pub inbox: nostr.PubKey,
+    pub epoch: u64,
+    pub view: concord.join.InboxView,
+}
+
+/// Tunables for a directory read of CORD-09 Public Cards.
+pub struct PublicCardListOptions {
+    /// Cards requested per relay; 0 uses DefaultPublicCardListLimit.
+    pub limit: u64,
+    /// Bounds cards to created_at <= this unix-second bound
+    /// for keyset paging; 0 means no upper bound.
+    pub until: i64,
+}
+
+/// One validated, newest Public Card event for a coordinate
+/// (Go: PublicCardListing).
+pub struct PublicCardListing {
+    pub card: concord.join.PublicCard,
+    pub event: nostr.Event,
+}
+
+priv fn join_is_banned(s: Session, pk: nostr.PubKey) -> bool {
+    s.state.bans.banned(pk)
+}
+
+priv fn join_can_review(s: Session) -> bool {
+    s.state.can_review_join_requests(s.account)
+}
+
+/// Signs and publishes the owner's CORD-09 Public Card (Go:
+/// PublishPublicCard). Only the owner may publish; advertising
+/// the request lane requires a split Community holding
+/// control_root so the current-epoch Join Inbox can be derived.
+pub fn Session.publish_public_card(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: PublicCardOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.PublicCard, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.join.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if s.account != s.access.identity.owner {
+        fail .NotStaff
+    }
+    if author_key.public_key() != s.account {
+        fail .WrongAuthor
+    }
+    let ts = nostr.Timestamp { secs: if at.v == 0i64 {
+        nostr.Timestamp.now().secs
+    } else {
+        at.v / 1000i64
+    } }
+    let meta_name0 = opts.name.clone()
+    let meta_desc0 = opts.description.clone()
+    let (meta_name, meta_desc): (str, str) = match s.metadata() {
+        .Some(m) => {
+            let n = if meta_name0.len() == 0u64 {
+                m.name.clone()
+            } else {
+                meta_name0.clone()
+            }
+            let d = if meta_desc0.len() == 0u64 {
+                m.description.clone()
+            } else {
+                meta_desc0.clone()
+            }
+            (n, d)
+        }
+        .None => (meta_name0.clone(), meta_desc0.clone()),
+    }
+    let card = concord.join.PublicCard {
+        community_id: s.access.identity.id,
+        owner_salt: s.access.identity.owner_salt,
+        name: meta_name.clone(),
+        description: meta_desc.clone(),
+        join: .None,
+        extra: opts.extra.clone(),
+        owner: s.access.identity.owner,
+        created_at: ts,
+    }
+    if opts.request_join {
+        let keys = concord.community.join_inbox_keys(s.access.clone())?
+        let inbox_relays0 = opts.inbox_relays.clone()
+        let inbox_relays: Vec<str> = if inbox_relays0.len() == 0u64 {
+            merge_relays([s.relays.clone(), relays.clone()])
+        } else {
+            inbox_relays0.clone()
+        }
+        inbox_relays = concord.join.sanitize_inbox_relays(inbox_relays.clone())
+        if inbox_relays.len() == 0u64 {
+            fail Error.JoinLaneUnavailable
+        }
+        card.join = .Some(concord.join.JoinDescriptor {
+            mode: concord.join.OpRequest.clone(),
+            inbox: keys.address,
+            inbox_relays: inbox_relays.clone(),
+            extra: Map.new(),
+        })
+    }
+    let ev = concord.join.public_card_event(card.clone(), author_key.clone(), ts)?
+    let publish_relays = merge_relays([s.relays.clone(), relays.clone()])
+    if publish_relays.len() == 0u64 {
+        fail Error.JoinLaneUnavailable
+    }
+    if !publish_to_relays(mut pool, publish_relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    (card, ev)
+}
+
+priv fn join_card_newer(card_ev: nostr.Event, chosen_ev: nostr.Event) -> bool {
+    if card_ev.created_at.secs != chosen_ev.created_at.secs {
+        return card_ev.created_at.secs > chosen_ev.created_at.secs
+    }
+    card_ev.id.hex() < chosen_ev.id.hex()
+}
+
+/// Fetches and validates the newest owner-signed Public Card
+/// for a community from relays (Go: Client.FetchPublicCard).
+/// The caller passes the full target relay set.
+pub fn fetch_public_card(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, community_id: [u8; 32], timeout_ms: u64) -> Option<(concord.join.PublicCard, nostr.Event)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    if relays.len() == 0u64 {
+        return .None
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([concord.join.KindPublicCard])
+    let tags = nostr.TagMap.new()
+    tags.entries.insert("d".clone(), [persist_hex32(community_id)])
+    filter.tags = .Some(tags)
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let chosen: Option<(concord.join.PublicCard, nostr.Event)> = .None
+    for ev in events.clone() {
+        if ev.kind != concord.join.KindPublicCard {
+            continue
+        }
+        let card: Option<concord.join.PublicCard> = try { .Some(concord.join.open_public_card(ev.clone())?) } catch {
+            _ => .None,
+        }
+        let card = match card {
+            .Some(c) => c,
+            .None => continue,
+        }
+        if card.community_id != community_id {
+            continue
+        }
+        match chosen.clone() {
+            .Some((_c, chosen_ev)) => {
+                if join_card_newer(ev.clone(), chosen_ev.clone()) {
+                    chosen = .Some((card.clone(), ev.clone()))
+                }
+            }
+            .None => chosen = .Some((card.clone(), ev.clone())),
+        }
+    }
+    chosen
+}
+
+/// Fetches this session community's Public Card using the
+/// given relays plus the session's community relays (Go:
+/// Session.FetchPublicCard).
+pub fn Session.fetch_public_card(s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> Option<(concord.join.PublicCard, nostr.Event)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let merged = merge_relays([relays.clone(), s.relays.clone()])
+    fetch_public_card(mut pool, merged.clone(), config.clone(), s.community_id, timeout_ms)
+}
+
+/// Fetches the newest valid owner-signed Public Card per
+/// coordinate from relays, newest first (Go:
+/// Client.ListPublicCards). Cards without a request lane are
+/// included; filter with card.request_lane().
+pub fn list_public_cards(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: PublicCardListOptions, timeout_ms: u64) -> Vec<PublicCardListing> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let out: Vec<PublicCardListing> = []
+    if relays.len() == 0u64 {
+        return out
+    }
+    let limit = if opts.limit == 0u64 {
+        DefaultPublicCardListLimit
+    } else {
+        opts.limit
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([concord.join.KindPublicCard])
+    filter.limit = limit.to_i64()
+    if opts.until != 0i64 {
+        filter.until = nostr.Timestamp { secs: opts.until }
+    }
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let owners: Vec<nostr.PubKey> = []
+    let communities: Vec<[u8; 32]> = []
+    let listings: Vec<PublicCardListing> = []
+    for ev in events.clone() {
+        if ev.kind != concord.join.KindPublicCard {
+            continue
+        }
+        let card: Option<concord.join.PublicCard> = try { .Some(concord.join.open_public_card(ev.clone())?) } catch {
+            _ => .None,
+        }
+        let card = match card {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let idx: Option<u64> = .None
+        let i = 0u64
+        while i < owners.len() {
+            if owners[i] == ev.pubkey && communities[i] == card.community_id {
+                idx = .Some(i)
+            }
+            i += 1u64
+        }
+        match idx {
+            .Some(k) => {
+                if join_card_newer(ev.clone(), listings[k].event.clone()) {
+                    listings[k] = PublicCardListing { card: card.clone(), event: ev.clone() }
+                }
+            }
+            .None => {
+                owners.push(ev.pubkey)
+                communities.push(card.community_id)
+                listings.push(PublicCardListing { card: card.clone(), event: ev.clone() })
+            }
+        }
+    }
+    // Newest first (created desc, event id asc), truncated to limit.
+    let i = 1u64
+    while i < listings.len() {
+        let key_row = listings[i].clone()
+        let j = i
+        while j > 0u64 && join_listing_before(key_row.clone(), listings[j - 1u64].clone()) {
+            listings[j] = listings[j - 1u64].clone()
+            j -= 1u64
+        }
+        listings[j] = key_row
+        i += 1u64
+    }
+    if listings.len() > limit {
+        listings = listings.slice(0u64, limit)
+    }
+    listings
+}
+
+priv fn join_listing_before(a: PublicCardListing, b: PublicCardListing) -> bool {
+    if a.event.created_at.secs != b.event.created_at.secs {
+        return a.event.created_at.secs > b.event.created_at.secs
+    }
+    a.event.id.hex() < b.event.id.hex()
+}
+
+/// Validates a Public Card against this session's Community
+/// (Go: Session.VerifyPublicCard). A staff session holding
+/// control_root also verifies the advertised inbox is the
+/// current-epoch derivation; a member without control_root
+/// trusts the owner-signed card.
+pub fn Session.verify_public_card(s: Session, card: concord.join.PublicCard) -> bool needs { nostr.Shim } {
+    let valid: bool = try { card.validate()?; true } catch {
+        _ => false,
+    }
+    if !valid {
+        return false
+    }
+    if card.community_id != s.community_id || card.owner != s.access.identity.owner {
+        return false
+    }
+    let lane = match card.request_lane() {
+        .Some(l) => l,
+        .None => return true,
+    }
+    match s.access.control_root.clone() {
+        .Some(_) => {}
+        .None => return true,
+    }
+    if s.access.legacy {
+        return true
+    }
+    let keys: Option<concord.community.PlaneKeys> = try { .Some(concord.community.join_inbox_keys(s.access.clone())?) } catch {
+        _ => .None,
+    }
+    match keys {
+        .Some(k) => k.address == lane.inbox,
+        .None => false,
+    }
+}
+
+priv fn staff_join_lane(s: Session, card: concord.join.PublicCard) -> Option<(concord.community.PlaneKeys, concord.join.JoinDescriptor)> needs { nostr.Shim } {
+    if !s.verify_public_card(card.clone()) {
+        return .None
+    }
+    let lane = match card.request_lane() {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let keys: Option<concord.community.PlaneKeys> = try { .Some(concord.community.join_inbox_keys(s.access.clone())?) } catch {
+        _ => .None,
+    }
+    let keys = match keys {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    if keys.address != lane.inbox {
+        return .None
+    }
+    .Some((keys, lane))
+}
+
+priv fn load_join_card(s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: JoinInboxOptions, timeout_ms: u64) -> Option<concord.join.PublicCard> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    match opts.card.clone() {
+        .Some(card) => {
+            if s.verify_public_card(card.clone()) {
+                return .Some(card)
+            }
+            return .None
+        }
+        .None => {}
+    }
+    let merged = merge_relays([opts.card_relays.clone(), s.relays.clone(), relays.clone()])
+    match s.fetch_public_card(mut pool, merged.clone(), config.clone(), timeout_ms) {
+        .Some((card, _ev)) => {
+            if s.verify_public_card(card.clone()) {
+                .Some(card)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn join_wrap_kind(ev: nostr.Event) -> str {
+    let value: Option<str> = .None
+    for tag in ev.tags.items.clone() {
+        if tag.items.len() == 2u64 && tag.items[0u64] == "k" {
+            match value.clone() {
+                .Some(_) => return "".clone(),
+                .None => value = .Some(tag.items[1u64].clone()),
+            }
+        }
+    }
+    match value {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+priv fn read_join_inbox_into(mut inbox: concord.join.Inbox, mut pool: nostr.transport.Pool, keys: concord.community.PlaneKeys, lane: concord.join.JoinDescriptor, limit: u64, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, community_id: [u8; 32]) -> concord.join.Inbox needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let secret: nostr.SecretKey = match keys.write_key.clone() {
+        .Some(sk) => sk,
+        .None => return inbox.clone(),
+    }
+    let effective_limit = if limit == 0u64 {
+        DefaultJoinInboxLimit
+    } else {
+        limit
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([nostr.KindGiftWrap])
+    let tags = nostr.TagMap.new()
+    tags.entries.insert("p".clone(), [lane.inbox.hex()])
+    tags.entries.insert("k".clone(), [concord.wire.tag_number(concord.join.KindJoinRequest.v.to_u64()), concord.wire.tag_number(concord.join.KindJoinDecision.v.to_u64())])
+    filter.tags = .Some(tags)
+    filter.limit = effective_limit.to_i64()
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let processed = 0u64
+    for ev in events.clone() {
+        if processed >= JoinInboxMaxEvents {
+            continue
+        }
+        processed += 1u64
+        let _changed = apply_join_wrap(mut inbox, ev.clone(), secret.clone(), community_id, now)
+    }
+    inbox.clone()
+}
+
+priv fn apply_join_wrap(mut inbox: concord.join.Inbox, ev: nostr.Event, inbox_secret: nostr.SecretKey, community_id: [u8; 32], now: concord.wire.Millis) -> bool needs { nostr.Shim } {
+    let kind = join_wrap_kind(ev.clone())
+    if kind == concord.wire.tag_number(concord.join.KindJoinRequest.v.to_u64()) {
+        let req: Option<concord.join.Request> = try { .Some(concord.join.open_request(ev.clone(), inbox_secret.clone(), community_id, now)?) } catch {
+            _ => .None,
+        }
+        match req {
+            .Some(r) => return inbox.apply_request(r.clone()),
+            .None => {}
+        }
+    }
+    if kind == concord.wire.tag_number(concord.join.KindJoinDecision.v.to_u64()) {
+        let dec: Option<concord.join.Decision> = try { .Some(concord.join.open_decision(ev.clone(), inbox_secret.clone(), community_id, now)?) } catch {
+            _ => .None,
+        }
+        match dec {
+            .Some(d) => return inbox.apply_decision(d.clone()),
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn build_join_view(s: Session, inbox: concord.join.Inbox, now: concord.wire.Millis) -> concord.join.InboxView {
+    inbox.view_with(now, s.access.root_epoch, { pk => s.state.bans.banned(pk) }, { pk => s.state.can_review_join_requests(pk) })
+}
+
+/// Fetches and folds the current-epoch Join Inbox for the
+/// session's staff reviewer (Go: Session.JoinInbox).
+pub fn Session.join_inbox(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: JoinInboxOptions, now: concord.wire.Millis, timeout_ms: u64) -> JoinInboxResult needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    if !join_can_review(s.clone()) {
+        fail .NotStaff
+    }
+    let card = match load_join_card(s.clone(), mut pool, relays.clone(), config.clone(), opts.clone(), timeout_ms) {
+        .Some(c) => c,
+        .None => fail Error.PublicCardNotFound,
+    }
+    let (keys, lane) = match staff_join_lane(s.clone(), card.clone()) {
+        .Some(pair) => pair,
+        .None => fail Error.JoinLaneUnavailable,
+    }
+    match keys.write_key.clone() {
+        .Some(_) => {}
+        .None => fail Error.JoinLaneUnavailable,
+    }
+    let inbox0 = concord.join.new_inbox()
+    let inbox = read_join_inbox_into(mut inbox0, mut pool, keys.clone(), lane.clone(), opts.limit, lane.inbox_relays.clone(), config.clone(), timeout_ms, now, s.community_id)
+    JoinInboxResult {
+        card: card.clone(),
+        inbox: keys.address,
+        epoch: s.access.root_epoch,
+        view: build_join_view(s.clone(), inbox.clone(), now),
+    }
+}
+
+/// Sends an applicant's Join Request wrap to the Join Inbox
+/// advertised by card (Go: SendJoinRequest). Passive: it
+/// carries no keys and grants no membership until approved.
+pub fn send_join_request(mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, card: concord.join.PublicCard, opts: JoinRequestOptions, at: concord.wire.Millis, timeout_ms: u64) -> (concord.join.Request, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.join.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    card.validate()?
+    let lane = match card.request_lane() {
+        .Some(l) => l,
+        .None => fail Error.JoinLaneUnavailable,
+    }
+    if author_key.public_key() != account {
+        fail .WrongAuthor
+    }
+    if at.v < 0i64 {
+        fail concord.join.Error.Request
+    }
+    let request_id: [u8; 32] = if opts.request_id == [0u8; 32] {
+        concord.join.new_request_id()?
+    } else {
+        opts.request_id
+    }
+    let expires_at = if opts.expires_at.v == 0i64 {
+        concord.wire.Millis { v: at.v + concord.join.RecommendedRequestLifetime.v }
+    } else {
+        opts.expires_at
+    }
+    let req = concord.join.Request {
+        community_id: card.community_id,
+        applicant: account,
+        request_id: request_id,
+        op: concord.join.OpRequest.clone(),
+        expires_at: expires_at,
+        display_name: opts.display_name.clone(),
+        note: opts.note.clone(),
+        relay_hints: opts.relay_hints.clone(),
+        at: at,
+        rumor_id: nostr.ID.zero(),
+    }
+    let rumor = concord.join.request_rumor(req.clone(), at)?
+    req.rumor_id = rumor.id
+    let wrap = concord.join.wrap_request(req.clone(), author_key.clone(), lane.inbox, opts.wrap_expiration, at)?
+    if !publish_to_relays(mut pool, lane.inbox_relays.clone(), wrap.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    (req, wrap)
+}
+
+/// Sends the applicant's terminal withdrawal tombstone for
+/// (account, request_id) to the Join Inbox advertised by card
+/// (Go: WithdrawJoinRequest).
+pub fn withdraw_join_request(mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, card: concord.join.PublicCard, request_id: [u8; 32], expiration: nostr.Timestamp, at: concord.wire.Millis, timeout_ms: u64) -> (concord.join.Request, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.join.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    card.validate()?
+    let lane = match card.request_lane() {
+        .Some(l) => l,
+        .None => fail Error.JoinLaneUnavailable,
+    }
+    if author_key.public_key() != account {
+        fail .WrongAuthor
+    }
+    if at.v < 0i64 {
+        fail concord.join.Error.Request
+    }
+    let req = concord.join.Request {
+        community_id: card.community_id,
+        applicant: account,
+        request_id: request_id,
+        op: concord.join.OpWithdraw.clone(),
+        expires_at: concord.wire.Millis { v: 0i64 },
+        display_name: "".clone(),
+        note: "".clone(),
+        relay_hints: [],
+        at: at,
+        rumor_id: nostr.ID.zero(),
+    }
+    let rumor = concord.join.request_rumor(req.clone(), at)?
+    req.rumor_id = rumor.id
+    let wrap = concord.join.wrap_request(req.clone(), author_key.clone(), lane.inbox, expiration, at)?
+    if !publish_to_relays(mut pool, lane.inbox_relays.clone(), wrap.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    (req, wrap)
+}
+
+priv fn find_request_view(view: concord.join.InboxView, key: concord.join.RequestKey) -> Option<concord.join.RequestView> {
+    for rv in view.requests.clone() {
+        if concord.join.request_key_of(rv.request.clone()) == key {
+            return .Some(rv.clone())
+        }
+    }
+    .None
+}
+
+/// Publishes an approved Join Decision and, after it lands,
+/// delivers a Direct Invite to the applicant (Go:
+/// ApproveJoinRequest). Refuses banned, withdrawn, or expired
+/// requests and re-checks the Banlist before publishing and
+/// again before delivery.
+pub fn Session.approve_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    s.decide_join_request(mut c, mut pool, relays.clone(), config.clone(), card.clone(), req.clone(), true, opts.clone(), at, author_key.clone(), timeout_ms)?
+}
+
+/// Publishes a declined Join Decision (Go:
+/// DeclineJoinRequest). A decline is a recorded review
+/// opinion; an approved Decision still dominates it.
+pub fn Session.decline_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    s.decide_join_request(mut c, mut pool, relays.clone(), config.clone(), card.clone(), req.clone(), false, opts.clone(), at, author_key.clone(), timeout_ms)?
+}
+
+priv fn Session.decide_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, approved: bool, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if !join_can_review(s.clone()) {
+        fail .NotStaff
+    }
+    let (keys, lane) = match staff_join_lane(s.clone(), card.clone()) {
+        .Some(pair) => pair,
+        .None => fail Error.JoinLaneUnavailable,
+    }
+    if req.community_id != s.community_id {
+        fail Error.JoinRequestNotFound
+    }
+    let inbox0 = concord.join.new_inbox()
+    let inbox = read_join_inbox_into(mut inbox0, mut pool, keys.clone(), lane.clone(), 0u64, lane.inbox_relays.clone(), config.clone(), timeout_ms, at, s.community_id)
+    let view = build_join_view(s.clone(), inbox.clone(), at)
+    let key = concord.join.RequestKey { applicant: req.applicant, request_id: req.request_id }
+    let current = match find_request_view(view.clone(), key.clone()) {
+        .Some(rv) => rv,
+        .None => fail Error.JoinRequestNotFound,
+    }
+    if current.outcome == concord.join.OutcomeBanned {
+        fail Error.JoinRequestBanned
+    }
+    if current.outcome == concord.join.OutcomeWithdrawn || current.outcome == concord.join.OutcomeExpired {
+        fail Error.JoinRequestClosed
+    }
+    if at.v < 0i64 {
+        fail concord.join.Error.Decision
+    }
+    let canonical = current.request.clone()
+    let dec = concord.join.Decision {
+        community_id: s.community_id,
+        request_id: canonical.request_id,
+        applicant: canonical.applicant,
+        actor: s.account,
+        decision: if approved {
+            concord.join.DecisionApproved.clone()
+        } else {
+            concord.join.DecisionDeclined.clone()
+        },
+        reason: opts.reason.clone(),
+        root_epoch: s.access.root_epoch,
+        request_expires_at: canonical.expires_at,
+        at: at,
+        rumor_id: nostr.ID.zero(),
+    }
+    let rumor = concord.join.decision_rumor(dec.clone(), at)?
+    dec.rumor_id = rumor.id
+    let wrap = concord.join.wrap_decision(dec.clone(), author_key.clone(), lane.inbox, opts.wrap_expiration, at)?
+    if join_is_banned(s.clone(), canonical.applicant) {
+        fail Error.JoinRequestBanned
+    }
+    if !publish_to_relays(mut pool, lane.inbox_relays.clone(), wrap.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    if !approved {
+        return (dec, wrap)
+    }
+    // A ban or expiry racing the approval suppresses the
+    // Direct Invite send; the Decision remains published.
+    let now2 = concord.wire.Millis { v: nostr.Timestamp.now().secs * 1000i64 }
+    if join_is_banned(s.clone(), canonical.applicant) || now2.v > canonical.expires_at.v {
+        fail Error.JoinInviteSuppressed
+    }
+    let signer = signer_copy_of(author_key.clone())
+    let invite_opts = opts.invite.clone()
+    invite_opts.relay_hints = merge_relays([invite_opts.relay_hints.clone(), canonical.relay_hints.clone()])
+    let _evs = c.send_direct_invite(mut s.clone(), mut pool, config.clone(), canonical.applicant, invite_opts.clone(), at, signer, timeout_ms)?
+    (dec, wrap)
+}
+
+/// Re-sends the Direct Invite for an approved, still-live,
+/// unbanned request after a fresh Inbox read (Go:
+/// ResendJoinInvite). Returns whether the invite was sent.
+pub fn Session.resend_join_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, applicant: nostr.PubKey, request_id: [u8; 32], opts: InviteOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if !join_can_review(s.clone()) {
+        fail .NotStaff
+    }
+    let (keys, lane) = match staff_join_lane(s.clone(), card.clone()) {
+        .Some(pair) => pair,
+        .None => fail Error.JoinLaneUnavailable,
+    }
+    let inbox0 = concord.join.new_inbox()
+    let inbox = read_join_inbox_into(mut inbox0, mut pool, keys.clone(), lane.clone(), 0u64, lane.inbox_relays.clone(), config.clone(), timeout_ms, at, s.community_id)
+    let view = build_join_view(s.clone(), inbox.clone(), at)
+    let key = concord.join.RequestKey { applicant: applicant, request_id: request_id }
+    let current = match find_request_view(view.clone(), key.clone()) {
+        .Some(rv) => rv,
+        .None => fail Error.JoinRequestNotFound,
+    }
+    if current.outcome == concord.join.OutcomeBanned {
+        fail Error.JoinRequestBanned
+    }
+    if current.outcome == concord.join.OutcomeWithdrawn || current.outcome == concord.join.OutcomeExpired {
+        fail Error.JoinRequestClosed
+    }
+    if current.outcome != concord.join.OutcomeApproved {
+        fail Error.JoinRequestNotApproved
+    }
+    let now2 = concord.wire.Millis { v: nostr.Timestamp.now().secs * 1000i64 }
+    if join_is_banned(s.clone(), applicant) || now2.v > current.request.expires_at.v {
+        fail Error.JoinInviteSuppressed
+    }
+    let signer = signer_copy_of(author_key.clone())
+    let invite_opts = opts.clone()
+    invite_opts.relay_hints = merge_relays([invite_opts.relay_hints.clone(), current.request.relay_hints.clone()])
+    let _evs = c.send_direct_invite(mut s.clone(), mut pool, config.clone(), applicant, invite_opts.clone(), at, signer, timeout_ms)?
+    true
+}
