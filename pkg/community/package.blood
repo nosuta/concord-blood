@@ -6,5 +6,6 @@ Package {
         Dep { name: "concord.ckdf", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.stream", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.giftwrap", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.rekey", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

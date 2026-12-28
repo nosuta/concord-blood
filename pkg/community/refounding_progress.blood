@@ -1,0 +1,209 @@
+// Refounding progress checkpoints. Ported from
+// ../concord-go/pkg/community/refounding_progress.go.
+//
+// A RefoundingProgress is a durable checkpoint of a resumable
+// Refounding publication (CORD-06 §3: "resumable, not atomic").
+// The batches carry the exact assembled wraps, so restoring and
+// resuming re-publishes the same signed events; Confirmed records
+// how many wraps per stage a relay has acknowledged, in stage
+// order (base, compaction, channels, snapshots). It is
+// JSON-serializable so it survives a process restart.
+namespace concord.community
+
+/// Guards the persisted checkpoint format
+/// (Go: refoundingProgressVersion).
+pub const RefoundingProgressVersion: u64 = 1u64
+
+/// A durable checkpoint of a resumable Refounding publication
+/// (Go: RefoundingProgress).
+pub struct RefoundingProgress {
+    pub version: u64,
+    pub base: Vec<nostr.Event>,
+    pub compaction: Vec<nostr.Event>,
+    pub channels: Vec<nostr.Event>,
+    pub snapshots: Vec<nostr.Event>,
+    pub confirmed: [i64; 4],
+}
+
+/// Returns a deep, persistable checkpoint of the publication
+/// (Go: RefoundingPublication.Progress). Blood values are copies,
+/// so no aliasing hazard exists; the running flag is not
+/// serialized (a restored publication starts idle).
+pub fn RefoundingPublication.progress(p: RefoundingPublication) -> RefoundingProgress {
+    RefoundingProgress {
+        version: RefoundingProgressVersion,
+        base: p.batches[0u64].clone(),
+        compaction: p.batches[1u64].clone(),
+        channels: p.batches[2u64].clone(),
+        snapshots: p.batches[3u64].clone(),
+        confirmed: [
+            p.confirmed[0u64].to_i64(),
+            p.confirmed[1u64].to_i64(),
+            p.confirmed[2u64].to_i64(),
+            p.confirmed[3u64].to_i64(),
+        ],
+    }
+}
+
+/// Restores a checkpoint, re-validating every retained wrap and
+/// the per-stage confirmation counts. A checkpoint with an
+/// unknown version, a confirmed count beyond its batch, or a
+/// later stage confirmed before an earlier stage completed is
+/// refused (Go: NewRefoundingPublicationFromProgress).
+pub fn new_refounding_publication_from_progress(progress: RefoundingProgress) -> RefoundingPublication needs { nostr.Shim } fails { Error } {
+    if progress.version != RefoundingProgressVersion {
+        fail .RefoundingProgress
+    }
+    let publication: RefoundingPublication = try {
+        new_refounding_publication(progress.base.clone(), progress.compaction.clone(), progress.channels.clone(), progress.snapshots.clone())?
+    } catch {
+        _ => fail .RefoundingProgress,
+    }
+    let stage = 0u64
+    while stage < 4u64 {
+        let confirmed = progress.confirmed[stage]
+        if confirmed < 0i64 || confirmed.to_u64() > publication.batches[stage].len() {
+            fail .RefoundingProgress
+        }
+        publication.confirmed[stage] = confirmed.to_u64()
+        stage += 1u64
+    }
+    let stage = 1u64
+    while stage < 4u64 {
+        if publication.confirmed[stage] != 0u64 && publication.confirmed[stage - 1u64] < publication.batches[stage - 1u64].len() {
+            fail .RefoundingProgress
+        }
+        stage += 1u64
+    }
+    publication
+}
+
+priv fn events_json(events: Vec<nostr.Event>) -> str {
+    let out = "[".clone()
+    let first = true
+    for event in events.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(event.to_json())
+    }
+    out.push("]")
+    out
+}
+
+/// Serializes a checkpoint to JSON, stamping the current format
+/// version (Go: EncodeRefoundingProgress).
+pub fn encode_refounding_progress(progress: RefoundingProgress) -> str {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("version".clone(), "${RefoundingProgressVersion}"))
+    pairs.push(("base".clone(), events_json(progress.base.clone())))
+    pairs.push(("compaction".clone(), events_json(progress.compaction.clone())))
+    if progress.channels.len() != 0u64 {
+        pairs.push(("channels".clone(), events_json(progress.channels.clone())))
+    }
+    if progress.snapshots.len() != 0u64 {
+        pairs.push(("snapshots".clone(), events_json(progress.snapshots.clone())))
+    }
+    pairs.push(("confirmed".clone(), "[${progress.confirmed[0u64]},${progress.confirmed[1u64]},${progress.confirmed[2u64]},${progress.confirmed[3u64]}]"))
+    snap_object(pairs)
+}
+
+priv fn decode_event_array(raw: str) -> Vec<nostr.Event> fails { Error } {
+    let .Some(items) = scan_array(raw) else { fail .RefoundingProgress }
+    let out: Vec<nostr.Event> = []
+    for item in items {
+        let ev: nostr.Event = try { nostr.Event.from_json(item)? } catch {
+            _ => fail .RefoundingProgress,
+        }
+        out.push(ev)
+    }
+    out
+}
+
+/// Parses a checkpoint; the version is checked when it is
+/// restored with new_refounding_publication_from_progress
+/// (Go: DecodeRefoundingProgress).
+pub fn decode_refounding_progress(data: str) -> RefoundingProgress fails { Error } {
+    let .Some(fields) = scan_object(data) else { fail .RefoundingProgress }
+    let progress = RefoundingProgress {
+        version: 0u64,
+        base: [],
+        compaction: [],
+        channels: [],
+        snapshots: [],
+        confirmed: [0i64, 0i64, 0i64, 0i64],
+    }
+    progress.version = match field_raw(fields.clone(), "version") {
+        .Some(raw) => {
+            if raw == "null" {
+                0u64
+            } else {
+                let parsed: Option<i64> = try { .Some(std.json.decode<i64>(raw)?) } catch {
+                    _ => .None,
+                }
+                match parsed {
+                    .Some(n) => n.to_u64(),
+                    .None => fail .RefoundingProgress,
+                }
+            }
+        }
+        .None => 0u64,
+    }
+    match field_raw(fields.clone(), "base") {
+        .Some(raw) => {
+            if raw != "null" {
+                progress.base = decode_event_array(raw)?
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "compaction") {
+        .Some(raw) => {
+            if raw != "null" {
+                progress.compaction = decode_event_array(raw)?
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "channels") {
+        .Some(raw) => {
+            if raw != "null" {
+                progress.channels = decode_event_array(raw)?
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "snapshots") {
+        .Some(raw) => {
+            if raw != "null" {
+                progress.snapshots = decode_event_array(raw)?
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields, "confirmed") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .RefoundingProgress }
+                if items.len() > 4u64 {
+                    fail .RefoundingProgress
+                }
+                let i = 0u64
+                while i < items.len() {
+                    let parsed: Option<i64> = try { .Some(std.json.decode<i64>(items[i].clone())?) } catch {
+                        _ => .None,
+                    }
+                    match parsed {
+                        .Some(n) => progress.confirmed[i] = n,
+                        .None => fail .RefoundingProgress,
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    progress
+}

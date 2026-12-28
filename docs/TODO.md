@@ -212,9 +212,13 @@ are this repo's gate (see AGENTS.md).
       Compaction landed too (`compaction.blood`: control-plane
       views per epoch, head re-wrapping with signature
       preservation, staged refounding publication with resume).
+      Refoundings landed too (`refounding.blood` +
+      `refounding_progress.blood`: authorize/build of base blobs,
+      compaction, channel rekeys, and the guestbook snapshot as a
+      resumable staged publication with durable progress
+      checkpoints).
       Remaining:
-      refounding seed paths
-      (CORD-02/06), disappearing messages. Port fold vectors
+      dissolution, mentions, disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and
       `join` ride on this (`pins`, voice KeysFor/Room, rekey
       RollAccess/Vac, and discover + the invite link/bundle

@@ -1,0 +1,463 @@
+// Ported from ../concord-go/pkg/community/refounding_test.go and
+// refounding_progress_test.go. Adaptations: Go's Keyer becomes a
+// raw SecretKey; the nil-rotator/nil-roster invalid-input cases
+// have no Blood analogue and are dropped. Helpers live in
+// fold_tests/guestbook_tests/compaction_tests.blood.
+namespace concord.community
+
+// Rolls `from` into a split next epoch with a fresh control root
+// and a recomputed control_pk (Go: refoundingPair).
+priv fn refounding_pair(from: Access) -> Access needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let to = from.clone()
+    to.root_epoch = from.root_epoch + 1u64
+    let root: [u8; 32] = [0u8; 32]
+    root[0u64] = 0x11u8
+    let control: [u8; 32] = [0u8; 32]
+    control[0u64] = 0x22u8
+    for i in 8u64..32u64 {
+        root[i] = from.community_root[i]
+    }
+    to.community_root = root
+    to.control_root = .Some(control)
+    let root_slice: [u8] = control
+    let cid_slice: [u8] = to.identity.id
+    let key = concord.ckdf.new_group_key(LabelControlSigner, root_slice, cid_slice, .Some(to.root_epoch))?
+    to.control_pk = key.public_key
+    to.validate()?
+    to
+}
+
+// Publishes one metadata edition at the from epoch and opens it as
+// a compaction head would arrive (Go: controlHead).
+priv fn control_head(from: Access, owner: nostr.SecretKey) -> concord.stream.Opened needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let view = new_control_plane_view(from.clone(), from.root_epoch)?
+    let set = concord.stream.KeySet { public_key: view.address, secret_key: view.write_key, conv_key: view.conv_key }
+    let ps = new_plane_stream(set, PlaneControl, [])
+    let (ed, _h) = build_edition(owner, VskMetadata, from.identity.id, 1u64, .None, .None, "{\"name\":\"Vector\"}")?
+    let wrap = ps.publish(concord.giftwrap.KindSealPlaintext, ed.rumor.clone(), owner, nostr.Tags { items: [] })?
+    let read = concord.stream.KeySet { public_key: view.address, secret_key: nostr.SecretKey.zero(), conv_key: view.conv_key }
+    concord.stream.open_event(wrap, read, concord.stream.Counters.new())?
+}
+
+priv fn apply_role(mut roster: Roster, owner: nostr.SecretKey, role_id: [u8; 32], position: u32, perms: u64) -> () needs { nostr.Shim } fails { Error } {
+    let (e, _h) = build_edition(owner, VskRole, role_id, 1u64, .None, .None, role_json(role_id, position, perms))?
+    roster.apply(e)?
+}
+
+priv fn apply_grant(mut roster: Roster, from: Access, owner: nostr.SecretKey, member: nostr.SecretKey, role_ids: Vec<[u8; 32]>) -> Vac needs { nostr.Shim } fails { Error } {
+    let grant_eid = grant_locator(from.identity.id, member.public_key())
+    let (e, hash) = build_edition(owner, VskGrant, grant_eid, 1u64, .None, .None, grant_json(member.public_key(), role_ids))?
+    roster.apply(e.clone())?
+    Vac { grant_eid: grant_eid, version: e.version, hash: hash }
+}
+
+// Roots a roster at owner and grants the refounder a BAN role
+// (Go: banRoster).
+priv fn ban_roster(from: Access, owner: nostr.SecretKey, refounder: nostr.SecretKey) -> (Roster, Vac) needs { nostr.Shim } fails { Error } {
+    let roster = new_roster(from.identity.id, owner.public_key())
+    let role_id = fold_id(0xb1u8)
+    apply_role(mut roster, owner, role_id, 1u32, PermBan)?
+    let vac = apply_grant(mut roster, from.clone(), owner, refounder, [role_id])?
+    (roster, vac)
+}
+
+test "refounding authorize strict outrank" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let refounder = fold_key(2u8)
+        let refounder_pub = refounder.public_key()
+        let target = fold_key(3u8)
+        let target_pub = target.public_key()
+        let from = new_access(owner_pub)?
+        let roster = new_roster(from.identity.id, owner_pub)
+        let role_ban = fold_id(0xb1u8)
+        let role_low = fold_id(0xb2u8)
+        apply_role(mut roster, owner, role_ban, 5u32, PermBan)?
+        let vac = apply_grant(mut roster, from.clone(), owner, refounder, [role_ban])?
+        apply_role(mut roster, owner, role_low, 2u32, 0u64)?
+        let _target_vac = apply_grant(mut roster, from.clone(), owner, target, [role_low])?
+
+        let r = Refounding {
+            from: from.clone(),
+            to: from.clone(),
+            refounder: refounder,
+            roster: roster.clone(),
+            members: [],
+            staff: [],
+            channels: [],
+            heads: [],
+            guestbook: .None,
+            removed: [target_pub],
+            snapshot_id: [0u8; 32],
+            vac: .Some(vac),
+            sever: false,
+            at: concord.wire.Millis { v: 0i64 },
+            chunk_size: 0i64,
+        }
+        let rejected: bool = try { r.authorize(roster.clone())?; false } catch { Error.Refounding => true, _ => ? }
+        assert rejected
+        // The owner outranks everyone and needs no citation.
+        let owner_r = Refounding {
+            from: from.clone(),
+            to: from.clone(),
+            refounder: owner,
+            roster: roster.clone(),
+            members: [],
+            staff: [],
+            channels: [],
+            heads: [],
+            guestbook: .None,
+            removed: [target_pub],
+            snapshot_id: [0u8; 32],
+            vac: .None,
+            sever: false,
+            at: concord.wire.Millis { v: 0i64 },
+            chunk_size: 0i64,
+        }
+        owner_r.authorize(roster.clone())?
+    }
+}
+
+test "select base rotation race convergence" {
+    let low = BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 2u64, prev_commit: fold_id(0xaau8), new_epoch: 3u64, new_root: fold_id(0x01u8), new_control_pk: nostr.ZeroPK }
+    let high = BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 2u64, prev_commit: fold_id(0xaau8), new_epoch: 3u64, new_root: fold_id(0x02u8), new_control_pk: nostr.ZeroPK }
+    let winner = select_base_rotation([high.clone(), low.clone()])?
+    assert winner.new_root == low.new_root
+    let rejected_empty: bool = try { select_base_rotation([])?; false } catch { Error.Refounding => true, _ => ? }
+    assert rejected_empty
+    let other = BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 2u64, prev_commit: fold_id(0xbbu8), new_epoch: 3u64, new_root: fold_id(0x00u8), new_control_pk: nostr.ZeroPK }
+    let rejected_point: bool = try { select_base_rotation([low.clone(), other])?; false } catch { Error.Refounding => true, _ => ? }
+    assert rejected_point
+    let next = BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 2u64, prev_commit: fold_id(0xaau8), new_epoch: 4u64, new_root: fold_id(0x00u8), new_control_pk: nostr.ZeroPK }
+    let rejected_epoch: bool = try { select_base_rotation([low.clone(), next])?; false } catch { Error.Refounding => true, _ => ? }
+    assert rejected_epoch
+}
+
+test "should adopt base rotation down only" {
+    let held = fold_id(0x02u8)
+    assert should_adopt_base_rotation(3u64, held, BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 0u64, prev_commit: [0u8; 32], new_epoch: 4u64, new_root: fold_id(0xffu8), new_control_pk: nostr.ZeroPK })
+    assert should_adopt_base_rotation(3u64, held, BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 0u64, prev_commit: [0u8; 32], new_epoch: 3u64, new_root: fold_id(0x01u8), new_control_pk: nostr.ZeroPK })
+    assert !should_adopt_base_rotation(3u64, held, BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 0u64, prev_commit: [0u8; 32], new_epoch: 3u64, new_root: fold_id(0x02u8), new_control_pk: nostr.ZeroPK })
+    assert !should_adopt_base_rotation(3u64, held, BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 0u64, prev_commit: [0u8; 32], new_epoch: 3u64, new_root: fold_id(0x03u8), new_control_pk: nostr.ZeroPK })
+    assert !should_adopt_base_rotation(3u64, held, BaseRotation { rotator: nostr.ZeroPK, prev_epoch: 0u64, prev_commit: [0u8; 32], new_epoch: 2u64, new_root: fold_id(0x00u8), new_control_pk: nostr.ZeroPK })
+}
+
+test "build base blobs forms and dedup" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let refounder = fold_key(2u8)
+        let member = fold_key(3u8)
+        let staff = fold_key(4u8)
+        let from = new_access(owner_pub)?
+        let to = refounding_pair(from.clone())?
+        let blobs = build_base_blobs(refounder, to.clone(), [member.public_key(), staff.public_key(), member.public_key()], [staff.public_key(), staff.public_key()])?
+        assert blobs.len() == 2u64
+        let rumor = nostr.Event.new()
+        rumor.kind = concord.rekey.KindRekey
+        rumor.pubkey = refounder.public_key()
+        rumor.content = concord.rekey.marshal_wrapped_blobs(blobs.clone())
+        rumor.id = rumor.get_id()
+        let got_member = concord.rekey.open_blob(rumor.clone(), nostr.KeySigner.new(move fold_key(3u8)), refounder.public_key(), concord.rekey.BaseScopeID, to.root_epoch, from.identity.id)?
+        assert got_member.len() == concord.rekey.BlobBaseMemberSize
+        let member_root_ok = true
+        let i = 0u64
+        while i < 32u64 {
+            if got_member[40u64 + i] != to.community_root[i] || got_member[72u64 + i] != to.control_pk.bytes[i] {
+                member_root_ok = false
+            }
+            i += 1u64
+        }
+        assert member_root_ok
+        let got_staff = concord.rekey.open_blob(rumor.clone(), nostr.KeySigner.new(move fold_key(4u8)), refounder.public_key(), concord.rekey.BaseScopeID, to.root_epoch, from.identity.id)?
+        assert got_staff.len() == concord.rekey.BlobBaseStaffSize
+        let control_root = match to.control_root.clone() {
+            .Some(r) => r,
+            .None => fail Error.Refounding,
+        }
+        let staff_root_ok = true
+        let j = 0u64
+        while j < 32u64 {
+            if got_staff[104u64 + j] != control_root[j] {
+                staff_root_ok = false
+            }
+            j += 1u64
+        }
+        assert staff_root_ok
+        // No recipients is refused.
+        let rejected_empty: bool = try { build_base_blobs(fold_key(2u8), to.clone(), [], [])?; false } catch { Error.Refounding => true, _ => ? }
+        assert rejected_empty
+    }
+}
+
+test "refounding build and publish" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let refounder = fold_key(2u8)
+        let refounder_pub = refounder.public_key()
+        let member = fold_key(3u8)
+        let member_pub = member.public_key()
+        let staff = fold_key(4u8)
+        let staff_pub = staff.public_key()
+        let removed = fold_key(5u8)
+        let removed_pub = removed.public_key()
+
+        let from = new_access(owner_pub)?
+        let to = refounding_pair(from.clone())?
+        let at = concord.wire.Millis { v: 1000000i64 }
+        let (roster, vac) = ban_roster(from.clone(), owner, refounder)?
+        let g = new_guestbook_fold(at, roster.clone(), refounder_pub)
+        g.apply(gb_rumor(member, KindJoinLeave, "join", 100i64, 0i64, []))?
+        g.apply(gb_rumor(staff, KindJoinLeave, "join", 100i64, 1i64, []))?
+        g.apply(gb_rumor(removed, KindJoinLeave, "join", 100i64, 2i64, []))?
+
+        let ch = ChannelRekey {
+            id: fold_id(0xc1u8),
+            epoch: 0u64,
+            prev_key: fold_id(0x01u8),
+            new_key: fold_id(0x02u8),
+            members: [member_pub, staff_pub],
+        }
+        let head = control_head(from.clone(), owner)?
+        let r = Refounding {
+            from: from.clone(),
+            to: to.clone(),
+            refounder: refounder,
+            roster: roster.clone(),
+            members: [member_pub, staff_pub],
+            staff: [staff_pub],
+            channels: [ch.clone()],
+            heads: [head.clone()],
+            guestbook: .Some(g.clone()),
+            removed: [removed_pub],
+            snapshot_id: fold_id(0x77u8),
+            vac: .Some(vac),
+            sever: false,
+            at: at,
+            chunk_size: 0i64,
+        }
+        let publication = r.build()?
+        assert publication.batches[0u64].len() == 1u64
+        assert publication.batches[1u64].len() == 1u64
+        assert publication.batches[2u64].len() == 1u64
+        assert publication.batches[3u64].len() == 1u64
+
+        let counters = concord.stream.Counters.new()
+        // Base: the rotated root reaches each recipient's blob.
+        let base_keys = base_rekey_keys(from.community_root, from.identity.id, to.root_epoch)?
+        let base_open = concord.stream.open_event(publication.batches[0u64][0u64].clone(), base_keys, counters)?
+        assert base_open.rumor.kind == concord.rekey.KindRekey
+        assert base_open.rumor.tags.items[0u64].items[1u64] == hex32(concord.rekey.BaseScopeID)
+        let got_member = concord.rekey.open_blob(base_open.rumor.clone(), nostr.KeySigner.new(move fold_key(3u8)), refounder_pub, concord.rekey.BaseScopeID, to.root_epoch, from.identity.id)?
+        let root_ok = true
+        let i = 0u64
+        while i < 32u64 {
+            if got_member[40u64 + i] != to.community_root[i] {
+                root_ok = false
+            }
+            i += 1u64
+        }
+        assert root_ok
+
+        // Compaction: the new epoch opens the carried edition byte-intact.
+        let to_view = new_control_plane_view(to.clone(), to.root_epoch)?
+        let to_read = concord.stream.KeySet { public_key: to_view.address, secret_key: nostr.SecretKey.zero(), conv_key: to_view.conv_key }
+        let compacted = concord.stream.open_event(publication.batches[1u64][0u64].clone(), to_read, counters)?
+        assert compacted.rumor.id == head.rumor.id
+        assert compacted.rumor.content == head.rumor.content
+
+        // Channels: the new key arrives sealed under the PRIOR root.
+        let ch_keys = channel_rekey_keys(from.community_root, ch.id, ch.epoch + 1u64)?
+        let ch_open = concord.stream.open_event(publication.batches[2u64][0u64].clone(), ch_keys, counters)?
+        assert ch_open.rumor.tags.items[0u64].items[1u64] == hex32(ch.id)
+        let got_channel = concord.rekey.open_blob(ch_open.rumor.clone(), nostr.KeySigner.new(move fold_key(3u8)), refounder_pub, ch.id, ch.epoch + 1u64, from.identity.id)?
+        let key_ok = true
+        let k = 0u64
+        while k < 32u64 {
+            if got_channel[40u64 + k] != ch.new_key[k] {
+                key_ok = false
+            }
+            k += 1u64
+        }
+        assert key_ok
+
+        // Snapshot: survivors seeded at the new epoch, removed not.
+        let gb_keys = guestbook_keys(to.clone())?
+        let gb_set = gb_keys.key_set()?
+        let next = new_guestbook_fold(at, roster.clone(), refounder_pub)
+        for w in publication.batches[3u64].clone() {
+            let opened = concord.stream.open_event(w, gb_set.clone(), counters)?
+            next.apply(opened.rumor)?
+        }
+        let survivors: Vec<nostr.PubKey> = [member_pub, staff_pub]
+        for pk in survivors.clone() {
+            match next.state(pk) {
+                .Some(s) => {
+                    assert s.present
+                    assert s.snapshot
+                }
+                .None => { assert false },
+            }
+        }
+        assert next.state(removed_pub) is .None
+
+        // Publication sequences the four stages without gaps.
+        let result = publication.publish(pub_ok)?
+        assert result.complete
+        assert publication.confirmed == [1u64, 1u64, 1u64, 1u64]
+    }
+}
+
+test "refounding build invalid inputs" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let refounder = fold_key(2u8)
+        let refounder_pub = refounder.public_key()
+        let member = fold_key(3u8)
+        let from = new_access(owner_pub)?
+        let to = refounding_pair(from.clone())?
+        let head = control_head(from.clone(), owner)?
+        let (roster, vac) = ban_roster(from.clone(), owner, refounder)?
+        let valid = Refounding {
+            from: from.clone(),
+            to: to.clone(),
+            refounder: refounder,
+            roster: roster.clone(),
+            members: [member.public_key()],
+            staff: [],
+            channels: [],
+            heads: [head.clone()],
+            guestbook: .None,
+            removed: [],
+            snapshot_id: fold_id(0x77u8),
+            vac: .Some(vac.clone()),
+            sever: false,
+            at: concord.wire.Millis { v: 1000000i64 },
+            chunk_size: 0i64,
+        }
+        let _built = valid.build()?
+
+        let rejected_no_heads: bool = try { let x = valid.clone(); x.heads = []; x.build()?; false } catch { _ => true }
+        assert rejected_no_heads
+        let rejected_no_recipients: bool = try { let x = valid.clone(); x.members = []; x.build()?; false } catch { _ => true }
+        assert rejected_no_recipients
+        let rejected_same_root: bool = try { let x = valid.clone(); x.to.community_root = from.community_root; x.build()?; false } catch { _ => true }
+        assert rejected_same_root
+        let rejected_skipped: bool = try { let x = valid.clone(); x.to.root_epoch = from.root_epoch + 2u64; x.build()?; false } catch { _ => true }
+        assert rejected_skipped
+        let rejected_legacy: bool = try { let x = valid.clone(); x.to.legacy = true; x.to.control_root = .None; x.to.control_pk = nostr.ZeroPK; x.build()?; false } catch { _ => true }
+        assert rejected_legacy
+        let rejected_readonly: bool = try { let x = valid.clone(); x.from = from.member_view(); x.build()?; false } catch { _ => true }
+        assert rejected_readonly
+        let rejected_clock: bool = try { let x = valid.clone(); x.at = concord.wire.Millis { v: -1i64 }; x.build()?; false } catch { _ => true }
+        assert rejected_clock
+        let rejected_snapshot_id: bool = try {
+            let x = valid.clone()
+            x.guestbook = .Some(new_guestbook_fold(concord.wire.Millis { v: 0i64 }, roster.clone(), refounder_pub))
+            x.snapshot_id = [0u8; 32]
+            x.build()?
+            false
+        } catch {
+            _ => true
+        }
+        assert rejected_snapshot_id
+        let rejected_foreign_roster: bool = try {
+            let x = valid.clone()
+            x.roster = new_roster(fold_id(0x99u8), owner_pub)
+            x.build()?
+            false
+        } catch {
+            _ => true
+        }
+        assert rejected_foreign_roster
+        let rejected_no_citation: bool = try { let x = valid.clone(); x.vac = .None; x.build()?; false } catch { _ => true }
+        assert rejected_no_citation
+        let wrong_vac = Vac { grant_eid: fold_id(0x01u8), version: 1u64, hash: fold_id(0x02u8) }
+        let rejected_wrong_citation: bool = try { let x = valid.clone(); x.vac = .Some(wrong_vac); x.build()?; false } catch { _ => true }
+        assert rejected_wrong_citation
+        let rejected_self: bool = try { let x = valid.clone(); x.removed = [refounder_pub]; x.build()?; false } catch { _ => true }
+        assert rejected_self
+    }
+}
+
+test "refounding progress round trip and resume" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let wraps = publication_wraps()?
+        let publication = publication_of(wraps.clone())?
+        let failed: bool = try { publication.publish(pub_fail_at_4)?; false } catch { _ => true }
+        assert failed
+        assert publication.confirmed == [2u64, 1u64, 0u64, 0u64]
+        let progress = publication.progress()
+        assert progress.confirmed == [2i64, 1i64, 0i64, 0i64]
+        assert progress.base.len() == 2u64
+        assert progress.compaction.len() == 1u64
+        assert progress.channels.len() == 1u64
+        assert progress.snapshots.len() == 1u64
+
+        let data = encode_refounding_progress(progress.clone())
+        let decoded = decode_refounding_progress(data)?
+        let restored = new_refounding_publication_from_progress(decoded)?
+        assert restored.confirmed == [2u64, 1u64, 0u64, 0u64]
+        let result = restored.publish(pub_ok)?
+        assert result.complete
+        assert restored.confirmed == [2u64, 1u64, 1u64, 1u64]
+        // The restored wraps are byte-identical to the originals.
+        let resumed = restored.progress()
+        assert resumed.base[0u64].content == wraps[0u64].content
+        assert resumed.compaction[0u64].content == wraps[2u64].content
+        assert resumed.channels[0u64].content == wraps[3u64].content
+        assert resumed.snapshots[0u64].content == wraps[4u64].content
+    }
+}
+
+test "refounding progress isolation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let wraps = publication_wraps()?
+        let publication = publication_of(wraps.clone())?
+        let progress = publication.progress()
+        let retained = progress.base[0u64].content.clone()
+        let shrunk = progress.clone()
+        shrunk.base[0u64].content = "mutated".clone()
+        let again = publication.progress()
+        assert again.base.len() == 2u64
+        assert again.base[0u64].content == retained
+    }
+}
+
+test "refounding progress rejects corrupt checkpoints" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let wraps = publication_wraps()?
+        let valid = publication_of(wraps.clone())?
+        let base_progress = valid.progress()
+
+        let bad_version = base_progress.clone()
+        bad_version.version = 99u64
+        let rejected_version: bool = try { new_refounding_publication_from_progress(bad_version)?; false } catch { Error.RefoundingProgress => true, _ => ? }
+        assert rejected_version
+        let overrun = base_progress.clone()
+        overrun.confirmed[0u64] = 3i64
+        let rejected_overrun: bool = try { new_refounding_publication_from_progress(overrun)?; false } catch { Error.RefoundingProgress => true, _ => ? }
+        assert rejected_overrun
+        let nonmonotone = base_progress.clone()
+        nonmonotone.confirmed[1u64] = 1i64
+        let rejected_nonmonotone: bool = try { new_refounding_publication_from_progress(nonmonotone)?; false } catch { Error.RefoundingProgress => true, _ => ? }
+        assert rejected_nonmonotone
+        let empty_base = base_progress.clone()
+        empty_base.base = []
+        let rejected_empty_base: bool = try { new_refounding_publication_from_progress(empty_base)?; false } catch { Error.RefoundingProgress => true, _ => ? }
+        assert rejected_empty_base
+        let empty_compaction = base_progress.clone()
+        empty_compaction.compaction = []
+        let rejected_empty_compaction: bool = try { new_refounding_publication_from_progress(empty_compaction)?; false } catch { Error.RefoundingProgress => true, _ => ? }
+        assert rejected_empty_compaction
+        let tampered = base_progress.clone()
+        tampered.base[0u64].content = "tampered".clone()
+        let rejected_tampered: bool = try { new_refounding_publication_from_progress(tampered)?; false } catch { Error.RefoundingProgress => true, _ => ? }
+        assert rejected_tampered
+        let rejected_json: bool = try { decode_refounding_progress("not json")?; false } catch { Error.RefoundingProgress => true, _ => ? }
+        assert rejected_json
+    }
+}

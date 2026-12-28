@@ -64,6 +64,8 @@ pub enum Error {
     SnapshotVersion,
     NotControlEdition,
     RefoundingBusy,
+    Refounding,
+    RefoundingProgress,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

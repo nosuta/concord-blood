@@ -1,0 +1,437 @@
+// Refoundings. Ported from
+// ../concord-go/pkg/community/refounding.go.
+//
+// A Refounding assembles every stage of a whole-community rekey
+// before the first publish (CORD-06 §3): the base rotation blobs,
+// the compacted Control Plane heads, the relevant private channel
+// rekeys, and the new epoch's Guestbook snapshot. Go's Keyer
+// injection becomes a raw SecretKey here (wrapped into a
+// nostr.KeySigner at the blob/publish calls).
+namespace concord.community
+
+priv fn validate_recipient(pk: nostr.PubKey) -> () needs { nostr.Shim } fails { Error } {
+    let checked: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(pk.hex())?) } catch {
+        _ => .None,
+    }
+    match checked {
+        .Some(_) => {}
+        .None => fail .Refounding,
+    }
+}
+
+priv fn signer_copy_of(secret: nostr.SecretKey) -> nostr.KeySigner {
+    nostr.KeySigner.new(move nostr.SecretKey.from_slice(secret.bytes()) ?? nostr.SecretKey.zero())
+}
+
+/// Derives the stream that carries a base rotation at new_epoch
+/// (CORD-06 §2): group_key("concord/base-rekey-pseudonym",
+/// prior_root, community_id, new_epoch) (Go: baseRekeyKeys).
+pub fn base_rekey_keys(prior_root: [u8; 32], community_id: [u8; 32], new_epoch: u64) -> concord.stream.KeySet needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let root_slice: [u8] = prior_root
+    let id_slice: [u8] = community_id
+    let key = concord.ckdf.new_group_key(concord.rekey.LabelBaseRekeyPseudonym, root_slice, id_slice, .Some(new_epoch))?
+    concord.stream.KeySet { public_key: key.public_key, secret_key: key.secret_key, conv_key: key.conv_key }
+}
+
+/// Derives the stream that carries a private channel rotation at
+/// new_epoch. Per CORD-06 §3 channel rekeys are sealed and
+/// addressed under the PRIOR community_root, never the freshly
+/// minted one (Go: channelRekeyKeys).
+pub fn channel_rekey_keys(prior_root: [u8; 32], channel_id: [u8; 32], new_epoch: u64) -> concord.stream.KeySet needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let root_slice: [u8] = prior_root
+    let id_slice: [u8] = channel_id
+    let key = concord.ckdf.new_group_key(concord.rekey.LabelRekeyPseudonym, root_slice, id_slice, .Some(new_epoch))?
+    concord.stream.KeySet { public_key: key.public_key, secret_key: key.secret_key, conv_key: key.conv_key }
+}
+
+priv fn wrap_rekey_chunks(chunks: Vec<nostr.Event>, signer: nostr.SecretKey, keys: concord.stream.KeySet) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let wraps: Vec<nostr.Event> = []
+    for chunk in chunks {
+        let wrap = concord.stream.publish(keys.clone(), concord.giftwrap.KindSealEncrypted, chunk, signer, nostr.Tags { items: [] })?
+        wraps.push(wrap)
+    }
+    wraps
+}
+
+/// Mints one base-rotation blob per recipient (CORD-06 §1):
+/// members get the 104-byte form, staff the 136-byte form that
+/// also carries new_control_root. A recipient listed in both
+/// receives only the staff form. `to` must be the split
+/// next-epoch access the refounder already holds
+/// (Go: BuildBaseBlobs).
+pub fn build_base_blobs(refounder: nostr.SecretKey, to: Access, members: Vec<nostr.PubKey>, staff: Vec<nostr.PubKey>) -> Vec<concord.rekey.WrappedBlob> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let valid: bool = try { to.validate()?; true } catch {
+        _ => false,
+    }
+    if !valid { fail .Refounding }
+    let control_root = match to.control_root.clone() {
+        .Some(r) => r,
+        .None => fail .Refounding,
+    }
+    if to.legacy || to.root_epoch == 0u64 {
+        fail .Refounding
+    }
+    let blobs: Vec<concord.rekey.WrappedBlob> = []
+    let seen: Vec<nostr.PubKey> = []
+    let member_plain = concord.rekey.BaseMemberBlob {
+        scope_id: concord.rekey.BaseScopeID,
+        epoch: to.root_epoch,
+        new_root: to.community_root,
+        new_control_pk: to.control_pk,
+    }
+    for pk in members.clone() {
+        validate_recipient(pk)?
+        let is_staff = false
+        for staff_pk in staff.clone() {
+            if staff_pk == pk { is_staff = true }
+        }
+        if is_staff {
+            continue
+        }
+        let dup = false
+        for seen_pk in seen.clone() {
+            if seen_pk == pk { dup = true }
+        }
+        if dup {
+            continue
+        }
+        seen.push(pk)
+        let blob = concord.rekey.wrap_blob(member_plain.encode(), signer_copy_of(refounder), pk)?
+        blobs.push(blob)
+    }
+    let staff_plain = concord.rekey.BaseStaffBlob {
+        scope_id: concord.rekey.BaseScopeID,
+        epoch: to.root_epoch,
+        new_root: to.community_root,
+        new_control_pk: to.control_pk,
+        new_control_root: control_root,
+    }
+    for pk in staff.clone() {
+        validate_recipient(pk)?
+        let dup = false
+        for seen_pk in seen.clone() {
+            if seen_pk == pk { dup = true }
+        }
+        if dup {
+            continue
+        }
+        seen.push(pk)
+        let blob = concord.rekey.wrap_blob(staff_plain.encode(), signer_copy_of(refounder), pk)?
+        blobs.push(blob)
+    }
+    if blobs.len() == 0u64 {
+        fail .Refounding
+    }
+    blobs
+}
+
+/// Rotates one private channel's key under the prior
+/// community_root (CORD-06 §3), delivering the fresh key to its
+/// remaining holders. Epoch is the channel's current epoch; the
+/// rotation targets Epoch+1. PrevKey is the key the rotator
+/// currently holds, for prevcommit (Go: ChannelRekey).
+@derive(Eq)
+pub struct ChannelRekey {
+    pub id: [u8; 32],
+    pub epoch: u64,
+    pub prev_key: [u8; 32],
+    pub new_key: [u8; 32],
+    pub members: Vec<nostr.PubKey>,
+}
+
+/// Assembles every stage of a whole-community rekey before the
+/// first publish (CORD-06 §3): the base rotation blobs, the
+/// compacted Control Plane heads, the relevant private channel
+/// rekeys, and the new epoch's Guestbook snapshot. Build returns
+/// a resumable publication that sequences them base -> compaction
+/// -> channels -> snapshot (Go: Refounding).
+pub struct Refounding {
+    pub from: Access,
+    pub to: Access,
+    pub refounder: nostr.SecretKey,
+    pub roster: Roster,
+    pub members: Vec<nostr.PubKey>,
+    pub staff: Vec<nostr.PubKey>,
+    pub channels: Vec<ChannelRekey>,
+    pub heads: Vec<concord.stream.Opened>,
+    /// When set, seeds To's Guestbook with the Complete Memberlist
+    /// minus Removed. SnapshotID identifies the shared chunk set.
+    pub guestbook: Option<GuestbookFold>,
+    pub removed: Vec<nostr.PubKey>,
+    pub snapshot_id: [u8; 32],
+    /// When set, cited on every rotation as the Grant it acts under.
+    pub vac: Option<Vac>,
+    /// Marks the base rotation as a Severing Refounding
+    /// (CORD-06 §3): link creators should retire links minted
+    /// before the new epoch.
+    pub sever: bool,
+    pub at: concord.wire.Millis,
+    pub chunk_size: i64,
+}
+
+priv fn Refounding.validate(r: Refounding) -> () needs { nostr.Shim } fails { Error } {
+    let from_ok: bool = try { r.from.validate()?; true } catch {
+        _ => false,
+    }
+    if !from_ok { fail .Refounding }
+    let to_ok: bool = try { r.to.validate()?; true } catch {
+        _ => false,
+    }
+    if !to_ok { fail .Refounding }
+    if r.from.identity != r.to.identity {
+        fail .Refounding
+    }
+    match r.to.control_root.clone() {
+        .Some(_) => {}
+        .None => fail .Refounding,
+    }
+    if r.to.legacy {
+        fail .Refounding
+    }
+    match r.from.control_root.clone() {
+        .Some(_) => {}
+        .None => fail .Refounding,
+    }
+    if r.to.root_epoch != r.from.root_epoch + 1u64 || r.to.community_root == r.from.community_root {
+        fail .Refounding
+    }
+    if r.at.v < 0i64 {
+        fail .Refounding
+    }
+    if r.heads.len() == 0u64 {
+        fail .Refounding
+    }
+    match r.guestbook.clone() {
+        .Some(_) => {
+            if r.snapshot_id == [0u8; 32] {
+                fail .Refounding
+            }
+        }
+        .None => {}
+    }
+    r.authorize(r.roster.clone())?
+}
+
+/// Verifies the refounder may perform this refounding against a
+/// folded Roster: the Rotator must hold BAN (the owner holds every
+/// bit) and strictly outrank every removed target. A non-owner
+/// must also cite the Grant it acts under, and the citation must
+/// name the refounder's own Grant (CORD-06 §3, CORD-04 §3/§5)
+/// (Go: Refounding.Authorize).
+pub fn Refounding.authorize(r: Refounding, roster: Roster) -> () needs { nostr.Shim } fails { Error } {
+    if roster.community_id != r.from.identity.id || roster.owner != r.from.identity.owner {
+        fail .Refounding
+    }
+    let actor = r.refounder.public_key()
+    let (position, permissions) = roster.rank(actor)
+    if position == std.u32.MAX || permissions & PermBan != PermBan {
+        fail .Refounding
+    }
+    if actor != roster.owner {
+        let vac = match r.vac.clone() {
+            .Some(v) => v,
+            .None => fail .Refounding,
+        }
+        if vac.grant_eid != grant_locator(roster.community_id, actor) {
+            fail .Refounding
+        }
+    }
+    for target in r.removed.clone() {
+        if !roster.can_act(actor, target, PermBan) {
+            fail .Refounding
+        }
+    }
+}
+
+/// Renders the four publication batches without publishing
+/// anything (Go: Refounding.Build).
+pub fn Refounding.build(r: Refounding) -> RefoundingPublication needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    r.validate()?
+    let rotator_pub = r.refounder.public_key()
+    let created_at = nostr.Timestamp { secs: r.at.v / 1000i64 }
+    let base = r.build_base(rotator_pub, created_at)?
+    let compaction = r.build_compaction()?
+    let channels = r.build_channel_rekeys(created_at)?
+    let snapshots = r.build_snapshot()?
+    new_refounding_publication(base, compaction, channels, snapshots)?
+}
+
+priv fn Refounding.build_base(r: Refounding, rotator_pub: nostr.PubKey, created_at: nostr.Timestamp) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let blobs = build_base_blobs(r.refounder, r.to.clone(), r.members.clone(), r.staff.clone())?
+    let chunks = concord.rekey.RekeyRumor {
+        rotator: rotator_pub,
+        scope_id: concord.rekey.BaseScopeID,
+        new_epoch: r.to.root_epoch,
+        prev_epoch: r.from.root_epoch,
+        prev_key: r.from.community_root,
+        blobs: blobs,
+        chunk_size: r.chunk_size,
+        vac: r.vac.clone(),
+        sever: r.sever,
+    }.build(created_at)?
+    let keys = base_rekey_keys(r.from.community_root, r.from.identity.id, r.to.root_epoch)?
+    wrap_rekey_chunks(chunks, r.refounder, keys)?
+}
+
+priv fn Refounding.build_compaction(r: Refounding) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let from = new_control_plane_view(r.from.clone(), r.from.root_epoch)?
+    let to = new_control_plane_view(r.to.clone(), r.to.root_epoch)?
+    Compaction { from: from, to: to }.compact(r.heads.clone())?
+}
+
+/// Assembles the wraps that rotate one private channel's key
+/// under the prior community root, delivering the fresh key to
+/// ch.Members (CORD-06 §3) (Go: BuildChannelRekey).
+pub fn build_channel_rekey(move rotator: nostr.SecretKey, prior_root: [u8; 32], ch: ChannelRekey, at: nostr.Timestamp, chunk_size: i64, vac: Option<Vac>) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if ch.members.len() == 0u64 {
+        return []
+    }
+    let rotator_pub = rotator.public_key()
+    let new_epoch = ch.epoch + 1u64
+    let plain = concord.rekey.ChannelBlob { scope_id: ch.id, epoch: new_epoch, new_key: ch.new_key }.encode()
+    let blobs: Vec<concord.rekey.WrappedBlob> = []
+    let seen: Vec<nostr.PubKey> = []
+    for pk in ch.members.clone() {
+        validate_recipient(pk)?
+        let dup = false
+        for seen_pk in seen.clone() {
+            if seen_pk == pk { dup = true }
+        }
+        if dup {
+            continue
+        }
+        seen.push(pk)
+        let blob = concord.rekey.wrap_blob(plain.clone(), signer_copy_of(rotator), pk)?
+        blobs.push(blob)
+    }
+    let chunks = concord.rekey.RekeyRumor {
+        rotator: rotator_pub,
+        scope_id: ch.id,
+        new_epoch: new_epoch,
+        prev_epoch: ch.epoch,
+        prev_key: ch.prev_key,
+        blobs: blobs,
+        chunk_size: chunk_size,
+        vac: vac.clone(),
+        sever: false,
+    }.build(at)?
+    let keys = channel_rekey_keys(prior_root, ch.id, new_epoch)?
+    wrap_rekey_chunks(chunks, rotator, keys)?
+}
+
+priv fn Refounding.build_channel_rekeys(r: Refounding, created_at: nostr.Timestamp) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let wraps: Vec<nostr.Event> = []
+    for ch in r.channels.clone() {
+        let rotator_copy = nostr.SecretKey.from_slice(r.refounder.bytes()) ?? nostr.SecretKey.zero()
+        let channel_wraps = build_channel_rekey(rotator_copy, r.from.community_root, ch, created_at, r.chunk_size, r.vac.clone())?
+        for w in channel_wraps {
+            wraps.push(w.clone())
+        }
+    }
+    wraps
+}
+
+priv fn Refounding.build_snapshot(r: Refounding) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let guest = match r.guestbook.clone() {
+        .Some(g) => g,
+        .None => return [],
+    }
+    let refounder_copy = nostr.SecretKey.from_slice(r.refounder.bytes()) ?? nostr.SecretKey.zero()
+    let snap = GuestbookSnapshot {
+        from: r.from.clone(),
+        to: r.to.clone(),
+        refounder: refounder_copy,
+        id: r.snapshot_id,
+    }
+    snap.build(guest, r.removed.clone(), r.at)?
+}
+
+/// One refounder's candidate base rotation at an epoch, as
+/// observed from a delivered 3303 base rekey (CORD-06 §3)
+/// (Go: BaseRotation).
+@derive(Eq)
+pub struct BaseRotation {
+    pub rotator: nostr.PubKey,
+    pub prev_epoch: u64,
+    pub prev_commit: [u8; 32],
+    pub new_epoch: u64,
+    pub new_root: [u8; 32],
+    pub new_control_pk: nostr.PubKey,
+}
+
+/// The winning candidate among rotations sharing one continuity
+/// point and target epoch: the lexicographically lowest new base
+/// key (CORD-06 §3) (Go: SelectBaseRotation).
+pub fn select_base_rotation(candidates: Vec<BaseRotation>) -> BaseRotation fails { Error } {
+    match candidates.len() {
+        0u64 => fail .Refounding,
+        _ => {}
+    }
+    let winner = candidates[0u64].clone()
+    let i = 1u64
+    while i < candidates.len() {
+        let cand = candidates[i].clone()
+        if cand.prev_epoch != winner.prev_epoch || cand.prev_commit != winner.prev_commit || cand.new_epoch != winner.new_epoch {
+            fail .Refounding
+        }
+        if id_less(cand.new_root, winner.new_root) {
+            winner = cand
+        }
+        i += 1u64
+    }
+    winner
+}
+
+/// Whether a member holding held_epoch/held_root should converge
+/// on cand (CORD-06 §3) (Go: ShouldAdoptBaseRotation).
+pub fn should_adopt_base_rotation(held_epoch: u64, held_root: [u8; 32], cand: BaseRotation) -> bool {
+    if cand.new_epoch > held_epoch {
+        return true
+    }
+    if cand.new_epoch == held_epoch {
+        return id_less(cand.new_root, held_root)
+    }
+    false
+}
+
+/// Publishes a standalone Channel rekey, as used when a Public
+/// Channel is made Private (CORD-03 §2) (Go: ChannelRotation).
+pub struct ChannelRotation {
+    pub prior_root: [u8; 32],
+    pub channel_id: [u8; 32],
+    /// The root epoch of the public era.
+    pub prev_epoch: u64,
+    pub new_epoch: u64,
+    pub new_key: [u8; 32],
+    pub rotator: nostr.SecretKey,
+    pub members: Vec<nostr.PubKey>,
+    pub vac: Option<Vac>,
+    pub at: nostr.Timestamp,
+}
+
+/// Renders the wrapped rotation chunks (Go: ChannelRotation.Build).
+pub fn ChannelRotation.build(r: ChannelRotation) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if r.members.len() == 0u64 || r.new_epoch == 0u64 {
+        fail .Refounding
+    }
+    let rotator_pub = r.rotator.public_key()
+    let plain = concord.rekey.ChannelBlob { scope_id: r.channel_id, epoch: r.new_epoch, new_key: r.new_key }.encode()
+    let blobs: Vec<concord.rekey.WrappedBlob> = []
+    for member in r.members.clone() {
+        let blob = concord.rekey.wrap_blob(plain.clone(), signer_copy_of(r.rotator), member)?
+        blobs.push(blob)
+    }
+    let chunks = concord.rekey.RekeyRumor {
+        rotator: rotator_pub,
+        scope_id: r.channel_id,
+        new_epoch: r.new_epoch,
+        prev_epoch: r.prev_epoch,
+        prev_key: r.prior_root,
+        blobs: blobs,
+        chunk_size: 0i64,
+        vac: r.vac.clone(),
+        sever: false,
+    }.build(r.at)?
+    let keys = channel_rekey_keys(r.prior_root, r.channel_id, r.new_epoch)?
+    wrap_rekey_chunks(chunks, r.rotator, keys)?
+}
