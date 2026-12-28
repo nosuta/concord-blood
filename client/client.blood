@@ -147,6 +147,15 @@ pub struct Session {
     /// Queued key deliveries from local permission gains
     /// (Go: Session.autoBackfill).
     pub auto_backfill: Vec<AutoBackfillEntry>,
+    /// Shown restricted-channel posts kept for rejudgement
+    /// (Go: Session.shownPosts).
+    pub shown_posts: Vec<ShownPost>,
+    /// Non-standing posts held apart from history (Go:
+    /// Session.heldPosts).
+    pub held_posts: Vec<HeldPost>,
+    /// True while a held post is re-applied quietly (Go:
+    /// Session.quietHeld).
+    pub quiet_held: bool,
 }
 
 /// Creates a session over fresh folded state (Go: newSession;
@@ -184,6 +193,9 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         subscriptions: [],
         key_warnings: [],
         auto_backfill: [],
+        shown_posts: [],
+        held_posts: [],
+        quiet_held: false,
     }
 }
 
@@ -828,7 +840,7 @@ pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], op
 /// Session.applyEditionLocked, minus key warnings/backfills and
 /// held-post rejudgement, which ride their slices). Returns the
 /// first apply failure.
-pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: bool) -> Vec<ClientEvent> needs { nostr.Shim } fails { Error, concord.community.Error } {
+pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: bool) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error } {
     let (e, _hash) = concord.community.verify_edition(rumor.clone())?
     // Keep every rival at a version: on Roles v2 the head is
     // settled by authority and rumor id, not by arrival order.
@@ -959,6 +971,18 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
                 s.editions[buf_idx].versions = kept
             }
             .None => break,
+        }
+        // Permission-changing editions re-judge held and shown
+        // posts before the acceptance is announced.
+        if e.vsk == concord.community.VskBanlist || e.vsk == concord.community.VskGrant || e.vsk == concord.community.VskRole || e.vsk == concord.community.VskRoleV2 || e.vsk == concord.community.VskWriters {
+            let rejudged_held = s.rejudge_held_posts(rumor_millis(e.rumor.clone()))
+            for ev in rejudged_held.clone() {
+                emitted.push(ev.clone())
+            }
+            let rejudged_shown = s.rejudge_shown_posts()
+            for ev in rejudged_shown.clone() {
+                emitted.push(ev.clone())
+            }
         }
         // The accepted edition's actor is observably present, and
         // the acceptance itself is announced on the bus.

@@ -72,7 +72,7 @@ priv fn bf_overwrite_rumor(owner_pub: nostr.PubKey, cid: [u8; 32], private_id: [
 }
 
 test "lost views become rotation suggestions after ban" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let (_owner, owner_pub, access, s, cid, private_id) = bf_setup()?
         let member = bf_key(3u8)
         let member_pub = member.public_key()
@@ -134,7 +134,7 @@ test "gained views queue and drain" {
 }
 
 test "join backfill channels respect window and attribution" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let (_owner, owner_pub, access, s, _cid, private_id) = bf_setup()?
         let member = bf_key(3u8)
         let member_pub = member.public_key()

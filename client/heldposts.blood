@@ -1,0 +1,289 @@
+// Held and shown post rejudgement under Writers ledgers.
+// Ported from ../concord-go/client/session.go
+// (applyChatFromWrapLocked, holdPostLocked, recordShownLocked,
+// rejudgeHeldPostsLocked, rejudgeShownPostsLocked).
+namespace concord.client
+
+/// CORD-03 §1's bounded hold: at most 500 wraps (Go:
+/// maxHeldPosts).
+pub const MaxHeldPosts: u64 = 500u64
+
+/// CORD-03 §1's bounded hold in bytes (Go: maxHeldBytes).
+pub const MaxHeldBytes: u64 = 4194304u64
+
+/// CORD-03 §1's per-author hold cap (Go: maxHeldPerAuthor).
+pub const MaxHeldPerAuthor: u64 = 50u64
+
+/// A shown restricted-channel post kept (trimmed) for
+/// rejudgement (Go: shownPost).
+pub struct ShownPost {
+    pub channel_id: [u8; 32],
+    pub rumor_id: nostr.ID,
+    pub author: nostr.PubKey,
+    pub tags: Vec<nostr.Tag>,
+    pub wrap_author: nostr.PubKey,
+    pub at: concord.wire.Millis,
+}
+
+/// A non-standing post held apart from history (Go: heldPost).
+pub struct HeldPost {
+    pub channel_id: [u8; 32],
+    pub rumor: nostr.Event,
+    pub wrap_author: nostr.PubKey,
+    pub at: concord.wire.Millis,
+    pub bytes: u64,
+}
+
+priv fn writers_entry_for(s: Session, channel_id: [u8; 32]) -> Option<concord.community.WritersEntry> {
+    for entry in s.state.writers.clone() {
+        if entry.channel == channel_id {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn hold_post(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, wrap_author: nostr.PubKey, now: concord.wire.Millis) -> () {
+    for held in s.held_posts.clone() {
+        if held.rumor.id == rumor.id {
+            return ()
+        }
+    }
+    let size: u64 = rumor.content.len() + rumor.tags.items.len() * 64u64 + 256u64
+    s.held_posts.push(HeldPost {
+        channel_id: channel_id,
+        rumor: rumor.clone(),
+        wrap_author: wrap_author,
+        at: rumor_millis(rumor.clone()),
+        bytes: size,
+    })
+    // Evict furthest-first while over any bound (Go:
+    // holdPostLocked).
+    while true {
+        let total = s.held_posts.len()
+        let bytes_total = 0u64
+        let per_author = 0u64
+        for h in s.held_posts.clone() {
+            bytes_total += h.bytes
+            if h.rumor.pubkey == rumor.pubkey {
+                per_author += 1u64
+            }
+        }
+        let over: bool = total > MaxHeldPosts || bytes_total > MaxHeldBytes || per_author > MaxHeldPerAuthor
+        if !over {
+            break
+        }
+        let drop_idx: Option<u64> = .None
+        let i = 0u64
+        while i < s.held_posts.len() {
+            let h = s.held_posts[i].clone()
+            if h.bytes > 0u64 && h.at.v < now.v {
+                match drop_idx {
+                    .Some(cur) => {
+                        if h.at.v < s.held_posts[cur].at.v {
+                            drop_idx = .Some(i)
+                        }
+                    }
+                    .None => drop_idx = .Some(i),
+                }
+            }
+            i += 1u64
+        }
+        match drop_idx {
+            .Some(idx) => {
+                let kept: Vec<HeldPost> = []
+                let k = 0u64
+                while k < s.held_posts.len() {
+                    if k != idx {
+                        kept.push(s.held_posts[k].clone())
+                    }
+                    k += 1u64
+                }
+                s.held_posts = kept
+            }
+            .None => break,
+        }
+    }
+}
+
+/// Records a shown restricted-channel post (trimmed to the
+/// author and writer tags) for later rejudgement (Go:
+/// recordShownLocked).
+pub fn Session.record_shown(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, wrap_author: nostr.PubKey) -> () {
+    if rumor.kind != s.chat_kind && rumor.kind != KindThread {
+        return ()
+    }
+    match writers_entry_for(s.clone(), channel_id) {
+        .Some(_) => {}
+        .None => return (),
+    }
+    let tags: Vec<nostr.Tag> = []
+    match find_tag(rumor.clone(), "wepoch".clone()) {
+        .Some(t) => tags.push(t.clone()),
+        .None => {}
+    }
+    match find_tag(rumor.clone(), "wcert".clone()) {
+        .Some(t) => tags.push(t.clone()),
+        .None => {}
+    }
+    let entry = ShownPost {
+        channel_id: channel_id,
+        rumor_id: rumor.id,
+        author: rumor.pubkey,
+        tags: tags,
+        wrap_author: wrap_author,
+        at: rumor_millis(rumor.clone()),
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < s.shown_posts.len() {
+        if s.shown_posts[i].rumor_id == rumor.id {
+            existing = .Some(i)
+        }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => s.shown_posts[idx] = entry,
+        .None => s.shown_posts.push(entry),
+    }
+}
+
+/// The held posts in a channel (Go: HeldPosts).
+pub fn Session.held_posts(s: Session, channel_id: [u8; 32]) -> Vec<nostr.Event> {
+    let out: Vec<nostr.Event> = []
+    for held in s.held_posts.clone() {
+        if held.channel_id == channel_id {
+            out.push(held.rumor.clone())
+        }
+    }
+    out
+}
+
+/// Checks a restricted channel's Writers ledger before
+/// folding a wrapped message: a post that does not stand is
+/// held, neither persisted nor emitted (Go:
+/// applyChatFromWrapLocked). The local-send path bypasses
+/// this gate via apply_chat directly.
+pub fn Session.apply_chat_from_wrap(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, wrap_author: nostr.PubKey, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
+    if rumor.kind != s.chat_kind && rumor.kind != KindThread {
+        return s.apply_chat(channel_id, rumor, wrap_author, now)
+    }
+    match find_known_channel(s.clone(), channel_id) {
+        .Some(ch) => {
+            let keys_opt: Option<concord.community.PlaneKeys> = try { .Some(concord.community.chat_keys(s.access.clone(), ch.clone())?) } catch {
+                _ => .None
+            }
+            match keys_opt {
+                .Some(keys) => {
+                    let at = rumor_millis(rumor.clone())
+                    if !s.state.writer_post_stands(channel_id, keys.address, wrap_author, rumor.clone(), at.v) {
+                        hold_post(mut s, channel_id, rumor.clone(), wrap_author, now)
+                        return []
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    s.apply_chat(channel_id, rumor, wrap_author, now)
+}
+
+/// Re-applies held posts a fold change may have made stand,
+/// quietly (no re-emission) (Go: rejudgeHeldPostsLocked).
+pub fn Session.rejudge_held_posts(mut s: Session, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    for held in s.held_posts.clone() {
+        let ch: concord.community.Channel = match find_known_channel(s.clone(), held.channel_id) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let keys_opt: Option<concord.community.PlaneKeys> = try { .Some(concord.community.chat_keys(s.access.clone(), ch.clone())?) } catch {
+            _ => .None
+        }
+        match keys_opt {
+            .Some(keys) => {
+                if s.state.writer_post_stands(held.channel_id, keys.address, held.wrap_author, held.rumor.clone(), held.at.v) {
+                    let kept: Vec<HeldPost> = []
+                    for h in s.held_posts.clone() {
+                        if h.rumor.id != held.rumor.id {
+                            kept.push(h.clone())
+                        }
+                    }
+                    s.held_posts = kept
+                    s.quiet_held = true
+                    let evs = s.apply_chat(held.channel_id, held.rumor.clone(), held.wrap_author, now)
+                    s.quiet_held = false
+                    for ev in evs.clone() {
+                        emitted.push(ev.clone())
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    emitted
+}
+
+/// Withdraws shown posts that no longer stand after a fold
+/// (Go: rejudgeShownPostsLocked).
+pub fn Session.rejudge_shown_posts(mut s: Session) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    for shown in s.shown_posts.clone() {
+        let ch: concord.community.Channel = match find_known_channel(s.clone(), shown.channel_id) {
+            .Some(c) => c,
+            .None => {
+                // A deleted channel can never retract again.
+                let kept: Vec<ShownPost> = []
+                for p in s.shown_posts.clone() {
+                    if p.rumor_id != shown.rumor_id {
+                        kept.push(p.clone())
+                    }
+                }
+                s.shown_posts = kept
+                continue
+            }
+        }
+        match writers_entry_for(s.clone(), shown.channel_id) {
+            .Some(_) => {}
+            .None => {
+                // The ledger retired: nothing can take these back.
+                let kept: Vec<ShownPost> = []
+                for p in s.shown_posts.clone() {
+                    if p.rumor_id != shown.rumor_id {
+                        kept.push(p.clone())
+                    }
+                }
+                s.shown_posts = kept
+                continue
+            }
+        }
+        let keys_opt: Option<concord.community.PlaneKeys> = try { .Some(concord.community.chat_keys(s.access.clone(), ch.clone())?) } catch {
+            _ => .None
+        }
+        match keys_opt {
+            .Some(keys) => {
+                let trimmed = nostr.Event.new()
+                trimmed.pubkey = shown.author
+                trimmed.tags = nostr.Tags { items: shown.tags.clone() }
+                if !s.state.writer_post_stands(shown.channel_id, keys.address, shown.wrap_author, trimmed, shown.at.v) {
+                    let kept: Vec<ShownPost> = []
+                    for p in s.shown_posts.clone() {
+                        if p.rumor_id != shown.rumor_id {
+                            kept.push(p.clone())
+                        }
+                    }
+                    s.shown_posts = kept
+                    emitted.push(.MessageRetracted(MessageRetractedEvent {
+                        community: s.community_id,
+                        channel: shown.channel_id,
+                        id: shown.rumor_id,
+                        author: nostr.ZeroPK,
+                    }))
+                }
+            }
+            .None => {}
+        }
+    }
+    emitted
+}

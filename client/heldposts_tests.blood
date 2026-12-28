@@ -1,0 +1,169 @@
+// Held/shown post tests: writers-gate holding, quiet release
+// on ledger change, shown-post retraction on stop, and open
+// channel pass-through.
+namespace concord.client
+
+priv fn hp_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn hp_session(access: concord.community.Access, owner_pub: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn hp_hex(bytes: Vec<u8>) -> str {
+    let b: [u8] = bytes.clone()
+    std.enc.hex_str(b)
+}
+
+priv fn hp_writer_entry(at_ms: i64, writer_addr: nostr.PubKey, owner_pub: nostr.PubKey) -> concord.community.LedgerEntry needs { nostr.Shim } {
+    concord.community.writer_entry_at(at_ms, 1u64, writer_addr, owner_pub, hp_key(1u8))
+}
+
+priv fn hp_fold_ledger(mut s: Session, owner_pub: nostr.PubKey, cid: [u8; 32], channel_id: [u8; 32], entries: Vec<concord.community.LedgerEntry>) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error } {
+    let eid = concord.community.writers_locator(cid, channel_id)
+    let (version, prev) = next_head(s.clone(), eid)
+    let ledger = concord.community.WritersLedger { channel: channel_id, ledger: entries.clone(), retired: [] }
+    let rumor = concord.community.edition_rumor_marked(owner_pub, concord.community.VskWriters, eid, version, prev, str_to_bytes(ledger.encode()), .None, concord.community.edition_binding(cid), nostr.Timestamp { secs: 1000i64 })?
+    s.apply_edition_buffered(rumor, true)?
+}
+
+priv fn hp_post(alice: nostr.SecretKey, content: str, sec: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let tags = extra_tags.clone()
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = nostr.KindSimpleGroupChatMessage
+    e.pubkey = alice.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+test "held post releases quietly when the ledger backdates the writer" {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
+        let owner = hp_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid = access.identity.id
+        let channel_id: [u8; 32] = [7u8; 32]
+        let s = hp_session(access.clone(), owner_pub, channel_id)?
+        let alice = hp_key(3u8)
+        let alice_pub = alice.public_key()
+        let now = concord.wire.Millis { v: 1000000i64 }
+
+        let (_secret, _signer, writer_addr) = concord.community.mint_writer(channel_id, 1u64)?
+        let sig = concord.community.writer_cert_signature(hp_key(1u8), cid, channel_id, 1u64, alice_pub)?
+        let post_tags: Vec<nostr.Tag> = [
+            nostr.Tag { items: ["wepoch".clone(), "1".clone()] },
+            nostr.Tag { items: ["wcert".clone(), hp_hex(sig)] },
+        ]
+        let post = hp_post(alice, "gated".clone(), 1000i64, post_tags.clone())
+
+        // Ledger v1: the writer window starts after the post.
+        let _f1 = hp_fold_ledger(mut s, owner_pub, cid, channel_id, [hp_writer_entry(2000000i64, writer_addr, owner_pub)])?
+        let held_emitted = s.apply_chat_from_wrap(channel_id, post.clone(), writer_addr, now)
+        assert held_emitted.len() == 0u64
+        assert s.held_posts(channel_id).len() == 1u64
+        assert s.shown_posts.len() == 0u64
+
+        // Ledger v2 backdates the window to before the post:
+        // the rejudge applies it quietly (no MessageEvent).
+        let _f2 = hp_fold_ledger(mut s, owner_pub, cid, channel_id, [
+            hp_writer_entry(500000i64, writer_addr, owner_pub),
+        ])?
+        assert s.held_posts(channel_id).len() == 0u64
+        assert s.shown_posts.len() == 1u64
+        assert s.shown_posts[0u64].rumor_id == post.id
+    }
+}
+
+test "shown post retracts when a stop covers it" {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
+        let owner = hp_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid = access.identity.id
+        let channel_id: [u8; 32] = [7u8; 32]
+        let s = hp_session(access.clone(), owner_pub, channel_id)?
+        let alice = hp_key(3u8)
+        let alice_pub = alice.public_key()
+        let now = concord.wire.Millis { v: 1000000i64 }
+
+        let (_secret, _signer, writer_addr) = concord.community.mint_writer(channel_id, 1u64)?
+        let sig = concord.community.writer_cert_signature(hp_key(1u8), cid, channel_id, 1u64, alice_pub)?
+        let _f1 = hp_fold_ledger(mut s, owner_pub, cid, channel_id, [hp_writer_entry(500000i64, writer_addr, owner_pub)])?
+        let post = hp_post(alice, "standing".clone(), 1000i64, [
+            nostr.Tag { items: ["wepoch".clone(), "1".clone()] },
+            nostr.Tag { items: ["wcert".clone(), hp_hex(sig)] },
+        ])
+        let emitted = s.apply_chat_from_wrap(channel_id, post.clone(), writer_addr, now)
+        let messages = 0u64
+        for ev in emitted.clone() {
+            match ev.clone() {
+                .Message(_) => messages += 1u64,
+                _ => {}
+            }
+        }
+        assert messages == 1u64
+        assert s.shown_posts.len() == 1u64
+
+        // Stop Alice effective before the post: retraction.
+        let stop = concord.community.LedgerEntry {
+            kind: "stop".clone(),
+            at: 900000i64,
+            epoch: 0u64,
+            writer: [0u8; 32],
+            by: owner_pub.bytes,
+            certifier: .None,
+            stop: alice_pub.bytes,
+            from: 0i64,
+            raw: "".clone(),
+        }
+        let fold_emitted = hp_fold_ledger(mut s, owner_pub, cid, channel_id, [
+            hp_writer_entry(500000i64, writer_addr, owner_pub),
+            stop,
+        ])?
+        let retracts = 0u64
+        for ev in fold_emitted.clone() {
+            match ev.clone() {
+                .MessageRetracted(r) => {
+                    assert r.id == post.id
+                    assert r.author == nostr.ZeroPK
+                    retracts += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert retracts == 1u64
+        assert s.shown_posts.len() == 0u64
+    }
+}
+
+test "open channel posts pass through without shown tracking" {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
+        let owner = hp_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let channel_id: [u8; 32] = [7u8; 32]
+        let s = hp_session(access.clone(), owner_pub, channel_id)?
+        let alice = hp_key(3u8)
+        let post = hp_post(alice, "open".clone(), 1000i64, [])
+        let emitted = s.apply_chat_from_wrap(channel_id, post.clone(), alice.public_key(), concord.wire.Millis { v: 1000000i64 })
+        let messages = 0u64
+        for ev in emitted.clone() {
+            match ev.clone() {
+                .Message(_) => messages += 1u64,
+                _ => {}
+            }
+        }
+        assert messages == 1u64
+        assert s.held_posts(channel_id).len() == 0u64
+        assert s.shown_posts.len() == 0u64
+    }
+}

@@ -37,7 +37,7 @@ priv fn mg_meta(name: str) -> concord.community.Metadata {
 }
 
 test "staff gating and grant vac citation" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = mg_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

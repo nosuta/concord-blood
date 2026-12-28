@@ -254,6 +254,10 @@ pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Eve
     if rumor.kind != s.chat_kind {
         return emitted
     }
+    if s.quiet_held {
+        s.record_shown(channel_id, rumor.clone(), wrap_author)
+        return emitted
+    }
     let (quote_id, quote_author) = quote_of(rumor.clone())
     emitted.push(.Message(MessageEvent {
         community: s.community_id,
@@ -271,6 +275,7 @@ pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Eve
         role_mentions: s.state.role_mentions(rumor.clone(), s.account),
         mentions_everyone: s.state.mentions_everyone(rumor.clone()),
     }))
+    s.record_shown(channel_id, rumor.clone(), wrap_author)
     emitted
 }
 
