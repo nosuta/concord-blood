@@ -1,0 +1,252 @@
+// Community List client tests: held-roots decoding and
+// seeding, list-entry access conversion, preserve/rev bumps,
+// and offline move_community. Adapted from Go's
+// communitylist_test.go vectors.
+namespace concord.client
+
+priv fn cl_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn cl_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn cl_snapshot(access: concord.community.Access) -> concord.communitylist.Snapshot {
+    concord.communitylist.Snapshot {
+        owner: access.identity.owner.bytes,
+        owner_salt: access.identity.owner_salt,
+        community_root: access.community_root,
+        root_epoch: access.root_epoch,
+        rev: 3u64,
+        control_pk: .Some(access.control_pk.bytes),
+        control_root: access.control_root.clone(),
+        channels: [],
+        relays: [],
+        name: "Vector".clone(),
+        community_id: .None,
+        custom: Map.new(),
+    }
+}
+
+test "held roots decode and seed public scopes" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = cl_key(1u8)
+            let owner_pub = owner.public_key()
+            let access0 = concord.community.new_access(owner_pub)?
+            let access = concord.community.roll_access(access0.clone())?
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let cid: [u8; 32] = [7u8; 32]
+            s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+            // One usable root, one bad hex row, one current root.
+            let snap = cl_snapshot(access.clone())
+            let good_hex = persist_hex32([9u8; 32])
+            let cur_hex = persist_hex32(access.community_root)
+            let held_custom: Map<str, str> = Map.new()
+            held_custom.insert("held_roots".clone(), "[{\"epoch\":0,\"key\":\"${good_hex}\"},{\"epoch\":1,\"key\":\"zz\"},{\"epoch\":0,\"key\":\"${cur_hex}\"}]".clone())
+            snap.custom = held_custom
+            let roots = held_roots_from_list(snap.clone())
+            assert roots.len() == 2u64
+            assert roots[0u64].epoch == 0u64
+            assert roots[0u64].key == [9u8; 32]
+            let changed = s.seed_held_roots(roots.clone())
+            assert changed
+            let past = s.chat_past_for(cid)
+            assert past.len() == 1u64
+            let prior = access.clone()
+            prior.community_root = [9u8; 32]
+            prior.root_epoch = 0u64
+            let want = concord.community.chat_keys(prior.clone(), concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+            assert past[0u64].address == want.address
+            // Persisted: a restored session reads the same past.
+            let loaded = load_chat_past(access.identity.id, owner_pub)
+            assert loaded.len() == 1u64
+            assert loaded[0u64].address == want.address
+            // Seeding the same root again dedups by address.
+            let _again = s.seed_held_roots([HeldRoot { epoch: 0u64, key: [9u8; 32] }])
+            assert s.chat_past_for(cid).len() == 1u64
+        }
+    }
+}
+
+test "access from list entry converts and validates" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = cl_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let snap = cl_snapshot(access.clone())
+        snap.channels = [concord.communitylist.Channel {
+            id: [7u8; 32],
+            key: [3u8; 32],
+            epoch: 2u64,
+            name: "secret".clone(),
+            custom: Map.new(),
+        }]
+        let entry = concord.communitylist.Entry {
+            community_id: access.identity.id,
+            seed: .None,
+            current: snap.clone(),
+            added_at: 100i64,
+            custom: Map.new(),
+        }
+        match access_from_list_entry(entry.clone()) {
+            .Some((a, channels, names)) => {
+                assert a.identity.id == access.identity.id
+                assert a.identity.owner == owner_pub
+                assert a.community_root == access.community_root
+                assert a.root_epoch == access.root_epoch
+                assert !a.legacy
+                assert channels.len() == 1u64
+                assert channels[0u64].private
+                assert channels[0u64].key == .Some([3u8; 32])
+                assert names.len() == 1u64
+                assert names[0u64].name == "secret"
+            }
+            .None => { assert false },
+        }
+        // A zero owner fails validation.
+        let bad_snap = snap.clone()
+        bad_snap.owner = [0u8; 32]
+        let bad_entry = concord.communitylist.Entry {
+            community_id: access.identity.id,
+            seed: .None,
+            current: bad_snap.clone(),
+            added_at: 100i64,
+            custom: Map.new(),
+        }
+        match access_from_list_entry(bad_entry.clone()) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "preserve list entry bumps rev only on content change" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = cl_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let prev_snap = cl_snapshot(access.clone())
+        let prev = concord.communitylist.Entry {
+            community_id: access.identity.id,
+            seed: .Some(prev_snap.clone()),
+            current: prev_snap.clone(),
+            added_at: 42i64,
+            custom: Map.new(),
+        }
+        prev.custom.insert("other".clone(), "\"keep\"".clone())
+        // Same content: rev and added_at preserved, customs merged.
+        let same = preserve_list_entry(prev.clone(), prev.clone())
+        assert same.added_at == 42i64
+        assert same.current.rev == 3u64
+        match same.custom.get_view("other".clone()) {
+            .Some(_) => {},
+            .None => { assert false },
+        }
+        // Changed name: rev bumps by one.
+        let changed_snap = prev_snap.clone()
+        changed_snap.name = "Renamed".clone()
+        let changed = concord.communitylist.Entry {
+            community_id: access.identity.id,
+            seed: .None,
+            current: changed_snap.clone(),
+            added_at: 99i64,
+            custom: Map.new(),
+        }
+        let bumped = preserve_list_entry(changed.clone(), prev.clone())
+        assert bumped.current.rev == 4u64
+        assert bumped.added_at == 42i64
+        match bumped.seed.clone() {
+            .Some(seed) => assert seed.rev == 3u64,
+            .None => { assert false },
+        }
+    }
+}
+
+// Live smoke (opt-in): set BLOOD_LIVE_RELAY to a relay URL to
+// run the publish -> fresh-client sync round-trip against it.
+// Skipped otherwise, so the default suite never touches the
+// network (mirrors nostr-blood's live-relay smoke pattern).
+test "live publish then sync opens the membership" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            // A fresh random key per run: a fixed test key may
+            // already carry a public Community List on stock
+            // relays, which the sync read would also merge.
+            let owner = nostr.SecretKey.generate()?
+            let owner_pub = owner.public_key()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let owner2 = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => {
+                    assert false
+                    nostr.SecretKey.zero()
+                }
+            }
+            let signer = signer_copy_of(owner.clone())
+            let c1 = new_client(default_config())?
+            let _added1 = c1.add_account(move owner)?
+            let created: bool = try { c1.create_community(owner_pub, default_community_options(), now)? } catch {
+                _ => false,
+            }
+            assert created
+            // A fresh client over the same store (a second
+            // device) recovers the membership from the relay.
+            let cfg2 = default_config()
+            cfg2.relays = [relay.clone()]
+            let c2 = new_client(cfg2)?
+            let _added2 = c2.add_account(move owner2)?
+            let pool = nostr.transport.Pool.new()
+            let comm_id = c1.sessions[0u64].community_id
+            let published: bool = c1.publish_community_list(mut pool, [relay.clone()], cl_config(), owner_pub, signer.clone(), now, 20000u64)
+            assert published
+            let opened = c2.sync_community_list(mut pool, cl_config(), owner_pub, signer.clone(), now, 20000u64)
+            pool.close("test")
+            assert opened.len() == 1u64
+            assert opened[0u64] == comm_id
+            match c2.session_for(owner_pub, comm_id) {
+                .Some(s) => assert s.community_id == comm_id,
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "move community persists order offline" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = cl_key(1u8)
+            let owner_pub = owner.public_key()
+            let access_a = concord.community.new_access(owner_pub)?
+            let access_b = concord.community.new_access(owner_pub)?
+            let signer = nostr.KeySigner.new(move owner)
+            let c = new_client(default_config())?
+            c.sessions.push(new_session(owner_pub, access_a.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?)
+            c.sessions.push(new_session(owner_pub, access_b.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?)
+            let pool = nostr.transport.Pool.new()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let moved = c.move_community(mut pool, cl_config(), owner_pub, signer.clone(), access_b.identity.id, [0u8; 32], access_a.identity.id, now, 100u64)
+            pool.close("test")
+            assert moved
+            let (order_b, at_b) = load_community_order(access_b.identity.id, owner_pub)
+            assert order_b.len() != 0u64
+            assert at_b == now.v
+            match c.session_for(owner_pub, access_b.identity.id) {
+                .Some(s) => assert s.order == order_b,
+                .None => { assert false },
+            }
+        }
+    }
+}

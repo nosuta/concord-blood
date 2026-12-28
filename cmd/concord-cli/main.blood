@@ -574,13 +574,23 @@ priv fn cli_cmd_create(mut c: concord.client.Client, mut pool: nostr.transport.P
     true
 }
 
-priv fn cli_cmd_communities(mut c: concord.client.Client, mut pool: nostr.transport.Pool, me: nostr.PubKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_communities(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
     let restored: bool = try { c.restore(now)?; true } catch {
         _ => false,
     }
     if !restored {
         let _e = cli_err("error: communities: restore failed".clone())
         return false
+    }
+    // Recover memberships held on other devices (Go: warmup's
+    // list step). Best-effort and only with relays configured.
+    if g.relays.len() != 0u64 {
+        match cli_signer(author_key.clone()) {
+            .Some(signer) => {
+                let _opened = c.sync_community_list(mut pool, cli_ws_config(), me, signer, now, 20000u64)
+            }
+            .None => {}
+        }
     }
     let ids: Vec<[u8; 32]> = []
     for sess in c.sessions.clone() {
@@ -1981,7 +1991,7 @@ priv fn cli_dispatch(mut c: concord.client.Client, mut pool: nostr.transport.Poo
         return cli_cmd_create(mut c, mut pool, g.clone(), me, author_key.clone(), now)
     }
     if cmd == "communities" {
-        return cli_cmd_communities(mut c, mut pool, me, now)
+        return cli_cmd_communities(mut c, mut pool, g.clone(), me, author_key.clone(), now)
     }
     if cmd == "channels" {
         return cli_cmd_channels(mut c, mut pool, g.clone(), me, now)

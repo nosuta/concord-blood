@@ -1,0 +1,741 @@
+// Community List sync and publish. Ported from
+// ../concord-go/client/communitylist.go (PublishCommunityList,
+// SyncCommunityList, MoveCommunity, held-roots seeding).
+//
+// Blood adaptation: the pool, relays, and signer are explicit
+// parameters (Go reads them off the client config/keyring);
+// failures fold to best-effort outcomes (false / empty /
+// skipped entries) matching the sync tolerance elsewhere, and
+// the NIP-65 relay cache is replaced by a direct dm_own_relays
+// fetch. Warmup (Go's sweep driver) rides a later slice, so
+// frontends call sync_community_list explicitly.
+namespace concord.client
+
+/// One root key the Community List still carries from an
+/// earlier epoch (Go: heldRoot).
+pub struct HeldRoot {
+    pub epoch: u64,
+    pub key: [u8; 32],
+}
+
+priv fn list_replace_session(mut c: Client, account: nostr.PubKey, id: [u8; 32], sess: Session) -> () {
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].account == account && c.sessions[i].community_id == id {
+            c.sessions[i] = sess.clone()
+        }
+        i += 1u64
+    }
+}
+
+priv fn list_session_relays(c: Client, account: nostr.PubKey) -> Vec<str> {
+    let relays: Vec<str> = []
+    for sess in c.sessions.clone() {
+        if sess.account == account {
+            for r in sess.relays.clone() {
+                let dup = false
+                for prior in relays.clone() {
+                    if prior == r {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    relays.push(r.clone())
+                }
+            }
+        }
+    }
+    relays
+}
+
+/// The relay set a Community List read uses: configured relays,
+/// the account's NIP-65 write relays, open sessions' relays,
+/// and the stock dictionary relays (Go: accountRelays +
+/// fetchCommunityList's stock merge).
+priv fn list_read_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let own = c.dm_own_relays(mut pool, account, config.clone(), timeout_ms)
+    merge_relays([c.config.relays.clone(), own, list_session_relays(c.clone(), account), concord.invite.stock_relays()])
+}
+
+/// The relay set for a personal Community List change (leave,
+/// forget, rail reorder): configured + NIP-65 write + stock,
+/// never a community's own relays (Go: personalListRelays).
+priv fn list_personal_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let own = c.dm_own_relays(mut pool, account, config.clone(), timeout_ms)
+    merge_relays([c.config.relays.clone(), own, concord.invite.stock_relays()])
+}
+
+priv fn list_fetch_from(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, timeout_ms: u64) -> concord.communitylist.Fragment needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let empty = concord.communitylist.Fragment.new()
+    if relays.len() == 0u64 {
+        return empty
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([concord.communitylist.KindCommunityList])
+    filter.authors = .Some([account])
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let fragments: Vec<concord.communitylist.Fragment> = []
+    for ev in events.clone() {
+        let opened: Option<(concord.communitylist.Fragment, i64)> = try { .Some(concord.communitylist.open_event_keyer(ev.clone(), signer.clone())?) } catch {
+            _ => .None,
+        }
+        match opened {
+            .Some((frag, _idx)) => fragments.push(frag.clone()),
+            .None => {}
+        }
+    }
+    if fragments.len() == 0u64 {
+        return empty
+    }
+    concord.communitylist.merge(fragments.clone())
+}
+
+/// Snapshots one open session as a list membership (Go:
+/// entryFromSession + snapshotFromSession).
+priv fn entry_from_session(s: Session, added_at: i64) -> concord.communitylist.Entry {
+    let access = s.access.clone()
+    let channels: Vec<concord.communitylist.Channel> = []
+    for ch in s.channels() {
+        match ch.key.clone() {
+            .Some(key) => channels.push(concord.communitylist.Channel {
+                id: ch.id,
+                key: key,
+                epoch: ch.epoch,
+                name: s.channel_name(ch.id),
+                custom: Map.new(),
+            }),
+            .None => {}
+        }
+    }
+    let control_pk: Option<[u8; 32]> = if access.control_pk != nostr.ZeroPK {
+        .Some(access.control_pk.bytes)
+    } else {
+        .None
+    }
+    let meta_name: str = match s.metadata() {
+        .Some(m) => m.name.clone(),
+        .None => "".clone(),
+    }
+    let snapshot = concord.communitylist.Snapshot {
+        owner: access.identity.owner.bytes,
+        owner_salt: access.identity.owner_salt,
+        community_root: access.community_root,
+        root_epoch: access.root_epoch,
+        rev: 0u64,
+        control_pk: control_pk,
+        control_root: access.control_root.clone(),
+        channels: channels,
+        relays: s.relays.clone(),
+        name: meta_name.clone(),
+        community_id: .None,
+        custom: Map.new(),
+    }
+    let entry = concord.communitylist.Entry {
+        community_id: access.identity.id,
+        seed: .None,
+        current: snapshot,
+        added_at: added_at,
+        custom: Map.new(),
+    }
+    if s.order.len() != 0u64 {
+        let with_order: Option<Map<str, str>> = try { .Some(concord.ordering.set(entry.custom.clone(), s.order.clone())?) } catch {
+            _ => .None,
+        }
+        match with_order {
+            .Some(m) => {
+                entry.custom = m
+                entry.custom = concord.ordering.set_at(entry.custom.clone(), s.order_at)
+            }
+            .None => {}
+        }
+    }
+    entry
+}
+
+/// Carries over the client-specific fields another client
+/// wrote into a membership (Go: preserveListEntry).
+priv fn preserve_list_entry(next_in: concord.communitylist.Entry, prev: concord.communitylist.Entry) -> concord.communitylist.Entry {
+    let next = next_in.clone()
+    next.added_at = prev.added_at
+    next.current.rev = prev.current.rev
+    if !next.current.same_content(prev.current.clone()) {
+        next.current.rev = prev.current.rev + 1u64
+    }
+    match next.seed.clone() {
+        .None => {
+            next.seed = prev.seed.clone()
+        }
+        .Some(seed) => {
+            match prev.seed.clone() {
+                .Some(prev_seed) => {
+                    let merged_seed = seed.clone()
+                    merged_seed.custom = merge_raw_fields(prev_seed.custom.clone(), merged_seed.custom.clone())
+                    next.seed = .Some(merged_seed)
+                }
+                .None => {}
+            }
+        }
+    }
+    next.custom = merge_raw_fields(prev.custom.clone(), next.custom.clone())
+    next.current.custom = merge_raw_fields(prev.current.custom.clone(), next.current.custom.clone())
+    let i = 0u64
+    while i < next.current.channels.len() {
+        let j = 0u64
+        while j < prev.current.channels.len() {
+            if next.current.channels[i].id == prev.current.channels[j].id {
+                next.current.channels[i].custom = merge_raw_fields(prev.current.channels[j].custom.clone(), next.current.channels[i].custom.clone())
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    next
+}
+
+/// Republishes the account's Community List to an explicit
+/// relay set (Go: publishCommunityListTo). Merges remote
+/// entries and tombstones, refreshes this client's sessions,
+/// drops tombstoned memberships, and republishes every
+/// fragment index the previous list used. Best-effort:
+/// returns false on any failure.
+pub fn Client.publish_community_list_to(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, extra_tombstones: Vec<concord.communitylist.Tombstone>, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    if relays.len() == 0u64 {
+        return false
+    }
+    let merged = list_fetch_from(mut pool, relays.clone(), config.clone(), account, signer.clone(), timeout_ms)
+    // Addressable events replace by created_at: keep the next
+    // write strictly newer than every fragment just read.
+    let at_secs = if merged.created_at.secs >= at.v / 1000i64 {
+        merged.created_at.secs + 1i64
+    } else {
+        at.v / 1000i64
+    }
+    let at_ts = nostr.Timestamp { secs: at_secs }
+    let entries: Vec<concord.communitylist.Entry> = merged.entries.clone()
+    for sess in c.sessions.clone() {
+        if sess.account != account {
+            continue
+        }
+        let fresh = entry_from_session(sess.clone(), at_secs)
+        let found: Option<u64> = .None
+        let i = 0u64
+        while i < entries.len() {
+            if entries[i].community_id == fresh.community_id {
+                found = .Some(i)
+            }
+            i += 1u64
+        }
+        match found {
+            .Some(idx) => entries[idx] = preserve_list_entry(fresh.clone(), entries[idx].clone()),
+            .None => entries.push(fresh.clone()),
+        }
+    }
+    let tombstones = merge_tombstones(merge_tombstones(merged.tombstones.clone(), extra_tombstones.clone()), load_local_tombstones(account))
+    // Do not resurrect a membership tombstoned at or after it
+    // was added.
+    let kept: Vec<concord.communitylist.Entry> = []
+    for entry in entries.clone() {
+        let drop = false
+        for t in tombstones.clone() {
+            if t.community_id == entry.community_id && entry.added_at <= t.removed_at {
+                drop = true
+            }
+        }
+        if !drop {
+            kept.push(entry.clone())
+        }
+    }
+    let fragments = concord.communitylist.pack(kept.clone(), tombstones.clone())
+    if fragments.len() != 0u64 {
+        fragments[0u64].custom = merge_raw_fields(merged.custom.clone(), fragments[0u64].custom.clone())
+    }
+    let merged_frags: u64 = if merged.frags > 0i64 {
+        merged.frags.to_u64()
+    } else {
+        0u64
+    }
+    let count = if merged_frags > fragments.len() {
+        merged_frags
+    } else {
+        fragments.len()
+    }
+    let i = 0u64
+    while i < count {
+        let fragment = if i < fragments.len() {
+            let f = fragments[i].clone()
+            f.frags = count.to_i64()
+            f
+        } else {
+            let f = concord.communitylist.Fragment.new()
+            f.frags = count.to_i64()
+            f
+        }
+        let ev_opt: Option<nostr.Event> = try { .Some(concord.communitylist.encode_event_keyer(fragment.clone(), i.to_i64(), signer.clone(), at_ts)?) } catch {
+            _ => .None,
+        }
+        let ev = match ev_opt {
+            .Some(e) => e,
+            .None => return false,
+        }
+        if !publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Publishes the account's Community List to the configured
+/// relays (Go: PublishCommunityList).
+pub fn Client.publish_community_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    c.publish_community_list_to(mut pool, relays.clone(), config.clone(), account, signer.clone(), at, [], timeout_ms)
+}
+
+/// Publishes the account's Community List to its personal relay
+/// set (own + stock, never a community's) (Go:
+/// publishCommunityListPersonal).
+pub fn Client.publish_community_list_personal(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, extra_tombstones: Vec<concord.communitylist.Tombstone>, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let relays = list_personal_relays(mut c, mut pool, account, config.clone(), timeout_ms)
+    c.publish_community_list_to(mut pool, relays.clone(), config.clone(), account, signer.clone(), at, extra_tombstones.clone(), timeout_ms)
+}
+
+priv fn held_scan_int(b: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 58u8) {
+        i += 1u64
+    }
+    if i >= b.len() || b[i] < 48u8 || b[i] > 57u8 {
+        return .None
+    }
+    let value = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        value = value * 10u64 + (b[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some((value, i))
+}
+
+priv fn held_scan_string(b: [u8], start: u64) -> Option<(str, u64)> {
+    let i = start
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 58u8) {
+        i += 1u64
+    }
+    if i >= b.len() || b[i] != 34u8 {
+        return .None
+    }
+    i += 1u64
+    let out: Vec<u8> = []
+    while i < b.len() && b[i] != 34u8 {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            i += 1u64
+        }
+        out.push(b[i])
+        i += 1u64
+    }
+    if i >= b.len() {
+        return .None
+    }
+    let text: str = try { std.text.from_utf8(out)? } catch {
+        _ => return .None,
+    }
+    .Some((text, i + 1u64))
+}
+
+priv fn held_find(b: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0u64 || b.len() < needle.len() {
+        return .None
+    }
+    let i = from
+    while i + needle.len() <= b.len() {
+        let matched = true
+        let k = 0u64
+        while k < needle.len() {
+            if b[i + k] != needle[k] {
+                matched = false
+            }
+            k += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes the Armada `held_roots` extension from a snapshot's
+/// preserved custom fields (Go: heldRootsFromList): one
+/// {epoch, key-hex} row per retained root epoch.
+pub fn held_roots_from_list(snap: concord.communitylist.Snapshot) -> Vec<HeldRoot> needs { nostr.Shim } {
+    let out: Vec<HeldRoot> = []
+    let raw: str = match snap.custom.get_view("held_roots".clone()) {
+        .Some(v) => v.to_owned(),
+        .None => return out,
+    }
+    if raw.len() == 0u64 {
+        return out
+    }
+    let b: [u8] = raw.clone()
+    let epoch_pat: [u8] = [34u8, 101u8, 112u8, 111u8, 99u8, 104u8, 34u8]
+    let key_pat: [u8] = [34u8, 107u8, 101u8, 121u8, 34u8]
+    let pos = 0u64
+    while pos < b.len() {
+        let seg_start = match held_find(b, [123u8], pos) {
+            .Some(s) => s,
+            .None => break,
+        }
+        let seg_end = match held_find(b, [125u8], seg_start) {
+            .Some(e) => e,
+            .None => break,
+        }
+        let epoch_at = held_find(b, epoch_pat, seg_start)
+        let key_at = held_find(b, key_pat, seg_start)
+        match epoch_at {
+            .Some(ea) => {
+                if ea >= seg_end {
+                    pos = seg_end + 1u64
+                    continue
+                }
+                let colon = ea + epoch_pat.len()
+                match held_scan_int(b, colon) {
+                    .Some((epoch, _after)) => {
+                        match key_at {
+                            .Some(ka) => {
+                                if ka < seg_end {
+                                    let kcolon = ka + key_pat.len()
+                                    match held_scan_string(b, kcolon) {
+                                        .Some((hex_key, _after2)) => {
+                                            let decoded: Option<Vec<u8>> = try { .Some(nostr.hex_decode(hex_key.clone())?) } catch {
+                                                _ => .None,
+                                            }
+                                            match decoded {
+                                                .Some(bytes) => {
+                                                    if bytes.len() == 32u64 {
+                                                        let key: [u8; 32] = [0u8; 32]
+                                                        let ki = 0u64
+                                                        while ki < 32u64 {
+                                                            key[ki] = bytes[ki]
+                                                            ki += 1u64
+                                                        }
+                                                        out.push(HeldRoot { epoch: epoch, key: key })
+                                                    }
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        pos = seg_end + 1u64
+    }
+    out
+}
+
+/// Registers the Chat Plane scopes of every retained root
+/// epoch for this session's public channels as superseded
+/// scopes, so history reads cover them unchanged (Go:
+/// seedHeldRoots). Returns whether anything changed.
+pub fn Session.seed_held_roots(mut s: Session, roots: Vec<HeldRoot>) -> bool needs { nostr.Shim, concord.store.Store } {
+    if roots.len() == 0u64 {
+        return false
+    }
+    let changed = false
+    let access0 = s.access.clone()
+    for root in roots.clone() {
+        if root.epoch == access0.root_epoch || root.key == access0.community_root {
+            continue
+        }
+        let prior = access0.clone()
+        prior.community_root = root.key
+        prior.root_epoch = root.epoch
+        for ch in s.channels.clone() {
+            if ch.private {
+                continue
+            }
+            let pub_ch = concord.community.Channel { id: ch.id, private: false, key: .None, epoch: 0u64 }
+            s.remember_channel_scope(ch.id, prior.clone(), pub_ch.clone())
+            changed = true
+        }
+    }
+    if changed {
+        let _persisted: bool = try { persist_chat_past(s.clone())?; true } catch {
+            _ => false,
+        }
+    }
+    changed
+}
+
+/// Converts one merged membership snapshot into member-side
+/// access material and its channel key set (Go:
+/// accessFromListEntry). None when the snapshot is invalid.
+pub fn access_from_list_entry(entry: concord.communitylist.Entry) -> Option<(concord.community.Access, Vec<concord.community.Channel>, Vec<concord.client.ChannelName>)> needs { nostr.Shim } {
+    let snap = entry.current.clone()
+    let control_pk: nostr.PubKey = match snap.control_pk.clone() {
+        .Some(bytes) => nostr.PubKey { bytes: bytes },
+        .None => nostr.ZeroPK,
+    }
+    let access = concord.community.Access {
+        identity: concord.community.Identity {
+            id: entry.community_id,
+            owner: nostr.PubKey { bytes: snap.owner },
+            owner_salt: snap.owner_salt,
+        },
+        community_root: snap.community_root,
+        root_epoch: snap.root_epoch,
+        control_pk: control_pk,
+        control_root: snap.control_root.clone(),
+        legacy: match snap.control_pk.clone() {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+    let valid: bool = try { access.validate()?; true } catch {
+        _ => false,
+    }
+    if !valid {
+        return .None
+    }
+    let channels: Vec<concord.community.Channel> = []
+    let names: Vec<concord.client.ChannelName> = []
+    for ch in snap.channels.clone() {
+        channels.push(concord.community.Channel { id: ch.id, private: true, key: .Some(ch.key), epoch: ch.epoch })
+        if ch.name.len() != 0u64 {
+            names.push(concord.client.ChannelName { channel_id: ch.id, name: ch.name.clone() })
+        }
+    }
+    .Some((access, channels, names))
+}
+
+priv fn seed_order_from_entry(mut s: Session, entry: concord.communitylist.Entry) -> () needs { concord.store.Store } {
+    match concord.ordering.get(entry.custom.clone()) {
+        .Some(remote_key) => {
+            let remote_at: i64 = match concord.ordering.get_at(entry.custom.clone()) {
+                .Some(t) => t,
+                .None => 0i64,
+            }
+            let has_local = s.order.len() != 0u64
+            if concord.ordering.newer(remote_at, s.order_at, has_local) {
+                s.set_order(remote_key.clone(), remote_at)
+                let _persisted: bool = try { persist_community_order(s.community_id, s.account, remote_key.clone(), remote_at)?; true } catch {
+                    _ => false,
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Fetches the account's self-encrypted Community List,
+/// decrypts and merges its fragments, and opens a session
+/// for every membership this client does not already hold
+/// (Go: SyncCommunityList). Local leave tombstones win over
+/// relay copies. Returns the community ids newly opened.
+pub fn Client.sync_community_list(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> Vec<[u8; 32]> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let opened_ids: Vec<[u8; 32]> = []
+    let relays = list_read_relays(mut c, mut pool, account, config.clone(), timeout_ms)
+    let merged = list_fetch_from(mut pool, relays.clone(), config.clone(), account, signer.clone(), timeout_ms)
+    let local = load_local_tombstones(account)
+    if local.len() != 0u64 {
+        let local_frag = concord.communitylist.Fragment {
+            frags: 0i64,
+            entries: [],
+            tombstones: local.clone(),
+            custom: Map.new(),
+            index: 0i64,
+            created_at: nostr.Timestamp { secs: 0i64 },
+        }
+        merged = concord.communitylist.merge([merged.clone(), local_frag.clone()])
+    }
+    if merged.entries.len() == 0u64 {
+        return opened_ids
+    }
+    for entry in merged.entries.clone() {
+        let parsed = match access_from_list_entry(entry.clone()) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let (access, channels, names) = parsed
+        let held = held_roots_from_list(entry.current.clone())
+        let comm_id = access.identity.id
+        match c.session_for(account, comm_id) {
+            .Some(existing) => {
+                let sess = existing.clone()
+                sess.seed_metadata(entry.current.name.clone(), entry.current.relays.clone())
+                let mut_s = sess.clone()
+                seed_order_from_entry(mut mut_s, entry.clone())
+                mut_s.seed_held_roots(held.clone())
+                list_replace_session(mut c, account, comm_id, mut_s.clone())
+                let _persisted: bool = try { persist_session(mut_s.clone())?; true } catch {
+                    _ => false,
+                }
+            }
+            .None => {
+                let opened_flag: bool = try { c.open_session(account, access.clone(), entry.current.relays.clone(), channels.clone(), names.clone(), now)?; true } catch {
+                    _ => false,
+                }
+                if opened_flag {
+                    match c.session_for(account, comm_id) {
+                        .Some(sess) => {
+                            sess.seed_metadata(entry.current.name.clone(), entry.current.relays.clone())
+                            let mut_s = sess.clone()
+                            seed_order_from_entry(mut mut_s, entry.clone())
+                            mut_s.seed_held_roots(held.clone())
+                            list_replace_session(mut c, account, comm_id, mut_s.clone())
+                            let _persisted: bool = try { persist_session(mut_s.clone())?; true } catch {
+                                _ => false,
+                            }
+                        }
+                        .None => {}
+                    }
+                    opened_ids.push(comm_id)
+                }
+            }
+        }
+    }
+    opened_ids
+}
+
+priv fn ordered_account_sessions(c: Client, account: nostr.PubKey) -> Vec<Session> {
+    let sessions: Vec<Session> = []
+    for sess in c.sessions.clone() {
+        if sess.account == account {
+            sessions.push(sess.clone())
+        }
+    }
+    let items: Vec<concord.ordering.Item> = []
+    for sess in sessions.clone() {
+        items.push(concord.ordering.Item {
+            key: sess.order.clone(),
+            has_key: sess.order.len() != 0u64,
+            pos: 0i64,
+            has_pos: false,
+            name: "".clone(),
+            id: persist_hex32(sess.community_id),
+        })
+    }
+    let i = 1u64
+    while i < sessions.len() {
+        let key_sess = sessions[i].clone()
+        let key_item = items[i].clone()
+        let j = i
+        while j > 0u64 && concord.ordering.less(key_item.clone(), items[j - 1u64].clone()) {
+            sessions[j] = sessions[j - 1u64].clone()
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        sessions[j] = key_sess
+        items[j] = key_item
+        i += 1u64
+    }
+    sessions
+}
+
+/// Reorders a membership in the account's Community List by
+/// minting a fractional index between the given neighbours
+/// and republishing the list (Go: MoveCommunity). Either
+/// neighbour may be zero to mean the start or the end. The
+/// republish is best-effort: the local order is persisted
+/// first. Returns whether the move happened.
+pub fn Client.move_community(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, id: [u8; 32], before: [u8; 32], after: [u8; 32], at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    if id == before || id == after {
+        return false
+    }
+    let ordered = ordered_account_sessions(c.clone(), account)
+    let known = false
+    for sess in ordered.clone() {
+        if sess.community_id == id {
+            known = true
+        }
+    }
+    if !known {
+        return false
+    }
+    // Backfill once when any membership lacks a rail-order key.
+    let needs_backfill = false
+    for sess in ordered.clone() {
+        if sess.order.len() == 0u64 {
+            needs_backfill = true
+        }
+    }
+    if needs_backfill {
+        let keys_opt: Option<Vec<str>> = try { .Some(concord.ordering.between_n("".clone(), "".clone(), ordered.len())?) } catch {
+            _ => .None,
+        }
+        match keys_opt {
+            .Some(keys) => {
+                let i = 0u64
+                while i < ordered.len() {
+                    let target = ordered[i].clone()
+                    target.set_order(keys[i].clone(), at.v)
+                    list_replace_session(mut c, account, target.community_id, target.clone())
+                    let _p: bool = try { persist_community_order(target.community_id, account, keys[i].clone(), at.v)?; true } catch {
+                        _ => false,
+                    }
+                    i += 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    let refreshed = ordered_account_sessions(c.clone(), account)
+    let order_of = refreshed.clone()
+    let before_key: str = if before == [0u8; 32] {
+        "".clone()
+    } else {
+        let found_key: Option<str> = .None
+        for sess in order_of.clone() {
+            if sess.community_id == before {
+                found_key = .Some(sess.order.clone())
+            }
+        }
+        match found_key {
+            .Some(k) => k,
+            .None => return false,
+        }
+    }
+    let after_key: str = if after == [0u8; 32] {
+        "".clone()
+    } else {
+        let found_key: Option<str> = .None
+        for sess in order_of.clone() {
+            if sess.community_id == after {
+                found_key = .Some(sess.order.clone())
+            }
+        }
+        match found_key {
+            .Some(k) => k,
+            .None => return false,
+        }
+    }
+    let key_opt: Option<str> = try { .Some(concord.ordering.between(before_key.clone(), after_key.clone())?) } catch {
+        _ => .None,
+    }
+    let key = match key_opt {
+        .Some(k) => k,
+        .None => return false,
+    }
+    match c.session_for(account, id) {
+        .Some(target_in) => {
+            let target = target_in.clone()
+            target.set_order(key.clone(), at.v)
+            list_replace_session(mut c, account, id, target.clone())
+            let _p: bool = try { persist_community_order(id, account, key.clone(), at.v)?; true } catch {
+                _ => false,
+            }
+        }
+        .None => return false,
+    }
+    let _published: bool = c.publish_community_list_personal(mut pool, config.clone(), account, signer.clone(), at, [], timeout_ms)
+    true
+}

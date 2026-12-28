@@ -326,6 +326,12 @@ are this repo's gate (see AGENTS.md).
       (`client/foldsnapshot.blood`: persisted state snapshot
       with wrap-set digest, byte-identical Go envelope, Load
       restore-or-fold wired into warm-open and sync).
+      CommunityList sync landed too (`client/communitylist.blood`:
+      publish/fetch/merge of the self-encrypted list, session
+      snapshot entries with preserve/rev handling, held-roots
+      seeding into chatPast, rail-order seeding and MoveCommunity;
+      leave publishes the personal tombstone list; CLI communities
+      syncs best-effort when relays are configured).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so

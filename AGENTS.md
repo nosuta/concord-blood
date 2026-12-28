@@ -152,6 +152,6 @@ media upload, paged sync/run pump, leave tombstones, key backfills
 and held-post rejudgement, retained chatPast scopes,
 expired/trim maintenance, client rekey, CLI verification shell
 (remaining commands ported) + cross-impl checks, dissolution
-ingest, genesis, discover, fold snapshot); Run loop driver remains.
+ingest, genesis, discover, fold snapshot, communitylist sync); Run loop driver remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).
