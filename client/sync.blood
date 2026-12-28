@@ -6,9 +6,10 @@
 // frontend scoped task repeatedly calling run_once (subscribe
 // if needed, poll once, release due holds); sync is one
 // fetch+store+fold pass per scope with the store cursor as
-// the since bound. The store Syncer paging (short-page stops,
-// widening windows) and expired/trim maintenance ride later
-// slices.
+// the since bound, followed by the expired-purge/trim
+// maintenance pass (maintenance.blood). The store Syncer
+// paging (short-page stops, widening windows) rides a later
+// slice.
 namespace concord.client
 
 /// The outcome of one sync pass (Go: SyncResult).
@@ -95,6 +96,23 @@ priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<
         let folded = fold_scope_wraps(mut s, scope.clone(), now)
         for ev in folded.clone() {
             emitted.push(ev.clone())
+        }
+    }
+    // CORD-08 §3 maintenance (Go: Sync's purge then trim):
+    // drop expired chat wraps and bound each chat scope to its
+    // newest tail. Failures surface as error events; the pass
+    // still folds, adopts public channels, and announces.
+    let purged: bool = try { s.purge_expired(now)?; true } catch {
+        _ => false,
+    }
+    if !purged {
+        emitted.push(error_event(s.community_id, "sync".clone(), "purge expired failed".clone()))
+    } else {
+        let trimmed: bool = try { s.trim_channel_history(0u64)?; true } catch {
+            _ => false,
+        }
+        if !trimmed {
+            emitted.push(error_event(s.community_id, "sync".clone(), "trim history failed".clone()))
         }
     }
     s.adopt_public_channels()

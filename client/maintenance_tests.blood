@@ -1,0 +1,204 @@
+// History maintenance tests: expired-wrap purge (chat planes
+// only), newest-tail trim with the boundary-second rule and
+// the default retention, and the sync pass wiring. Adapted
+// from Go's TestPurgeExpired tail (client_test.go) and
+// TestTrimChannelHistory* (history_test.go).
+namespace concord.client
+
+priv fn mt_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn mt_session(owner_pub: nostr.PubKey, access: concord.community.Access, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn mt_wrap(id: nostr.ID, kind: nostr.Kind, secs: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event {
+    let e = nostr.Event.new()
+    e.id = id
+    e.kind = kind
+    e.created_at = nostr.Timestamp { secs: secs }
+    e.content = "wrap".clone()
+    e.tags = nostr.Tags { items: extra_tags.clone() }
+    e
+}
+
+priv fn mt_id(first: u8, second: u8) -> nostr.ID {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    bytes[1u64] = second
+    nostr.ID { bytes: bytes }
+}
+
+priv fn mt_rumor(sk: nostr.SecretKey, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = nostr.KindSimpleGroupChatMessage
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: [concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 })] }
+    e.id = e.get_id()
+    e
+}
+
+priv fn mt_seed(scope: concord.store.Scope, rumor: nostr.Event) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: rumor.clone() }])?
+    concord.store.Store.put_rumors([concord.store.Rumor { scope: scope.clone(), id: rumor.id, event: rumor.clone() }])?
+}
+
+test "purge_expired removes expired chat wraps only" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = mt_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = mt_session(owner_pub, access.clone(), cid)?
+            let chat = s.chat_scope(cid)?
+
+            // An expired wrap stored directly (CORD-08 §3), a
+            // durable one, and one expiring later.
+            let expired_wrap = mt_wrap(mt_id(0xE1u8, 1u8), nostr.KindGiftWrap, 1000i64, [
+                nostr.Tag { items: ["expiration".clone(), "1002".clone()] },
+            ])
+            let durable_wrap = mt_wrap(mt_id(0xE2u8, 2u8), nostr.KindGiftWrap, 1000i64, [])
+            let future_wrap = mt_wrap(mt_id(0xE3u8, 3u8), nostr.KindGiftWrap, 1000i64, [
+                nostr.Tag { items: ["expiration".clone(), "3000".clone()] },
+            ])
+            concord.store.Store.put([
+                concord.store.Event { scope: chat.clone(), event: expired_wrap.clone() },
+                concord.store.Event { scope: chat.clone(), event: durable_wrap.clone() },
+                concord.store.Event { scope: chat.clone(), event: future_wrap.clone() },
+            ])?
+            // The same expired wrap under a non-chat plane is
+            // not maintenance's business.
+            let guest = concord.community.guestbook_keys(access.clone())?
+            let guest_scope = concord.store.Scope { community: s.community_id, address: guest.address }
+            concord.store.Store.put([concord.store.Event { scope: guest_scope.clone(), event: expired_wrap.clone() }])?
+
+            let removed = s.purge_expired(concord.wire.Millis { v: 1500000i64 })?
+            assert removed == 1u64
+            assert concord.store.Store.query(chat.clone(), concord.store.Query.new())?.len() == 2u64
+            assert concord.store.Store.query(guest_scope.clone(), concord.store.Query.new())?.len() == 1u64
+            // A second pass finds nothing left to purge.
+            assert s.purge_expired(concord.wire.Millis { v: 1500000i64 })? == 0u64
+        }
+    }
+}
+
+test "trim keeps the newest tail and preserves the boundary second" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = mt_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let alice = mt_key(3u8)
+            let s = mt_session(owner_pub, access.clone(), cid)?
+            let scope = s.chat_scope(cid)?
+            let texts = ["one".clone(), "two".clone(), "three".clone(), "four".clone(), "five".clone()]
+            let i = 0u64
+            while i < texts.len() {
+                mt_seed(scope.clone(), mt_rumor(alice, texts[i].clone(), 1000i64 + i.to_i64()))?
+                i += 1u64
+            }
+            // Same-second wraps at the boundary all survive.
+            let removed = s.trim_channel_history(2u64)?
+            assert removed == 3u64
+            let all = s.history(cid, 0u64, concord.wire.Millis { v: 1500000i64 })?
+            assert all.len() == 2u64
+            assert all[0u64].content == "four"
+            assert all[1u64].content == "five"
+
+            // Boundary-second rule on raw wraps: three wraps in
+            // the boundary second are kept whole.
+            let s2 = mt_session(owner_pub, access.clone(), [8u8; 32])?
+            let scope2 = s2.chat_scope([8u8; 32])?
+            concord.store.Store.put([
+                concord.store.Event { scope: scope2.clone(), event: mt_wrap(mt_id(0xB1u8, 1u8), nostr.KindGiftWrap, 10i64, []) },
+                concord.store.Event { scope: scope2.clone(), event: mt_wrap(mt_id(0xB1u8, 2u8), nostr.KindGiftWrap, 10i64, []) },
+                concord.store.Event { scope: scope2.clone(), event: mt_wrap(mt_id(0xB1u8, 3u8), nostr.KindGiftWrap, 10i64, []) },
+                concord.store.Event { scope: scope2.clone(), event: mt_wrap(mt_id(0xB1u8, 4u8), nostr.KindGiftWrap, 11i64, []) },
+            ])?
+            assert s2.trim_channel_history(2u64)? == 0u64
+            assert s2.trim_channel_history(1u64)? == 3u64
+            assert concord.store.Store.query(scope2.clone(), concord.store.Query.new())?.len() == 1u64
+        }
+    }
+}
+
+test "trim defaults to the retention tail" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = mt_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [12u8; 32]
+            let s = mt_session(owner_pub, access.clone(), cid)?
+            let scope = s.chat_scope(cid)?
+            // Three old one-page tails (600 wraps) in distinct
+            // seconds so the boundary rule does not blur counts.
+            let wraps = DefaultChannelHistoryPage * 3u64
+            let events: Vec<concord.store.Event> = []
+            let i = 0u64
+            while i < wraps {
+                let bytes: [u8; 32] = [0u8; 32]
+                bytes[0u64] = 0xDDu8
+                bytes[1u64] = (i >> 8u64).to_u8()
+                bytes[2u64] = i.to_u8()
+                events.push(concord.store.Event { scope: scope.clone(), event: mt_wrap(nostr.ID { bytes: bytes }, nostr.KindGiftWrap, 1699000000i64 + i.to_i64(), []) })
+                i += 1u64
+            }
+            concord.store.Store.put(events)?
+            // The default tail holds all of them.
+            assert s.trim_channel_history(0u64)? == 0u64
+            // Trimming to one page drops everything below it.
+            assert s.trim_channel_history(DefaultChannelHistoryPage)? == wraps - DefaultChannelHistoryPage
+        }
+    }
+}
+
+test "sync purges expired wraps during its pass" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = mt_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let alice = mt_key(3u8)
+            let s = mt_session(owner_pub, access.clone(), cid)?
+            let scope = s.chat_scope(cid)?
+            // One durable message and one already-expired wrap
+            // carrying a cached rumor, stored directly.
+            mt_seed(scope.clone(), mt_rumor(alice, "durable".clone(), 1000i64))?
+            let stale = mt_wrap(mt_rumor(alice, "stale".clone(), 1001i64).id, nostr.KindGiftWrap, 1001i64, [
+                nostr.Tag { items: ["expiration".clone(), "1002".clone()] },
+            ])
+            concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: stale.clone() }])?
+
+            let config = http.WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5000u64,
+                client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+            }
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut pool, [], config, 100u64, concord.wire.Millis { v: 1500000i64 })?) } catch {
+                _ => .None,
+            }
+            match outcome {
+                .Some(_) => {},
+                .None => { assert false },
+            }
+            let has_stale: bool = try { concord.store.Store.has(scope.clone(), stale.id)? } catch {
+                _ => true,
+            }
+            pool.close("test")
+            assert !has_stale
+        }
+    }
+}

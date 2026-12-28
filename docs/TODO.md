@@ -220,10 +220,11 @@ are this repo's gate (see AGENTS.md).
       checkpoints).
       Dissolution and mentions landed too (`dissolve.blood`,
       `mentions.blood`).
-      Remaining:
-      disappearing-message enforcement (the timer codec and
-      metadata field landed with the foundation; expiry
-      enforcement rides the client chat plane). Port fold vectors
+      Remaining: port the remaining Go fold vectors.
+      Disappearing-message enforcement landed on the client
+      chat plane (ingest refusal, read-side expiration
+      filtering, and PurgeExpired store maintenance in
+      `client/maintenance.blood`). Port fold vectors
       before the fold itself. `join` rides on this (`pins`, voice KeysFor/Room, rekey
       RollAccess/Vac, and discover + the invite link/bundle
       layers already landed on the foundation).
@@ -301,6 +302,10 @@ are this repo's gate (see AGENTS.md).
       newest-first cap 16, persisted blob and warm-open restore,
       history reads over current + retained + published-history
       + writer scopes).
+      Expired/trim maintenance landed too
+      (`client/maintenance.blood`: PurgeExpired and
+      TrimChannelHistory over chat scopes, wired into every
+      sync pass; the store Syncer paging rides later).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so
