@@ -1,0 +1,189 @@
+// Pin list administration. Ported from
+// ../concord-go/client/pins.go (PinMessage, UnpinMessage,
+// Pins, publishPins).
+//
+// Blood adaptation: the store is the provided service (Go
+// checks cfg.Store for nil at PinMessage entry); timestamps
+// are explicit parameters.
+namespace concord.client
+
+/// One verified pinned message (Go: PinnedMessage).
+pub struct PinnedMessage {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub content: str,
+    pub at: concord.wire.Millis,
+    pub id: nostr.ID,
+    pub edited: bool,
+    pub emojis: Vec<CustomEmoji>,
+}
+
+priv struct PinState {
+    list: concord.pins.List,
+    conv_key: [u8; 32],
+    channel: concord.community.Channel,
+    version: u64,
+    prev: Option<[u8; 32]>,
+}
+
+priv fn pin_state_load(s: Session, channel_id: [u8; 32]) -> PinState needs { nostr.Shim } fails { Error, concord.pins.Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let ch: concord.community.Channel = match find_known_channel(s.clone(), channel_id) {
+        .Some(c) => c,
+        .None => fail .UnknownChannel,
+    }
+    let keys = concord.community.chat_keys(s.access.clone(), ch.clone())?
+    let eid = concord.community.pins_locator(s.community_id, channel_id)
+    let (version, prev, list): (u64, Option<[u8; 32]>, concord.pins.List) = match s.state.fold.head(eid) {
+        .Some((head, hash)) => {
+            let opened = concord.pins.open(bytes_to_str(head.content.clone()), keys.conv_key)?
+            (head.version + 1u64, .Some(hash), opened)
+        }
+        .None => (1u64, .None, concord.pins.List { entries: [] }),
+    }
+    PinState {
+        list: list,
+        conv_key: keys.conv_key,
+        channel: ch,
+        version: version,
+        prev: prev,
+    }
+}
+
+priv fn pin_entry_build(s: Session, channel_id: [u8; 32], message_id: nostr.ID) -> concord.pins.Entry needs { nostr.Shim, concord.store.Store } fails { Error, concord.pins.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let scope: PlaneScope = match session_chat_scope(s.clone(), channel_id) {
+        .Some(sc) => sc,
+        .None => fail .UnknownChannel,
+    }
+    let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
+    let wraps = concord.store.Store.query(store_scope, concord.store.Query.new())?
+    let counters = concord.stream.Counters.new()
+    for wrap in wraps.clone() {
+        let opened_opt: Option<concord.stream.Opened> = try { .Some(concord.stream.open_stored_event(wrap.clone(), scope.keys.clone(), counters)?) } catch {
+            _ => .None
+        }
+        match opened_opt {
+            .Some(opened) => {
+                if opened.rumor.id == message_id {
+                    let keys = concord.pins.one_shot_keys(scope.keys.conv_key, opened.seal.clone())?
+                    return concord.pins.Entry { seal: opened.seal.clone(), keys: keys, wrap: "".clone(), edit: .None }
+                }
+            }
+            .None => {}
+        }
+    }
+    fail .MessageNotFound
+}
+
+priv fn publish_pins(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, state: PinState, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let content_text: str = if state.channel.private {
+        state.list.seal(state.channel.epoch, state.conv_key)?
+    } else {
+        state.list.entries_plaintext()?
+    }
+    let vac = s.require_staff()?
+    let rumor = concord.pins.rumor(s.account, s.community_id, state.channel.id, state.version, state.prev.clone(), str_to_bytes(content_text), vac, ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}
+
+priv fn pin_entry_message_id(entry: concord.pins.Entry, channel_id: [u8; 32]) -> Option<nostr.ID> needs { nostr.Shim } {
+    let opened: Option<nostr.Event> = try { .Some(concord.pins.open_seal(entry.clone(), channel_id)?) } catch {
+        _ => .None
+    }
+    match opened {
+        .Some(r) => .Some(r.id),
+        .None => .None,
+    }
+}
+
+/// Adds a stored message to the channel's Pin List (Go:
+/// PinMessage). Pinning an already-pinned message is a no-op.
+pub fn Session.pin_message(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], message_id: nostr.ID, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let state = pin_state_load(s.clone(), channel_id)?
+    for entry in state.list.entries.clone() {
+        match pin_entry_message_id(entry, channel_id) {
+            .Some(id) => {
+                if id == message_id {
+                    return []
+                }
+            }
+            .None => {}
+        }
+    }
+    if state.list.entries.len() >= concord.pins.MaxEntries {
+        fail .PinsFull
+    }
+    let entry = pin_entry_build(s.clone(), channel_id, message_id)?
+    let state = state.clone()
+    state.list.entries.push(entry)
+    publish_pins(mut s, mut pool, relays, config, state, at, signer, timeout_ms)?
+}
+
+/// Removes a message from the channel's Pin List; unpinning a
+/// message that is not pinned is a no-op (Go: UnpinMessage).
+pub fn Session.unpin_message(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], message_id: nostr.ID, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let state = pin_state_load(s.clone(), channel_id)?
+    let kept: Vec<concord.pins.Entry> = []
+    for entry in state.list.entries.clone() {
+        let drop: bool = match pin_entry_message_id(entry.clone(), channel_id) {
+            .Some(id) => id == message_id,
+            .None => false,
+        }
+        if !drop {
+            kept.push(entry.clone())
+        }
+    }
+    if kept.len() == state.list.entries.len() {
+        return []
+    }
+    let state = state.clone()
+    state.list.entries = kept
+    publish_pins(mut s, mut pool, relays, config, state, at, signer, timeout_ms)?
+}
+
+/// The channel's verified pinned messages in list order;
+/// entries that fail verification are skipped (Go: Pins).
+pub fn Session.pins(s: Session, channel_id: [u8; 32]) -> Vec<PinnedMessage> needs { nostr.Shim } fails { Error, concord.pins.Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let state = pin_state_load(s.clone(), channel_id)?
+    let out: Vec<PinnedMessage> = []
+    for entry in state.list.entries.clone() {
+        let rumor_opt: Option<nostr.Event> = try { .Some(concord.pins.open_seal(entry.clone(), channel_id)?) } catch {
+            _ => .None
+        }
+        match rumor_opt {
+            .Some(rumor) => {
+                let rumor = rumor.clone()
+                let edited = false
+                let emojis = emoji_tags_of(rumor.tags.items.clone())
+                let edit_opt: Option<nostr.Event> = try { .Some(concord.pins.open_edit(entry.clone(), channel_id)?) } catch {
+                    _ => .None
+                }
+                match edit_opt {
+                    .Some(edit) => {
+                        rumor.content = edit.content.clone()
+                        edited = true
+                        let edit_emojis = emoji_tags_of(edit.tags.items.clone())
+                        if edit_emojis.len() != 0u64 {
+                            emojis = edit_emojis
+                        }
+                    }
+                    .None => {}
+                }
+                out.push(PinnedMessage {
+                    community: s.community_id,
+                    channel: channel_id,
+                    author: rumor.pubkey,
+                    content: rumor.content.clone(),
+                    at: rumor_millis(rumor.clone()),
+                    id: rumor.id,
+                    edited: edited,
+                    emojis: emojis,
+                })
+            }
+            .None => {}
+        }
+    }
+    out
+}

@@ -1,0 +1,90 @@
+// Run core tests: scope derivation, subscribe/poll/unsubscribe
+// against an empty relay set (no network), and publish with no
+// relays.
+namespace concord.client
+
+priv fn run_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn run_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn run_session(owner_pub: nostr.PubKey, access: concord.community.Access) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: [8u8; 32], private: false, key: .None, epoch: 0u64 })?
+    s.add_channel(concord.community.Channel { id: [9u8; 32], private: true, key: .Some([3u8; 32]), epoch: 0u64 })?
+    s
+}
+
+test "run scopes cover control guestbook and channels" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = run_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = run_session(owner_pub, access.clone())?
+        let scopes = s.scopes()?
+        // Control + Guestbook + one chat scope per channel.
+        assert scopes.len() == 4u64
+        let controls = 0u64
+        let guests = 0u64
+        let chats = 0u64
+        for sc in scopes.clone() {
+            assert sc.address != nostr.ZeroPK
+            if sc.plane == concord.community.PlaneControl {
+                controls += 1u64
+            } else if sc.plane == concord.community.PlaneGuestbook {
+                guests += 1u64
+            } else if sc.plane == concord.community.PlaneChat {
+                chats += 1u64
+                assert sc.has_channel
+            }
+        }
+        assert controls == 1u64
+        assert guests == 1u64
+        assert chats == 2u64
+    }
+}
+
+test "run subscribe poll unsubscribe with no relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = run_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = run_session(owner_pub, access.clone())?
+            let config = run_config()
+            let pool = nostr.transport.Pool.new()
+            let serials: Vec<i64> = try { s.run_subscribe(mut pool, [], config.clone())? } catch {
+                _ => []
+            }
+            assert serials.len() == 4u64
+            assert s.subscriptions.len() == 4u64
+            let emitted = s.run_poll(mut pool, 0u64, concord.wire.Millis { v: 1000000i64 })
+            assert emitted.len() == 0u64
+            s.run_unsubscribe(mut pool)
+            assert s.subscriptions.len() == 0u64
+            pool.close("test")
+        }
+    }
+}
+
+test "publish with no relays accepts nothing" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let pool = nostr.transport.Pool.new()
+        let evt = nostr.Event.new()
+        evt.kind = nostr.Kind { v: 1u16 }
+        evt.content = "hi".clone()
+        let accepted = publish_to_relays(mut pool, [], evt, 100u64, run_config())
+        assert !accepted
+        pool.close("test")
+    }
+}

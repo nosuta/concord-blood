@@ -1,0 +1,218 @@
+// Reaction fold tests: tally emission and replacement,
+// kind-5 reaction retraction, message-delete retraction, and
+// backfill folding without emission.
+namespace concord.client
+
+priv fn rxn_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn rxn_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let tags = extra_tags.clone()
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+priv fn rxn_e_tag(id: nostr.ID) -> nostr.Tag {
+    nostr.Tag { items: ["e".clone(), id.hex()] }
+}
+
+test "reactions tally, replace, and render" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = rxn_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let alice = rxn_key(3u8)
+        let alice_pub = alice.public_key()
+        let bob = rxn_key(4u8)
+        let bob_pub = bob.public_key()
+
+        let message = rxn_rumor(alice, nostr.KindSimpleGroupChatMessage, "hi".clone(), 1000i64, [])
+        let target = message.id
+        let _msg_emitted = s.apply_chat(cid, message, alice_pub, now)
+
+        // Alice likes with "+": normalized to the thumbs-up key.
+        let r1 = rxn_rumor(alice, KindReaction, "+".clone(), 1000i64, [rxn_e_tag(target)])
+        let e1 = s.apply_chat(cid, r1.clone(), alice_pub, now)
+        assert e1.len() == 1u64
+        match e1[0u64].clone() {
+            .Reaction(r) => {
+                assert r.target == target
+                assert r.author == alice_pub
+                assert r.key == "👍"
+                assert !r.removed
+            }
+            _ => { assert false },
+        }
+        // Bob reacts with the native emoji at a later ms.
+        let r2 = rxn_rumor(bob, KindReaction, "👍".clone(), 1001i64, [rxn_e_tag(target)])
+        let _e2 = s.apply_chat(cid, r2, bob_pub, now)
+
+        let views = s.reactions_for(cid, target)
+        assert views.len() == 1u64
+        assert views[0u64].key == "👍"
+        assert views[0u64].count == 2u64
+        assert !views[0u64].mine
+        assert views[0u64].reactors[0u64] == alice_pub
+        assert views[0u64].reactors[1u64] == bob_pub
+
+        // Alice re-reacts: her earlier rumor is replaced, count
+        // stays 2, and the ref now names the new rumor.
+        let r1b = rxn_rumor(alice, KindReaction, "+".clone(), 1002i64, [rxn_e_tag(target)])
+        let _e1b = s.apply_chat(cid, r1b.clone(), alice_pub, now)
+        let views2 = s.reactions_for(cid, target)
+        assert views2.len() == 1u64
+        assert views2[0u64].count == 2u64
+
+        // The owner reacts with a custom emoji: mine points at the
+        // owner's own reaction rumor (for retraction).
+        let own = rxn_rumor(owner, KindReaction, ":wave:".clone(), 1003i64, [
+            rxn_e_tag(target),
+            nostr.Tag { items: ["emoji".clone(), "wave".clone(), "https://example.com/wave.png".clone()] },
+        ])
+        let own_id = own.id
+        let _e3 = s.apply_chat(cid, own, owner_pub, now)
+        let views3 = s.reactions_for(cid, target)
+        assert views3.len() == 2u64
+        // Count order: the thumbs-up tally (2) precedes :wave: (1).
+        assert views3[0u64].key == "👍"
+        assert views3[1u64].key == ":wave:"
+        assert views3[1u64].url == "https://example.com/wave.png"
+        assert views3[1u64].mine
+        assert views3[1u64].mine_id == own_id
+    }
+}
+
+test "reaction delete retracts exactly one reactor" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = rxn_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let alice = rxn_key(3u8)
+        let alice_pub = alice.public_key()
+        let bob = rxn_key(4u8)
+        let bob_pub = bob.public_key()
+
+        let message = rxn_rumor(alice, nostr.KindSimpleGroupChatMessage, "hi".clone(), 1000i64, [])
+        let target = message.id
+        let _m = s.apply_chat(cid, message, alice_pub, now)
+        let ra = rxn_rumor(alice, KindReaction, "+".clone(), 1000i64, [rxn_e_tag(target)])
+        let _ea = s.apply_chat(cid, ra.clone(), alice_pub, now)
+        let rb = rxn_rumor(bob, KindReaction, "+".clone(), 1001i64, [rxn_e_tag(target)])
+        let _eb = s.apply_chat(cid, rb, bob_pub, now)
+        assert s.reactions_for(cid, target)[0u64].count == 2u64
+
+        // Alice retracts her reaction with a k=7 kind-5 delete.
+        let del = rxn_rumor(alice, KindDelete, "".clone(), 1002i64, [
+            rxn_e_tag(ra.id),
+            nostr.Tag { items: ["k".clone(), "7".clone()] },
+        ])
+        let emitted = s.apply_chat(cid, del, alice_pub, now)
+        assert emitted.len() == 1u64
+        match emitted[0u64].clone() {
+            .Reaction(r) => {
+                assert r.removed
+                assert r.id == ra.id
+                assert r.author == alice_pub
+                assert r.target == target
+            }
+            _ => { assert false },
+        }
+        let views = s.reactions_for(cid, target)
+        assert views.len() == 1u64
+        assert views[0u64].count == 1u64
+        assert views[0u64].reactors[0u64] == bob_pub
+        // The retracted id is recorded against resurrection.
+        let recorded = false
+        for gone in s.deleted_reactions.clone() {
+            if gone == ra.id {
+                recorded = true
+            }
+        }
+        assert recorded
+    }
+}
+
+test "message delete retracts and drops the latest cache" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = rxn_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let alice = rxn_key(3u8)
+        let alice_pub = alice.public_key()
+
+        let message = rxn_rumor(alice, nostr.KindSimpleGroupChatMessage, "hi".clone(), 1000i64, [])
+        let target = message.id
+        let _m = s.apply_chat(cid, message, alice_pub, now)
+        match s.latest_message(cid) {
+            .Some(_) => {},
+            .None => { assert false },
+        }
+
+        let del = rxn_rumor(alice, KindDelete, "".clone(), 1001i64, [rxn_e_tag(target)])
+        let emitted = s.apply_chat(cid, del, alice_pub, now)
+        assert emitted.len() == 1u64
+        match emitted[0u64].clone() {
+            .MessageRetracted(r) => {
+                assert r.id == target
+                assert r.author == alice_pub
+                assert r.channel == cid
+            }
+            _ => { assert false },
+        }
+        match s.latest_message(cid) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        let recorded = false
+        for gone in s.deleted_messages.clone() {
+            if gone.id == target && gone.deleter == alice_pub {
+                recorded = true
+            }
+        }
+        assert recorded
+    }
+}
+
+test "backfill reactions fold without emitting" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = rxn_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let alice = rxn_key(3u8)
+        let alice_pub = alice.public_key()
+
+        let message = rxn_rumor(alice, nostr.KindSimpleGroupChatMessage, "hi".clone(), 100i64, [])
+        let target = message.id
+        let old_emitted = s.apply_chat(cid, message, alice_pub, now)
+        assert old_emitted.len() == 0u64
+
+        let reaction = rxn_rumor(alice, KindReaction, "+".clone(), 100i64, [rxn_e_tag(target)])
+        let emitted = s.apply_chat(cid, reaction, alice_pub, now)
+        assert emitted.len() == 0u64
+        let views = s.reactions_for(cid, target)
+        assert views.len() == 1u64
+        assert views[0u64].count == 1u64
+    }
+}

@@ -1,0 +1,135 @@
+// Persistence tests: blob keys, access/channel codecs, and
+// MemStore round-trips for session persistence and hints.
+namespace concord.client
+
+priv fn per_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn per_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b {
+        out.push(c)
+    }
+    out
+}
+
+test "persistence keys and access codec" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner_bytes: [u8; 32] = [0u8; 32]
+        owner_bytes[0u64] = 1u8
+        let owner_sk = nostr.SecretKey.from_slice(owner_bytes) ?? nostr.SecretKey.zero()
+        let owner_pub = owner_sk.public_key()
+        let cid: [u8; 32] = [7u8; 32]
+        assert access_key(cid, owner_pub) == "concord/access/${per_hex32(cid)}/${owner_pub.hex()}"
+        assert prior_access_key(cid, owner_pub) == "concord/prior-access/${per_hex32(cid)}/${owner_pub.hex()}"
+        assert channels_key(cid, owner_pub) == "concord/channels/${per_hex32(cid)}/${owner_pub.hex()}"
+        assert relays_key(cid, owner_pub) == "concord/relays/${per_hex32(cid)}/${owner_pub.hex()}"
+        assert order_key(cid, owner_pub) == "concord/order/${per_hex32(cid)}/${owner_pub.hex()}"
+
+        let access = concord.community.new_access(owner_pub)?
+        let encoded = encode_access(access.clone())
+        match decode_access(encoded) {
+            .Some(decoded) => {
+                assert decoded.identity.id == access.identity.id
+                assert decoded.identity.owner == access.identity.owner
+                assert decoded.identity.owner_salt == access.identity.owner_salt
+                assert decoded.community_root == access.community_root
+                assert decoded.root_epoch == access.root_epoch
+                assert decoded.control_pk == access.control_pk
+                assert decoded.control_root == access.control_root
+                assert decoded.legacy == access.legacy
+            }
+            .None => { assert false },
+        }
+        // Corrupt hex decodes to nothing.
+        match decode_access(per_bytes("{\"community_id\":\"zz\",\"owner\":\"00\"}".clone())) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "channel records round-trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner_bytes: [u8; 32] = [0u8; 32]
+        owner_bytes[0u64] = 1u8
+        let owner_sk = nostr.SecretKey.from_slice(owner_bytes) ?? nostr.SecretKey.zero()
+        let owner_pub = owner_sk.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let public_id: [u8; 32] = [8u8; 32]
+        let private_id: [u8; 32] = [9u8; 32]
+        s.add_channel(concord.community.Channel { id: public_id, private: false, key: .None, epoch: 0u64 })?
+        s.add_channel(concord.community.Channel { id: private_id, private: true, key: .Some([3u8; 32]), epoch: 5u64 })?
+
+        let records = channel_records(s.clone())
+        assert records.len() == 2u64
+        // Direct decode check on a hand-built record JSON.
+        let json = "[{\"id\":\"${per_hex32(private_id)}\",\"private\":true,\"key\":\"${per_hex32([3u8; 32])}\",\"epoch\":5}]".clone()
+        let (channels, _names) = decode_channels(per_bytes(json))
+        assert channels.len() == 1u64
+        assert channels[0u64].id == private_id
+        assert channels[0u64].private
+        assert channels[0u64].epoch == 5u64
+        match channels[0u64].key.clone() {
+            .Some(k) => assert k == [3u8; 32],
+            .None => { assert false },
+        }
+    }
+}
+
+test "session persistence round-trips through the store" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_bytes: [u8; 32] = [0u8; 32]
+            owner_bytes[0u64] = 1u8
+            let owner_sk = nostr.SecretKey.from_slice(owner_bytes) ?? nostr.SecretKey.zero()
+            let owner_pub = owner_sk.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let relays: Vec<str> = ["wss://a.example".clone(), " wss://a.example ".clone(), "wss://b.example".clone()]
+            let s = new_session(owner_pub, access.clone(), relays, [], [], concord.wire.Millis { v: 1000000i64 })?
+            let private_id: [u8; 32] = [9u8; 32]
+            s.add_channel(concord.community.Channel { id: private_id, private: true, key: .Some([3u8; 32]), epoch: 5u64 })?
+
+            persist_session(s.clone())?
+
+            match load_access(cid, owner_pub) {
+                .Some(a) => {
+                    assert a.identity.id == cid
+                    assert a.identity.owner == owner_pub
+                    assert a.control_root == access.control_root
+                }
+                .None => { assert false },
+            }
+            let (channels, _names) = load_channels(cid, owner_pub)
+            assert channels.len() == 1u64
+            assert channels[0u64].id == private_id
+            let loaded_relays = load_relays(cid, owner_pub)
+            assert loaded_relays.len() == 2u64
+            assert loaded_relays[0u64] == "wss://a.example"
+
+            let refs = load_refs()?
+            assert refs.len() == 1u64
+            assert refs[0u64].community == per_hex32(cid)
+            assert refs[0u64].account == owner_pub.hex()
+            // Re-persisting upserts, never duplicates.
+            persist_session(s.clone())?
+            assert load_refs()?.len() == 1u64
+
+            // Name and order hints round-trip.
+            persist_community_name(cid, owner_pub, "Vector".clone())?
+            assert load_community_name(cid, owner_pub) == "Vector"
+            persist_community_order(cid, owner_pub, "a0".clone(), 1234i64)?
+            let (order, at) = load_community_order(cid, owner_pub)
+            assert order == "a0"
+            assert at == 1234i64
+            let (no_order, no_at) = load_community_order([3u8; 32], owner_pub)
+            assert no_order.len() == 0u64
+            assert no_at == 0i64
+        }
+    }
+}

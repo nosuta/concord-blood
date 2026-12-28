@@ -1,0 +1,141 @@
+// DM tests: record/dedupe, conversations with read markers,
+// paging, mute/block, blob keys, and send gate refusals.
+namespace concord.client
+
+priv fn dm_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn dm_id(first: u8) -> nostr.ID {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.ID.from_slice(bytes) ?? nostr.ID.zero()
+}
+
+priv fn dm_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn dm_msg(id_first: u8, author: nostr.PubKey, recipient: nostr.PubKey, content: str, at_ms: i64) -> concord.dm.Message {
+    concord.dm.Message {
+        id: dm_id(id_first),
+        wrap_id: dm_id(id_first + 100u8),
+        author: author,
+        recipient: recipient,
+        content: content.clone(),
+        at: concord.wire.Millis { v: at_ms },
+    }
+}
+
+test "dm record dedupes and conversations track unread" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let me = dm_key(1u8)
+            let me_pub = me.public_key()
+            let peer = dm_key(3u8)
+            let peer_pub = peer.public_key()
+            let c = new_client(default_config())?
+
+            assert dm_threads_key(me_pub) == "concord/dm-threads/${me_pub.hex()}"
+            assert dm_messages_key(me_pub, peer_pub) == "concord/dm-messages/${me_pub.hex()}/${peer_pub.hex()}"
+            assert dm_read_key(me_pub) == "concord/dm-read/${me_pub.hex()}"
+
+            let incoming = dm_msg(1u8, peer_pub, me_pub, "hello\nthere".clone(), 1000i64)
+            let (stored, fresh) = c.record_dm(me_pub, incoming.clone())?
+            assert fresh
+            assert stored.peer == peer_pub
+            assert !stored.outgoing
+            let (_again, fresh2) = c.record_dm(me_pub, incoming)?
+            assert !fresh2
+
+            let convs = c.dm_conversations(me_pub)?
+            assert convs.len() == 1u64
+            assert convs[0u64].peer == peer_pub
+            assert convs[0u64].unread
+            assert convs[0u64].request
+            assert convs[0u64].last_text == "hello there"
+            assert convs[0u64].last_at.v == 1000i64
+
+            c.mark_dm_read(me_pub, peer_pub, concord.wire.Millis { v: 1000i64 })?
+            let convs2 = c.dm_conversations(me_pub)?
+            assert !convs2[0u64].unread
+            // Markers only move forward.
+            c.mark_dm_read(me_pub, peer_pub, concord.wire.Millis { v: 500i64 })?
+            assert !c.dm_conversations(me_pub)?[0u64].unread
+
+            //tsent reply retires request state.
+            let outgoing = dm_msg(2u8, me_pub, peer_pub, "hi back".clone(), 2000i64)
+            let _sent = c.record_dm(me_pub, outgoing)?
+            let convs3 = c.dm_conversations(me_pub)?
+            assert !convs3[0u64].request
+            assert convs3[0u64].last_text == "hi back"
+
+            let (page, more) = c.dm_messages(me_pub, peer_pub, concord.wire.Millis { v: 0i64 }, 1u64)?
+            assert more
+            assert page.len() == 1u64
+            assert page[0u64].content == "hi back"
+            let (older, more2) = c.dm_messages(me_pub, peer_pub, concord.wire.Millis { v: 2000i64 }, 0u64)?
+            assert !more2
+            assert older.len() == 1u64
+            assert older[0u64].content == "hello\nthere"
+
+            c.set_dm_muted(me_pub, peer_pub, true)?
+            assert c.dm_conversations(me_pub)?[0u64].muted
+            c.block_dm(me_pub, peer_pub, true)?
+            assert c.dm_thread_blocked(me_pub, peer_pub)?
+            c.block_dm(me_pub, peer_pub, false)?
+            assert !c.dm_thread_blocked(me_pub, peer_pub)?
+        }
+    }
+}
+
+test "send dm gates" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let me = dm_key(1u8)
+            let me_pub = me.public_key()
+            let peer = dm_key(3u8)
+            let peer_pub = peer.public_key()
+            let signer = nostr.KeySigner.new(move me)
+            let at = concord.wire.Millis { v: 1000000i64 }
+
+            // All fallible client setup happens before the Pool
+            // exists (linear pool: no `?` exits past its creation).
+            let c0 = new_client(default_config())?
+            let c = new_client(default_config())?
+            let _added = c.add_account(move dm_key(1u8))?
+            let blocked_cfg = default_config()
+            blocked_cfg.dm_relays = ["wss://dm.example".clone()]
+            let c2 = new_client(blocked_cfg)?
+            let _added2 = c2.add_account(move dm_key(1u8))?
+            c2.block_dm(me_pub, peer_pub, true)?
+
+            let pool = nostr.transport.Pool.new()
+            let no_account: bool = try { c0.send_dm(mut pool, dm_config(), me_pub, peer_pub, "hi".clone(), at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert no_account
+            // Zero/self peer.
+            let no_recipient: bool = try { c.send_dm(mut pool, dm_config(), me_pub, me_pub, "hi".clone(), at, signer.clone(), 100u64)?; false } catch { concord.client.Error.NoRecipient => true, _ => false }
+            assert no_recipient
+            // No DM relays configured or advertised.
+            let no_relays: Option<(DmMessage, Vec<ClientEvent>, bool)> = try { .Some(c.send_dm(mut pool, dm_config(), me_pub, peer_pub, "hi".clone(), at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match no_relays {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            // Blocked peer refuses even with relays configured
+            // (the block check precedes relay resolution).
+            let blocked: bool = try { c2.send_dm(mut pool, dm_config(), me_pub, peer_pub, "hi".clone(), at, signer.clone(), 100u64)?; false } catch { Error.DmBlocked => true, _ => false }
+            assert blocked
+            pool.close("test")
+        }
+    }
+}

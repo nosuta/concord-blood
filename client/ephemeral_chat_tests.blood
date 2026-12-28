@@ -1,0 +1,172 @@
+// Ephemeral chat fold tests: presence binding/emission, typing
+// emission and silent drops, directive moderation state.
+namespace concord.client
+
+priv fn eph_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn eph_opened(rumor: nostr.Event) -> concord.stream.Opened {
+    concord.stream.Opened { wrap: rumor.clone(), seal: rumor.clone(), rumor: rumor.clone() }
+}
+
+priv fn eph_session(owner_pub: nostr.PubKey, access: concord.community.Access, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+test "presence emits bound announcements and rejects mismatches" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = eph_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = eph_session(owner_pub, access.clone(), cid)?
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let author = eph_key(3u8)
+        let author_pub = author.public_key()
+
+        let rumor = concord.voice.presence_rumor(author_pub, cid, 0u64, concord.voice.VerbJoined, "id-1".clone(), "https://broker.example".clone(), now)?
+        let emitted = s.apply_opened(concord.community.PlaneChat, cid, eph_opened(rumor), now)?
+        let presences = 0u64
+        for ev in emitted.clone() {
+            match ev.clone() {
+                .Presence(p) => {
+                    assert p.channel == cid
+                    assert p.author == author_pub
+                    assert p.joined
+                    assert p.identity == "id-1"
+                    assert p.broker == "https://broker.example"
+                    assert p.verified
+                    presences += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert presences == 1u64
+
+        // Wrong epoch: binding error, no PresenceEvent.
+        let wrong = concord.voice.presence_rumor(author_pub, cid, 9u64, concord.voice.VerbJoined, "id-1".clone(), "https://broker.example".clone(), now)?
+        let wrong_emitted = s.apply_chat(cid, wrong, author_pub, now)
+        let errors = 0u64
+        let wrong_presences = 0u64
+        for ev in wrong_emitted.clone() {
+            match ev.clone() {
+                .Error(e) => {
+                    assert e.op == "presence"
+                    errors += 1u64
+                }
+                .Presence(_) => wrong_presences += 1u64,
+                _ => {}
+            }
+        }
+        assert errors == 1u64
+        assert wrong_presences == 0u64
+    }
+}
+
+test "typing emits and drops silently" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = eph_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = eph_session(owner_pub, access.clone(), cid)?
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let author = eph_key(3u8)
+        let author_pub = author.public_key()
+        let cb: [u8] = cid
+        let cid_id = nostr.ID.from_slice(cb) ?? nostr.ID.zero()
+
+        let rumor = concord.typing.rumor(author_pub, cid_id, 0u64, now)?
+        let emitted = s.apply_opened(concord.community.PlaneChat, cid, eph_opened(rumor.clone()), now)?
+        let typings = 0u64
+        for ev in emitted.clone() {
+            match ev.clone() {
+                .Typing(t) => {
+                    assert t.author == author_pub
+                    assert t.at.v == 1000000i64
+                    assert t.until.v == 1008000i64
+                    typings += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert typings == 1u64
+
+        // Wrong epoch drops silently (author already present: no
+        // Membership either).
+        let wrong = concord.typing.rumor(author_pub, cid_id, 9u64, now)?
+        let wrong_emitted = s.apply_chat(cid, wrong, author_pub, now)
+        assert wrong_emitted.len() == 0u64
+
+        // Malformed content drops silently too.
+        let tampered = rumor.clone()
+        tampered.content = "junk".clone()
+        let tampered_emitted = s.apply_chat(cid, tampered, author_pub, now)
+        assert tampered_emitted.len() == 0u64
+    }
+}
+
+test "directive updates moderation state for authorized actors" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = eph_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = eph_session(owner_pub, access.clone(), cid)?
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let target = eph_key(4u8)
+        let target_pub = target.public_key()
+
+        // The target joins the call first: a directive only lands
+        // on a member with a current joined presence.
+        let joined = concord.voice.presence_rumor(target_pub, cid, 0u64, concord.voice.VerbJoined, "t-1".clone(), "https://broker.example".clone(), now)?
+        let _joined_emitted = s.apply_chat(cid, joined, target_pub, now)
+        // The owner's mute lands in directive state.
+        let mute = concord.voice.directive_rumor(owner_pub, cid, 0u64, target_pub, concord.voice.VerbMute, .None, now)
+        let emitted = s.apply_chat(cid, mute, owner_pub, now)
+        let directives = 0u64
+        for ev in emitted.clone() {
+            match ev.clone() {
+                .Directive(d) => {
+                    assert d.target == target_pub
+                    assert d.verb == "mute"
+                    directives += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert directives == 1u64
+        let (muted, deafened, to, disconnected) = s.directive_state(cid, target_pub)
+        assert muted
+        assert !deafened
+        assert !disconnected
+        match to {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+
+        // An unauthorized member's directive still announces but
+        // changes nothing.
+        let member = eph_key(3u8)
+        let member_pub = member.public_key()
+        let other = eph_key(5u8)
+        let other_pub = other.public_key()
+        let bad_mute = concord.voice.directive_rumor(member_pub, cid, 0u64, other_pub, concord.voice.VerbMute, .None, now)
+        let bad_emitted = s.apply_chat(cid, bad_mute, member_pub, now)
+        let bad_directives = 0u64
+        for ev in bad_emitted.clone() {
+            match ev.clone() {
+                .Directive(_) => bad_directives += 1u64,
+                _ => {}
+            }
+        }
+        assert bad_directives == 1u64
+        let (other_muted, _d, _t, _x) = s.directive_state(cid, other_pub)
+        assert !other_muted
+    }
+}

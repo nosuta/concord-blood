@@ -136,7 +136,14 @@ foundation). Client Session core landed (`client/client.blood`:
 Session container, Control/Guestbook application paths, read views),
 as did the Client registry (`client/registry.blood`: Config, local
 keyring, session registration) and the event bus
-(`client/events.blood`: ClientEvent payloads, value Bus); store/
-Run/chat-plane slices remain.
+(`client/events.blood`: ClientEvent payloads, value Bus, Session
+Control/Guestbook emission, chat fold core, ephemeral folds,
+reactions, threads, History reads, persistence codecs,
+warm-open restore, external signers, Run core, chat send,
+send options, send variants, create/join, manage core and
+plain channels/categories, sealed channels, Roles v2
+activation, pins, DM core, direct invites, invite links and
+media upload, sync/run pump and leave tombstones); Run loop
+driver remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).

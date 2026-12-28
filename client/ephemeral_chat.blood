@@ -1,0 +1,216 @@
+// Ephemeral chat folds: voice presence, typing indicators, and
+// voice directives. Ported from ../concord-go/client/session.go
+// (applyPresenceLocked, applyTypingLocked,
+// applyDirectiveLocked).
+//
+// All three kinds ride the Chat Plane and are bound to the
+// channel/epoch whose key opened the wrap (CORD-03 §3): a
+// mismatch drops the rumor (presence surfaces an ErrorEvent,
+// typing/directives drop silently, matching Go). The per-channel
+// voice Tracker rebuilds when the channel epoch changes, so
+// participants from a rotated-out room vanish at once.
+namespace concord.client
+
+/// One channel's voice presence tracker and the epoch it was
+/// built for (Go: Session.presence + presenceEpoch).
+pub struct PresenceChannel {
+    pub channel_id: [u8; 32],
+    pub epoch: u64,
+    pub tracker: concord.voice.Tracker,
+}
+
+/// The epoch that addresses a known channel's planes: the
+/// channel's own epoch when private, the root epoch when public
+/// (Go: channelEpochLocked). Unknown channels have none.
+pub fn Session.channel_epoch(s: Session, channel_id: [u8; 32]) -> Option<u64> {
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            if ch.private {
+                return .Some(ch.epoch)
+            }
+            return .Some(s.access.root_epoch)
+        }
+    }
+    .None
+}
+
+priv fn ensure_presence_tracker(mut s: Session, channel_id: [u8; 32], epoch: u64) -> u64 {
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < s.presence.len() {
+        if s.presence[i].channel_id == channel_id {
+            existing = .Some(i)
+        }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => {
+            if s.presence[idx].epoch != epoch {
+                s.presence[idx] = PresenceChannel {
+                    channel_id: channel_id,
+                    epoch: epoch,
+                    tracker: concord.voice.Tracker.new(),
+                }
+            }
+            idx
+        }
+        .None => {
+            s.presence.push(PresenceChannel {
+                channel_id: channel_id,
+                epoch: epoch,
+                tracker: concord.voice.Tracker.new(),
+            })
+            s.presence.len() - 1u64
+        }
+    }
+}
+
+/// Folds one presence announcement and returns its PresenceEvent
+/// (Go: applyPresenceLocked). Parse failures and channel/epoch
+/// binding mismatches surface as ErrorEvents (op "presence").
+pub fn Session.apply_presence(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    let parsed: Option<concord.voice.Presence> = try { .Some(concord.voice.parse_presence(rumor.clone())?) } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(p) => {
+            match s.channel_epoch(channel_id) {
+                .Some(epoch) => {
+                    if p.channel != channel_id || p.epoch != epoch {
+                        emitted.push(error_event(s.community_id, "presence".clone(), "channel binding mismatch".clone()))
+                        return emitted
+                    }
+                    let idx = ensure_presence_tracker(mut s, channel_id, epoch)
+                    let tracker = s.presence[idx].tracker.clone()
+                    tracker.observe_at(p.clone(), now)
+                    let verified = false
+                    for part in tracker.participants(now) {
+                        if part.author == p.author {
+                            verified = part.verified
+                        }
+                    }
+                    s.presence[idx].tracker = tracker
+                    emitted.push(.Presence(PresenceEvent {
+                        community: s.community_id,
+                        channel: channel_id,
+                        author: p.author,
+                        joined: p.joined(),
+                        identity: p.identity.clone(),
+                        broker: p.broker.clone(),
+                        at: p.at,
+                        verified: verified,
+                        transport: p.transport.clone(),
+                        endpoint: p.endpoint.clone(),
+                        relay: p.relay.clone(),
+                        other_transport: p.other_transport(),
+                    }))
+                }
+                .None => emitted.push(error_event(s.community_id, "presence".clone(), "channel binding mismatch".clone())),
+            }
+        }
+        .None => emitted.push(error_event(s.community_id, "presence".clone(), "presence parse failed".clone())),
+    }
+    emitted
+}
+
+/// Folds one typing indicator and returns its TypingEvent
+/// (Go: applyTypingLocked). Malformed or out-of-binding
+/// indicators drop silently.
+pub fn Session.apply_typing(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    let parsed: Option<concord.typing.Indicator> = try { .Some(concord.typing.parse(rumor.clone(), now.v)?) } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(ind) => {
+            match s.channel_epoch(channel_id) {
+                .Some(epoch) => {
+                    let cb: [u8] = channel_id
+                    match nostr.ID.from_slice(cb) {
+                        .Some(cid) => {
+                            if ind.channel == cid && ind.epoch == epoch {
+                                emitted.push(.Typing(TypingEvent {
+                                    community: s.community_id,
+                                    channel: channel_id,
+                                    author: ind.author,
+                                    until: ind.until,
+                                    at: ind.at,
+                                }))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    emitted
+}
+
+/// Judges one voice directive, updates the call's moderation
+/// state, and returns its DirectiveEvent (Go:
+/// applyDirectiveLocked). Malformed or out-of-binding directives
+/// drop silently.
+pub fn Session.apply_directive(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    let parsed: Option<concord.voice.Directive> = try { .Some(concord.voice.parse_directive(rumor.clone())?) } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(d) => {
+            match s.channel_epoch(channel_id) {
+                .Some(epoch) => {
+                    if d.channel == channel_id && d.epoch == epoch {
+                        let idx = ensure_presence_tracker(mut s, channel_id, epoch)
+                        let tracker = s.presence[idx].tracker.clone()
+                        // Directive authority: the session's roster
+                        // (Go: Session.CanModerate -> CanAct). Blood
+                        // fn values capture nothing, so the verdict
+                        // for this directive is precomputed and a
+                        // constant fn carries it into the tracker.
+                        let permitted: bool = s.state.roster.can_act(d.author, d.target, d.bit())
+                        if permitted {
+                            tracker.observe_directive(d.clone(), now, directive_allow)
+                        } else {
+                            tracker.observe_directive(d.clone(), now, directive_deny)
+                        }
+                        s.presence[idx].tracker = tracker
+                        emitted.push(.Directive(DirectiveEvent {
+                            community: s.community_id,
+                            channel: channel_id,
+                            author: d.author,
+                            target: d.target,
+                            verb: d.verb.clone(),
+                            to: d.to,
+                            at: d.at,
+                        }))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    emitted
+}
+
+priv fn directive_allow(_actor: nostr.PubKey, _target: nostr.PubKey, _bit: u64) -> bool { true }
+
+priv fn directive_deny(_actor: nostr.PubKey, _target: nostr.PubKey, _bit: u64) -> bool { false }
+
+/// The standing moderation orders on a target in a call
+/// (Go: Session.DirectiveState): (muted, deafened, move
+/// destination, disconnected).
+pub fn Session.directive_state(s: Session, channel_id: [u8; 32], target: nostr.PubKey) -> (bool, bool, Option<[u8; 32]>, bool) {
+    let i = 0u64
+    while i < s.presence.len() {
+        if s.presence[i].channel_id == channel_id {
+            return s.presence[i].tracker.directive_for(target)
+        }
+        i += 1u64
+    }
+    (false, false, .None, false)
+}

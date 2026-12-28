@@ -7,5 +7,11 @@ Package {
         Dep { name: "concord.stream", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.ephemeral", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.join", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.voice", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.typing", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.store", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "concord.invite", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.pins", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.dm", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

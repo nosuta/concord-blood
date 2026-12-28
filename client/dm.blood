@@ -1,0 +1,691 @@
+// Direct messages: local records store, conversations, and
+// send. Ported from ../concord-go/client/dms.go (send,
+// record, conversations/messages reads, mute/block, relay
+// resolution, persistence).
+//
+// Deferred: RunDm subscription loop (rides the Run driver),
+// the dm relay-list cache with TTL (every resolution fetches),
+// signer-relay hints from bunkers, and invite-link aggregation
+// from incoming message bodies.
+namespace concord.client
+
+/// Default page size for DmMessages when none is asked
+/// (Go: DefaultDmPage).
+pub const DefaultDmPage: u64 = 100u64
+
+/// Cap on retained decoded messages per peer (Go:
+/// maxDmMessagesPerPeer).
+pub const MaxDmMessagesPerPeer: u64 = 2000u64
+
+/// One conversation summary for the inbox list (Go: DmThread).
+pub struct DmThread {
+    pub peer: nostr.PubKey,
+    pub last_at: concord.wire.Millis,
+    pub last_text: str,
+    pub unread: bool,
+    pub muted: bool,
+    pub request: bool,
+    pub blocked: bool,
+}
+
+/// The persisted form of one decoded message (Go:
+/// dmMessageRecord).
+pub struct DmMessageRecord {
+    pub id: str,
+    pub wrap_id: str,
+    pub peer: str,
+    pub author: str,
+    pub recipient: str,
+    pub content: str,
+    pub at: i64,
+    pub outgoing: bool,
+}
+
+/// The persisted conversation summary (Go: dmThreadRecord).
+pub struct DmThreadRecord {
+    pub peer: str,
+    pub last_at: i64,
+    pub last_text: str,
+    pub last_incoming_at: i64,
+    pub muted: bool,
+    pub sent: bool,
+    pub blocked: bool,
+}
+
+/// One read marker entry (Go: the dm-read map value).
+pub struct DmReadMarker {
+    pub peer_hex: str,
+    pub at: i64,
+}
+
+/// Blob key for the account's DM thread records (Go:
+/// dmThreadsKey).
+pub fn dm_threads_key(account: nostr.PubKey) -> str {
+    let k = "concord/dm-threads/".clone()
+    k.push(account.hex())
+    k
+}
+
+/// Blob key for one conversation's message records (Go:
+/// dmMessagesKey).
+pub fn dm_messages_key(account: nostr.PubKey, peer: nostr.PubKey) -> str {
+    let k = "concord/dm-messages/".clone()
+    k.push(account.hex())
+    k.push("/".clone())
+    k.push(peer.hex())
+    k
+}
+
+/// Blob key for the account's read markers (Go: dmReadKey).
+pub fn dm_read_key(account: nostr.PubKey) -> str {
+    let k = "concord/dm-read/".clone()
+    k.push(account.hex())
+    k
+}
+
+priv fn encode_dm_messages(records: Vec<DmMessageRecord>) -> Vec<u8> {
+    let json = "[".clone()
+    let first = true
+    for r in records.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("{\"id\":\"${json_escape(r.id.clone())}\"".clone())
+        if r.wrap_id.len() != 0u64 {
+            json.push(",\"wrap_id\":\"${json_escape(r.wrap_id.clone())}\"".clone())
+        }
+        json.push(",\"peer\":\"${json_escape(r.peer.clone())}\",\"author\":\"${json_escape(r.author.clone())}\",\"recipient\":\"${json_escape(r.recipient.clone())}\",\"content\":\"${json_escape(r.content.clone())}\",\"at\":${r.at}".clone())
+        if r.outgoing {
+            json.push(",\"outgoing\":true".clone())
+        }
+        json.push("}".clone())
+    }
+    json.push("]".clone())
+    str_to_bytes(json)
+}
+
+priv fn decode_dm_messages(data: Vec<u8>) -> Vec<DmMessageRecord> {
+    let out: Vec<DmMessageRecord> = []
+    for fields in parse_object_array(bytes_to_str(data)) {
+        out.push(DmMessageRecord {
+            id: jstr(fields.clone(), "id".clone()),
+            wrap_id: jstr(fields.clone(), "wrap_id".clone()),
+            peer: jstr(fields.clone(), "peer".clone()),
+            author: jstr(fields.clone(), "author".clone()),
+            recipient: jstr(fields.clone(), "recipient".clone()),
+            content: jstr(fields.clone(), "content".clone()),
+            at: jnum(fields.clone(), "at".clone()),
+            outgoing: jbool(fields.clone(), "outgoing".clone()),
+        })
+    }
+    out
+}
+
+priv fn encode_dm_threads(records: Vec<DmThreadRecord>) -> Vec<u8> {
+    let json = "[".clone()
+    let first = true
+    for r in records.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("{\"peer\":\"${json_escape(r.peer.clone())}\",\"last_at\":${r.last_at}".clone())
+        if r.last_text.len() != 0u64 {
+            json.push(",\"last_text\":\"${json_escape(r.last_text.clone())}\"".clone())
+        }
+        if r.last_incoming_at != 0i64 {
+            json.push(",\"last_incoming_at\":${r.last_incoming_at}".clone())
+        }
+        if r.muted {
+            json.push(",\"muted\":true".clone())
+        }
+        if r.sent {
+            json.push(",\"sent\":true".clone())
+        }
+        if r.blocked {
+            json.push(",\"blocked\":true".clone())
+        }
+        json.push("}".clone())
+    }
+    json.push("]".clone())
+    str_to_bytes(json)
+}
+
+priv fn decode_dm_threads(data: Vec<u8>) -> Vec<DmThreadRecord> {
+    let out: Vec<DmThreadRecord> = []
+    for fields in parse_object_array(bytes_to_str(data)) {
+        out.push(DmThreadRecord {
+            peer: jstr(fields.clone(), "peer".clone()),
+            last_at: jnum(fields.clone(), "last_at".clone()),
+            last_text: jstr(fields.clone(), "last_text".clone()),
+            last_incoming_at: jnum(fields.clone(), "last_incoming_at".clone()),
+            muted: jbool(fields.clone(), "muted".clone()),
+            sent: jbool(fields.clone(), "sent".clone()),
+            blocked: jbool(fields.clone(), "blocked".clone()),
+        })
+    }
+    out
+}
+
+/// Loads the account's DM thread records (empty when none).
+pub fn load_dm_threads(account: nostr.PubKey) -> Vec<DmThreadRecord> needs { concord.store.Store } fails { concord.store.Error } {
+    let raw: Option<Vec<u8>> = concord.store.Store.blob(dm_threads_key(account))?
+    match raw {
+        .Some(bytes) => decode_dm_threads(bytes),
+        .None => [],
+    }
+}
+
+priv fn save_dm_threads(account: nostr.PubKey, records: Vec<DmThreadRecord>) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put_blob(dm_threads_key(account), encode_dm_threads(records))?
+}
+
+/// Loads one conversation's message records (empty when none).
+pub fn load_dm_messages(account: nostr.PubKey, peer: nostr.PubKey) -> Vec<DmMessageRecord> needs { concord.store.Store } fails { concord.store.Error } {
+    let raw: Option<Vec<u8>> = concord.store.Store.blob(dm_messages_key(account, peer))?
+    match raw {
+        .Some(bytes) => decode_dm_messages(bytes),
+        .None => [],
+    }
+}
+
+priv fn save_dm_messages(account: nostr.PubKey, peer: nostr.PubKey, records: Vec<DmMessageRecord>) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put_blob(dm_messages_key(account, peer), encode_dm_messages(records))?
+}
+
+/// Loads the account's read markers (empty when none; a
+/// corrupt blob reads empty, as in Go).
+pub fn load_dm_read(account: nostr.PubKey) -> Vec<DmReadMarker> needs { concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(dm_read_key(account))? } catch {
+        _ => .None
+    }
+    let out: Vec<DmReadMarker> = []
+    match raw {
+        .Some(bytes) => {
+            for (k, v) in parse_flat_object(bytes_to_str(bytes)) {
+                match v {
+                    .N(n) => out.push(DmReadMarker { peer_hex: k.clone(), at: n }),
+                    _ => {}
+                }
+            }
+            out
+        }
+        .None => out,
+    }
+}
+
+priv fn save_dm_read(account: nostr.PubKey, markers: Vec<DmReadMarker>) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let json = "{".clone()
+    let first = true
+    for m in markers.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("\"${json_escape(m.peer_hex.clone())}\":${m.at}".clone())
+    }
+    json.push("}".clone())
+    concord.store.Store.put_blob(dm_read_key(account), str_to_bytes(json))?
+}
+
+priv fn read_marker(markers: Vec<DmReadMarker>, peer_hex: str) -> i64 {
+    for m in markers.clone() {
+        if m.peer_hex == peer_hex {
+            return m.at
+        }
+    }
+    0i64
+}
+
+/// Converts a decoded dm message to the client view
+/// (Go: dmMessageFrom).
+pub fn dm_message_from(msg: concord.dm.Message, peer: nostr.PubKey, account: nostr.PubKey) -> DmMessage {
+    DmMessage {
+        id: msg.id,
+        wrap_id: msg.wrap_id,
+        peer: peer,
+        author: msg.author,
+        recipient: msg.recipient,
+        content: msg.content.clone(),
+        at: msg.at,
+        outgoing: msg.outgoing(account),
+    }
+}
+
+priv fn dm_record_from(msg: DmMessage) -> DmMessageRecord {
+    DmMessageRecord {
+        id: msg.id.hex(),
+        wrap_id: msg.wrap_id.hex(),
+        peer: msg.peer.hex(),
+        author: msg.author.hex(),
+        recipient: msg.recipient.hex(),
+        content: msg.content.clone(),
+        at: msg.at.v,
+        outgoing: msg.outgoing,
+    }
+}
+
+priv fn dm_record_to_message(r: DmMessageRecord) -> Option<DmMessage> {
+    let id_opt: Option<nostr.ID> = try { .Some(nostr.ID.from_hex(r.id.clone())?) } catch {
+        _ => .None
+    }
+    let id: nostr.ID = match id_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let peer_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(r.peer.clone())?) } catch {
+        _ => .None
+    }
+    let peer: nostr.PubKey = match peer_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let author_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(r.author.clone())?) } catch {
+        _ => .None
+    }
+    let author: nostr.PubKey = match author_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let recipient_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(r.recipient.clone())?) } catch {
+        _ => .None
+    }
+    let recipient: nostr.PubKey = match recipient_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let wrap_id: nostr.ID = if r.wrap_id.len() == 0u64 {
+        nostr.ID.zero()
+    } else {
+        let parsed: Option<nostr.ID> = try { .Some(nostr.ID.from_hex(r.wrap_id.clone())?) } catch {
+            _ => .None
+        }
+        match parsed {
+            .Some(v) => v,
+            .None => nostr.ID.zero(),
+        }
+    }
+    .Some(DmMessage {
+        id: id,
+        wrap_id: wrap_id,
+        peer: peer,
+        author: author,
+        recipient: recipient,
+        content: r.content.clone(),
+        at: concord.wire.Millis { v: r.at },
+        outgoing: r.outgoing,
+    })
+}
+
+/// Shortens a message body for the conversation list
+/// (Go: dmPreview). Byte truncation mirrors Go.
+pub fn dm_preview(content: str) -> str {
+    let b: [u8] = content
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() && i < 120u64 {
+        out.push(if b[i] == 10u8 { 32u8 } else { b[i] })
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv fn sort_dm_records(items_in: Vec<DmMessageRecord>) -> Vec<DmMessageRecord> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && dm_record_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn dm_record_before(a: DmMessageRecord, b: DmMessageRecord) -> bool {
+    if a.at != b.at {
+        return a.at < b.at
+    }
+    a.id.clone() < b.id
+}
+
+priv fn touch_dm_thread(account: nostr.PubKey, peer: nostr.PubKey, records: Vec<DmMessageRecord>, msg: DmMessage) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let threads = load_dm_threads(account)?
+    let idx_found: Option<u64> = .None
+    let i = 0u64
+    while i < threads.len() {
+        if threads[i].peer == peer.hex() {
+            idx_found = .Some(i)
+        }
+        i += 1u64
+    }
+    let idx: u64 = match idx_found {
+        .Some(found) => found,
+        .None => {
+            threads.push(DmThreadRecord {
+                peer: peer.hex(),
+                last_at: 0i64,
+                last_text: "".clone(),
+                last_incoming_at: 0i64,
+                muted: false,
+                sent: false,
+                blocked: false,
+            })
+            threads.len() - 1u64
+        }
+    }
+    let rec = threads[idx].clone()
+    if records.len() != 0u64 {
+        let newest = records[records.len() - 1u64].clone()
+        rec.last_at = newest.at
+        rec.last_text = dm_preview(newest.content.clone())
+    }
+    if !msg.outgoing && msg.at.v > rec.last_incoming_at {
+        rec.last_incoming_at = msg.at.v
+    }
+    if msg.outgoing {
+        rec.sent = true
+    }
+    threads[idx] = rec
+    save_dm_threads(account, threads)?
+}
+
+/// Persists one decoded message and its thread summary,
+/// reporting fresh=false when already stored (Go: recordDm,
+/// minus invite-link aggregation).
+pub fn Client.record_dm(c: Client, account: nostr.PubKey, msg: concord.dm.Message) -> (DmMessage, bool) needs { concord.store.Store } fails { Error, concord.store.Error } {
+    let peer = msg.peer(account)
+    if peer == nostr.ZeroPK {
+        fail .NoRecipient
+    }
+    let out = dm_message_from(msg.clone(), peer, account)
+    let records = load_dm_messages(account, peer)?
+    for rec in records.clone() {
+        if rec.id == msg.id.hex() {
+            return (out, false)
+        }
+    }
+    let records = records.clone()
+    records.push(dm_record_from(out.clone()))
+    let sorted = sort_dm_records(records)
+    let kept: Vec<DmMessageRecord> = if sorted.len() > MaxDmMessagesPerPeer {
+        let start = sorted.len() - MaxDmMessagesPerPeer
+        let tail: Vec<DmMessageRecord> = []
+        let i = start
+        while i < sorted.len() {
+            tail.push(sorted[i].clone())
+            i += 1u64
+        }
+        tail
+    } else {
+        sorted
+    }
+    save_dm_messages(account, peer, kept.clone())?
+    touch_dm_thread(account, peer, kept, out.clone())?
+    (out, true)
+}
+
+priv fn sort_dm_threads(items_in: Vec<DmThread>) -> Vec<DmThread> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && dm_thread_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn dm_thread_before(a: DmThread, b: DmThread) -> bool {
+    if a.last_at.v != b.last_at.v {
+        return a.last_at.v > b.last_at.v
+    }
+    a.peer.hex() < b.peer.hex()
+}
+
+/// The account's conversations, newest activity first
+/// (Go: DmConversations).
+pub fn Client.dm_conversations(c: Client, account: nostr.PubKey) -> Vec<DmThread> needs { concord.store.Store } fails { concord.store.Error } {
+    let records = load_dm_threads(account)?
+    let markers = load_dm_read(account)
+    let out: Vec<DmThread> = []
+    for rec in records.clone() {
+        let peer_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(rec.peer.clone())?) } catch {
+            _ => .None
+        }
+        match peer_opt {
+            .Some(peer) => out.push(DmThread {
+                peer: peer,
+                last_at: concord.wire.Millis { v: rec.last_at },
+                last_text: rec.last_text.clone(),
+                unread: rec.last_incoming_at > read_marker(markers.clone(), rec.peer.clone()),
+                muted: rec.muted,
+                request: !rec.sent && rec.last_incoming_at > 0i64,
+                blocked: rec.blocked,
+            }),
+            .None => {}
+        }
+    }
+    sort_dm_threads(out)
+}
+
+/// Up to `limit` messages with peer older than `before`
+/// (exclusive; zero ms means no bound), chronological, plus
+/// whether older messages remain (Go: DmMessages).
+pub fn Client.dm_messages(c: Client, account: nostr.PubKey, peer: nostr.PubKey, before: concord.wire.Millis, limit: u64) -> (Vec<DmMessage>, bool) needs { concord.store.Store } fails { concord.store.Error } {
+    let records = load_dm_messages(account, peer)?
+    let effective_limit: u64 = if limit == 0u64 { DefaultDmPage } else { limit }
+    let eligible: Vec<DmMessage> = []
+    for rec in records.clone() {
+        match dm_record_to_message(rec.clone()) {
+            .Some(msg) => {
+                if before.v > 0i64 && msg.at.v >= before.v {
+                    continue
+                }
+                eligible.push(msg)
+            }
+            .None => {}
+        }
+    }
+    if eligible.len() <= effective_limit {
+        return (eligible, false)
+    }
+    let start = eligible.len() - effective_limit
+    let page: Vec<DmMessage> = []
+    let i = start
+    while i < eligible.len() {
+        page.push(eligible[i].clone())
+        i += 1u64
+    }
+    (page, true)
+}
+
+/// Advances the read marker for peer, forward only (Go:
+/// MarkDmRead).
+pub fn Client.mark_dm_read(c: Client, account: nostr.PubKey, peer: nostr.PubKey, at: concord.wire.Millis) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let markers = load_dm_read(account)
+    if at.v <= read_marker(markers.clone(), peer.hex()) {
+        return ()
+    }
+    let updated: Vec<DmReadMarker> = []
+    let replaced = false
+    for m in markers.clone() {
+        if m.peer_hex == peer.hex() {
+            updated.push(DmReadMarker { peer_hex: m.peer_hex.clone(), at: at.v })
+            replaced = true
+        } else {
+            updated.push(m.clone())
+        }
+    }
+    if !replaced {
+        updated.push(DmReadMarker { peer_hex: peer.hex(), at: at.v })
+    }
+    save_dm_read(account, updated)?
+}
+
+priv fn update_dm_thread(account: nostr.PubKey, peer: nostr.PubKey, muted: Option<bool>, blocked: Option<bool>) -> () needs { concord.store.Store } fails { Error, concord.store.Error } {
+    if peer == nostr.ZeroPK {
+        fail .NoRecipient
+    }
+    let threads = load_dm_threads(account)?
+    let idx_found: Option<u64> = .None
+    let i = 0u64
+    while i < threads.len() {
+        if threads[i].peer == peer.hex() {
+            idx_found = .Some(i)
+        }
+        i += 1u64
+    }
+    let idx: u64 = match idx_found {
+        .Some(found) => found,
+        .None => {
+            threads.push(DmThreadRecord {
+                peer: peer.hex(),
+                last_at: 0i64,
+                last_text: "".clone(),
+                last_incoming_at: 0i64,
+                muted: false,
+                sent: false,
+                blocked: false,
+            })
+            threads.len() - 1u64
+        }
+    }
+    let rec = threads[idx].clone()
+    match muted.clone() {
+        .Some(v) => rec.muted = v,
+        .None => {}
+    }
+    match blocked.clone() {
+        .Some(v) => rec.blocked = v,
+        .None => {}
+    }
+    threads[idx] = rec
+    save_dm_threads(account, threads)?
+}
+
+/// Mutes or unmutes a conversation (Go: SetDmMuted).
+pub fn Client.set_dm_muted(c: Client, account: nostr.PubKey, peer: nostr.PubKey, muted: bool) -> () needs { concord.store.Store } fails { Error, concord.store.Error } {
+    update_dm_thread(account, peer, .Some(muted), .None)?
+}
+
+/// Blocks or unblocks a peer (Go: BlockDm).
+pub fn Client.block_dm(c: Client, account: nostr.PubKey, peer: nostr.PubKey, blocked: bool) -> () needs { concord.store.Store } fails { Error, concord.store.Error } {
+    update_dm_thread(account, peer, .None, .Some(blocked))?
+}
+
+/// Whether the account has blocked peer (Go: dmThreadBlocked).
+pub fn Client.dm_thread_blocked(c: Client, account: nostr.PubKey, peer: nostr.PubKey) -> bool needs { concord.store.Store } fails { concord.store.Error } {
+    let threads = load_dm_threads(account)?
+    for rec in threads.clone() {
+        if rec.peer == peer.hex() {
+            return rec.blocked
+        }
+    }
+    false
+}
+
+// ---- relay resolution and send ----
+
+priv fn dm_relay_list_from(mut pool: nostr.transport.Pool, relays: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([concord.dm.KindDMRelayList])
+    filter.authors = .Some([account])
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let newest: Option<nostr.Event> = .None
+    for evt in events.clone() {
+        if evt.kind != concord.dm.KindDMRelayList || evt.pubkey != account {
+            continue
+        }
+        if !evt.verify_id_and_signature() {
+            continue
+        }
+        let newer: bool = match newest.clone() {
+            .Some(cur) => evt.created_at.secs > cur.created_at.secs,
+            .None => true,
+        }
+        if newer {
+            newest = .Some(evt.clone())
+        }
+    }
+    match newest {
+        .Some(evt) => concord.dm.relays(evt),
+        .None => [],
+    }
+}
+
+priv fn session_relays_of(c: Client, account: nostr.PubKey) -> Vec<str> {
+    let sets: Vec<Vec<str>> = []
+    for sess in c.sessions.clone() {
+        if sess.account == account {
+            sets.push(sess.relays.clone())
+        }
+    }
+    merge_relays(sets)
+}
+
+/// The account's own DM relay set: configured DM relays, or
+/// its advertised kind-10050 list (Go: dmOwnRelays, without
+/// the TTL cache).
+pub fn Client.dm_own_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let configured = merge_relays([c.config.dm_relays.clone()])
+    if configured.len() != 0u64 {
+        return configured
+    }
+    let via = merge_relays([c.config.relays.clone(), c.config.read_relays.clone(), session_relays_of(c.clone(), account)])
+    dm_relay_list_from(mut pool, via, account, config, timeout_ms)
+}
+
+/// The peer's advertised kind-10050 DM relays (Go:
+/// dmPeerRelays). Fails PeerNoDmRelays when none exist.
+pub fn Client.dm_peer_relays(mut c: Client, mut pool: nostr.transport.Pool, peer: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    let via = merge_relays([c.config.relays.clone(), c.config.read_relays.clone(), c.config.dm_relays.clone()])
+    let list = dm_relay_list_from(mut pool, via, peer, config, timeout_ms)
+    if list.len() == 0u64 {
+        fail .PeerNoDmRelays
+    }
+    list
+}
+
+/// Seals a NIP-17 direct message, records it locally,
+/// publishes the self copy best-effort and the peer copy to
+/// the peer's DM relays, and announces the DmEvent (Go:
+/// SendDm). Returns (stored, emitted, delivered): a peer
+/// publish failure still stores and announces, with
+/// delivered=false.
+pub fn Client.send_dm(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, peer: nostr.PubKey, text: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (DmMessage, Vec<ClientEvent>, bool) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.dm.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if account == nostr.ZeroPK || peer == nostr.ZeroPK || account == peer {
+        fail concord.client.Error.NoRecipient
+    }
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    if c.dm_thread_blocked(account, peer)? {
+        fail .DmBlocked
+    }
+    let our_relays = c.dm_own_relays(mut pool, account, config.clone(), timeout_ms)
+    if our_relays.len() == 0u64 {
+        fail .NoDmRelays
+    }
+    let their_relays = c.dm_peer_relays(mut pool, peer, config.clone(), timeout_ms)?
+    let (msg, to_self, to_peer) = concord.dm.seal(signer, peer, text.clone(), at)?
+    let (stored, _fresh) = c.record_dm(account, msg)?
+    let _self_sent = publish_to_relays(mut pool, our_relays.clone(), to_self, timeout_ms, config.clone())
+    let delivered: bool = their_relays.len() == 0u64 || publish_to_relays(mut pool, their_relays.clone(), to_peer, timeout_ms, config.clone())
+    let event = ClientEvent.Dm(DmEvent { account: account, peer: peer, message: stored.clone() })
+    let _dropped = c.publish_event(event.clone())
+    let emitted: Vec<ClientEvent> = [event]
+    (stored, emitted, delivered)
+}

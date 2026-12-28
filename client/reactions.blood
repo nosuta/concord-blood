@@ -1,0 +1,457 @@
+// Reaction and delete folds. Ported from
+// ../concord-go/client/reactions.go (noteReactionLocked,
+// applyReactionDeleteLocked, reactionListLocked) and
+// message_deletes.go (applyMessageDeleteLocked).
+//
+// Message-delete emission here is the not-found fallback Go
+// uses when the target rumor cannot be located in the channel
+// scope: the deleter is labelled as Author and receivers judge
+// ownership. The store-backed lookup that distinguishes author
+// self-deletes from moderator take-backs rides the History
+// slice.
+namespace concord.client
+
+/// The Chat Plane rumor kind for reactions (Go:
+/// DefaultReactionKind).
+pub const KindReaction: nostr.Kind = nostr.Kind { v: 7u16 }
+
+/// The Chat Plane rumor kind for NIP-09 deletes (Go:
+/// DefaultDeleteKind).
+pub const KindDelete: nostr.Kind = nostr.Kind { v: 5u16 }
+
+/// One reactor's standing reaction to a (target, key)
+/// (Go: reactionActor).
+pub struct ReactionActor {
+    pub id: nostr.ID,
+    pub author: nostr.PubKey,
+    pub at: concord.wire.Millis,
+}
+
+/// The running aggregate for one (target, key) (Go:
+/// reactionTally).
+pub struct ReactionTally {
+    pub target: nostr.ID,
+    pub key: str,
+    pub channel_id: [u8; 32],
+    pub url: str,
+    pub actors: Vec<ReactionActor>,
+}
+
+/// Maps a reaction rumor id back to what it tallied, so a
+/// kind-5 delete removes exactly that reactor (Go: reactionRef).
+pub struct ReactionRef {
+    pub id: nostr.ID,
+    pub channel_id: [u8; 32],
+    pub target: nostr.ID,
+    pub author: nostr.PubKey,
+    pub key: str,
+    pub url: str,
+}
+
+/// One (message, deleter) pair a kind-5 delete recorded
+/// (Go: deletedMessages entries).
+pub struct DeletedMessage {
+    pub id: nostr.ID,
+    pub deleter: nostr.PubKey,
+}
+
+/// One emoji tally rendered for a target message (Go: Reaction).
+pub struct ReactionView {
+    pub key: str,
+    pub url: str,
+    pub count: u64,
+    pub mine: bool,
+    pub mine_id: nostr.ID,
+    pub reactors: Vec<nostr.PubKey>,
+}
+
+/// Normalizes NIP-25 reaction content into its display key
+/// (Go: reactionKeyOf).
+priv fn reaction_key_of(content: str) -> str {
+    match content.clone() {
+        "+" => "👍".clone(),
+        "" => "👍".clone(),
+        "-" => "👎".clone(),
+        _ => content.clone(),
+    }
+}
+
+priv fn reaction_target_of(rumor: nostr.Event) -> Option<nostr.ID> {
+    match find_tag(rumor.clone(), "e".clone()) {
+        .Some(tag) => {
+            if tag.items.len() < 2u64 {
+                return .None
+            }
+            let parsed: Option<nostr.ID> = try { .Some(nostr.ID.from_hex(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            parsed
+        }
+        .None => .None,
+    }
+}
+
+/// The image URL a reaction defines for its own `:shortcode:`
+/// key, or "" (Go: reactionEmojiURL).
+priv fn reaction_emoji_url(rumor: nostr.Event, key: str) -> str {
+    if key.len() < 3u64 || !has_prefix(key.clone(), ":".clone()) {
+        return "".clone()
+    }
+    let kb: [u8] = key
+    if kb[kb.len() - 1u64] != 58u8 {
+        return "".clone()
+    }
+    let shortcode = key[1u64..key.len() - 1u64].clone()
+    for emoji in emoji_tags_of(rumor.tags.items.clone()) {
+        if emoji.shortcode == shortcode {
+            return emoji.url.clone()
+        }
+    }
+    "".clone()
+}
+
+/// The rumor ids a kind-5 delete names in its `e` tags
+/// (Go: deleteTargets).
+priv fn delete_targets(rumor: nostr.Event) -> Vec<nostr.ID> {
+    let out: Vec<nostr.ID> = []
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() < 2u64 || tag.items[0u64] != "e" {
+            continue
+        }
+        let parsed: Option<nostr.ID> = try { .Some(nostr.ID.from_hex(tag.items[1u64].clone())?) } catch {
+            _ => .None,
+        }
+        match parsed {
+            .Some(id) => out.push(id),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Whether a kind-5 delete targets a reaction (`k` = "7")
+/// (Go: isReactionDelete).
+priv fn is_reaction_delete(rumor: nostr.Event) -> bool {
+    if rumor.kind != KindDelete {
+        return false
+    }
+    match find_tag(rumor.clone(), "k".clone()) {
+        .Some(tag) => tag.items.len() >= 2u64 && tag.items[1u64] == concord.wire.tag_number(7u64),
+        .None => false,
+    }
+}
+
+/// Whether a kind-5 delete targets a message rather than a
+/// reaction (Go: isMessageDelete).
+priv fn is_message_delete(rumor: nostr.Event) -> bool {
+    rumor.kind == KindDelete && !is_reaction_delete(rumor.clone())
+}
+
+priv fn find_tally(s: Session, target: nostr.ID, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.reactions.len() {
+        if s.reactions[i].target == target && s.reactions[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn remove_reaction_ref(mut s: Session, id: nostr.ID) -> () {
+    let kept: Vec<ReactionRef> = []
+    for r in s.reaction_refs.clone() {
+        if r.id != id {
+            kept.push(r.clone())
+        }
+    }
+    s.reaction_refs = kept
+}
+
+/// Folds one reaction rumor into the tallies (Go:
+/// noteReactionLocked), returning (target, key, url) for live
+/// emission. A later reaction by the same pubkey replaces the
+/// older; an older one is acknowledged but does not replace.
+priv fn note_reaction(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> Option<(nostr.ID, str, str)> {
+    let target: nostr.ID = match reaction_target_of(rumor.clone()) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let key = reaction_key_of(rumor.content.clone())
+    if key.len() == 0u64 {
+        return .None
+    }
+    let url = reaction_emoji_url(rumor.clone(), key.clone())
+    let at = rumor_millis(rumor.clone())
+
+    let tally_idx: u64 = match find_tally(s.clone(), target, key.clone()) {
+        .Some(idx) => idx,
+        .None => {
+            s.reactions.push(ReactionTally {
+                target: target,
+                key: key.clone(),
+                channel_id: channel_id,
+                url: "".clone(),
+                actors: [],
+            })
+            s.reactions.len() - 1u64
+        }
+    }
+    s.reactions[tally_idx].channel_id = channel_id
+    if url.len() != 0u64 {
+        s.reactions[tally_idx].url = url.clone()
+    }
+    // Same-author replacement bookkeeping.
+    let existing: Option<u64> = .None
+    let ai = 0u64
+    while ai < s.reactions[tally_idx].actors.len() {
+        if s.reactions[tally_idx].actors[ai].author == rumor.pubkey {
+            existing = .Some(ai)
+        }
+        ai += 1u64
+    }
+    match existing {
+        .Some(idx) => {
+            let cur = s.reactions[tally_idx].actors[idx].clone()
+            if at.v < cur.at.v {
+                return .Some((target, key, url))
+            }
+            if cur.id != rumor.id {
+                remove_reaction_ref(mut s, cur.id)
+            }
+            s.reactions[tally_idx].actors[idx] = ReactionActor { id: rumor.id, author: rumor.pubkey, at: at }
+        }
+        .None => s.reactions[tally_idx].actors.push(ReactionActor { id: rumor.id, author: rumor.pubkey, at: at }),
+    }
+    remove_reaction_ref(mut s, rumor.id)
+    s.reaction_refs.push(ReactionRef {
+        id: rumor.id,
+        channel_id: channel_id,
+        target: target,
+        author: rumor.pubkey,
+        key: key.clone(),
+        url: url.clone(),
+    })
+    .Some((target, key, url))
+}
+
+/// Folds one reaction rumor and emits its ReactionEvent when
+/// fresh (Go: the DefaultReactionKind branch of applyChatLocked).
+pub fn Session.apply_reaction(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    match note_reaction(mut s, channel_id, rumor.clone()) {
+        .Some((target, key, url)) => {
+            let at = rumor_millis(rumor.clone())
+            if at.v >= s.live_since.v - BackfillSlackMs {
+                emitted.push(.Reaction(ReactionEvent {
+                    community: s.community_id,
+                    channel: channel_id,
+                    target: target,
+                    author: rumor.pubkey,
+                    id: rumor.id,
+                    key: key,
+                    url: url,
+                    at: at,
+                    removed: false,
+                }))
+            }
+        }
+        .None => {}
+    }
+    emitted
+}
+
+/// Removes the reactions a kind-5 delete retracts, emitting a
+/// removal ReactionEvent per fresh target (Go:
+/// applyReactionDeleteLocked).
+pub fn Session.apply_reaction_delete(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    if !is_reaction_delete(rumor.clone()) {
+        return emitted
+    }
+    let at = rumor_millis(rumor.clone())
+    let fresh: bool = at.v >= s.live_since.v - BackfillSlackMs
+    for id in delete_targets(rumor.clone()) {
+        let already = false
+        for gone in s.deleted_reactions.clone() {
+            if gone == id {
+                already = true
+            }
+        }
+        if !already {
+            s.deleted_reactions.push(id)
+        }
+        let ref_idx: Option<u64> = .None
+        let i = 0u64
+        while i < s.reaction_refs.len() {
+            if s.reaction_refs[i].id == id {
+                ref_idx = .Some(i)
+            }
+            i += 1u64
+        }
+        match ref_idx {
+            .Some(idx) => {
+                let r = s.reaction_refs[idx].clone()
+                remove_reaction_ref(mut s, id)
+                match find_tally(s.clone(), r.target, r.key.clone()) {
+                    .Some(tidx) => {
+                        let kept_actors: Vec<ReactionActor> = []
+                        for actor in s.reactions[tidx].actors.clone() {
+                            if actor.author != r.author {
+                                kept_actors.push(actor.clone())
+                            }
+                        }
+                        if kept_actors.len() == 0u64 {
+                            let kept_tallies: Vec<ReactionTally> = []
+                            let k = 0u64
+                            while k < s.reactions.len() {
+                                if k != tidx {
+                                    kept_tallies.push(s.reactions[k].clone())
+                                }
+                                k += 1u64
+                            }
+                            s.reactions = kept_tallies
+                        } else {
+                            s.reactions[tidx].actors = kept_actors
+                        }
+                    }
+                    .None => {}
+                }
+                if fresh {
+                    emitted.push(.Reaction(ReactionEvent {
+                        community: s.community_id,
+                        channel: channel_id,
+                        target: r.target,
+                        author: r.author,
+                        id: id,
+                        key: r.key.clone(),
+                        url: r.url.clone(),
+                        at: at,
+                        removed: true,
+                    }))
+                }
+            }
+            .None => {}
+        }
+    }
+    emitted
+}
+
+/// Records a message delete and emits its MessageRetractedEvent
+/// for fresh targets (Go: applyMessageDeleteLocked, with the
+/// not-found author-labelled emission; see the file header).
+/// The channel's latest cache drops with the delete.
+pub fn Session.apply_message_delete(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    if !is_message_delete(rumor.clone()) {
+        return emitted
+    }
+    let at = rumor_millis(rumor.clone())
+    let fresh: bool = at.v >= s.live_since.v - BackfillSlackMs
+    for id in delete_targets(rumor.clone()) {
+        let known = false
+        for gone in s.deleted_messages.clone() {
+            if gone.id == id && gone.deleter == rumor.pubkey {
+                known = true
+            }
+        }
+        if !known {
+            s.deleted_messages.push(DeletedMessage { id: id, deleter: rumor.pubkey })
+        }
+        if fresh {
+            emitted.push(.MessageRetracted(MessageRetractedEvent {
+                community: s.community_id,
+                channel: channel_id,
+                id: id,
+                author: rumor.pubkey,
+            }))
+        }
+    }
+    let kept_latest: Vec<LatestMessage> = []
+    for entry in s.latest.clone() {
+        if entry.channel_id != channel_id {
+            kept_latest.push(entry.clone())
+        }
+    }
+    s.latest = kept_latest
+    emitted
+}
+
+/// One target's emoji tallies for the account, sorted by count
+/// descending then key; reactors in reaction order
+/// (Go: reactionListLocked via Session.Reactions, without the
+/// store-backed index build).
+pub fn Session.reactions_for(s: Session, channel_id: [u8; 32], target: nostr.ID) -> Vec<ReactionView> {
+    let views: Vec<ReactionView> = []
+    for tally in s.reactions.clone() {
+        if tally.target != target || tally.channel_id != channel_id {
+            continue
+        }
+        let sorted = sort_actors(tally.actors.clone())
+        let reactors: Vec<nostr.PubKey> = []
+        let mine = false
+        let mine_id: nostr.ID = nostr.ID.zero()
+        for actor in sorted.clone() {
+            reactors.push(actor.author)
+            if actor.author == s.account {
+                mine = true
+                mine_id = actor.id
+            }
+        }
+        views.push(ReactionView {
+            key: tally.key.clone(),
+            url: tally.url.clone(),
+            count: reactors.len(),
+            mine: mine,
+            mine_id: mine_id,
+            reactors: reactors,
+        })
+    }
+    sort_reaction_views(views)
+}
+
+priv fn sort_actors(items_in: Vec<ReactionActor>) -> Vec<ReactionActor> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && actor_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn actor_before(a: ReactionActor, b: ReactionActor) -> bool {
+    if a.at.v != b.at.v {
+        return a.at.v < b.at.v
+    }
+    a.author.hex() < b.author.hex()
+}
+
+priv fn sort_reaction_views(items_in: Vec<ReactionView>) -> Vec<ReactionView> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && reaction_view_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn reaction_view_before(a: ReactionView, b: ReactionView) -> bool {
+    if a.count != b.count {
+        return a.count > b.count
+    }
+    a.key.clone() < b.key
+}

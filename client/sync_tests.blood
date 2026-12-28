@@ -1,0 +1,138 @@
+// Sync tests: empty pass announces SyncEvent, stored wraps
+// fold on sync, channel sync gates, and run_once subscribes.
+namespace concord.client
+
+priv fn syn_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn syn_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn syn_session(access: concord.community.Access, owner_pub: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+test "sync over empty relays announces zero stored" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = syn_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = syn_session(access.clone(), owner_pub, [7u8; 32])?
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut pool, [], syn_config(), 100u64, concord.wire.Millis { v: 1000000i64 })?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some((result, emitted)) => {
+                    assert result.stored == 0u64
+                    let syncs = 0u64
+                    for ev in emitted.clone() {
+                        match ev.clone() {
+                            .Sync(se) => {
+                                assert se.stored == 0u64
+                                syncs += 1u64
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert syncs == 1u64
+                }
+                .None => { assert false },
+            }
+            pool.close("test")
+        }
+    }
+}
+
+test "sync folds stored wraps without fetching" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = syn_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = syn_session(access.clone(), owner_pub, cid)?
+            let now = concord.wire.Millis { v: 1000000i64 }
+
+            // Seal a chat message into the store under the
+            // channel scope (no cached rumor: fold must open it).
+            let signer = nostr.KeySigner.new(move syn_key(1u8))
+            let (set, rumor) = s.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "seeded".clone(), now, nostr.Timestamp { secs: 0i64 }, [])?
+            let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+            let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+            let scope = s.chat_scope(cid)?
+            concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: wrap.clone() }])?
+
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut pool, [], syn_config(), 100u64, now)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some((_result, emitted)) => {
+                    let messages = 0u64
+                    for ev in emitted.clone() {
+                        match ev.clone() {
+                            .Message(m) => {
+                                assert m.content == "seeded"
+                                messages += 1u64
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert messages == 1u64
+                }
+                .None => { assert false },
+            }
+            // Nothing was fetched (no relays), so the cursor
+            // does not advance; folding alone never moves it.
+            let cursor_still_zero: bool = try { concord.store.Store.cursor(scope)?.secs == 0i64 } catch {
+                _ => false
+            }
+            assert cursor_still_zero
+            pool.close("test")
+        }
+    }
+}
+
+test "sync channel gates unknown channels" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = syn_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = syn_session(access.clone(), owner_pub, [7u8; 32])?
+            let pool = nostr.transport.Pool.new()
+            let rejected: bool = try { s.sync_channel(mut pool, [], syn_config(), [9u8; 32], 100u64, concord.wire.Millis { v: 1000000i64 })?; false } catch { _ => true }
+            assert rejected
+            pool.close("test")
+        }
+    }
+}
+
+test "run once subscribes and polls empty" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = syn_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = syn_session(access.clone(), owner_pub, [7u8; 32])?
+            let pool = nostr.transport.Pool.new()
+            let emitted = s.run_once(mut pool, [], syn_config(), 0u64, concord.wire.Millis { v: 1000000i64 })
+            assert emitted.len() == 0u64
+            assert s.subscriptions.len() != 0u64
+            pool.close("test")
+        }
+    }
+}

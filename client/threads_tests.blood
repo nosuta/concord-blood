@@ -1,0 +1,138 @@
+// Thread fold tests: reply conversion/emission, aggregate
+// summaries, nesting, and backfill aggregation.
+namespace concord.client
+
+priv fn thr_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn thr_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let tags = extra_tags.clone()
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+priv fn thr_root_tags(root: nostr.ID, root_author: nostr.PubKey, parent: nostr.ID, parent_author: nostr.PubKey) -> Vec<nostr.Tag> {
+    [
+        nostr.Tag { items: ["K".clone(), "9".clone()] },
+        nostr.Tag { items: ["E".clone(), root.hex(), "".clone(), root_author.hex()] },
+        nostr.Tag { items: ["P".clone(), root_author.hex()] },
+        nostr.Tag { items: ["k".clone(), "1111".clone()] },
+        nostr.Tag { items: ["e".clone(), parent.hex(), "".clone(), parent_author.hex()] },
+        nostr.Tag { items: ["p".clone(), parent_author.hex()] },
+    ]
+}
+
+test "thread reply converts, emits, and aggregates" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = thr_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let alice = thr_key(3u8)
+        let alice_pub = alice.public_key()
+        let bob = thr_key(4u8)
+        let bob_pub = bob.public_key()
+
+        let root_msg = thr_rumor(alice, nostr.KindSimpleGroupChatMessage, "root".clone(), 1000i64, [])
+        let root_id = root_msg.id
+        let _rm = s.apply_chat(cid, root_msg, alice_pub, now)
+
+        // Bob replies to Alice's root, quoting the root itself.
+        let tags = thr_root_tags(root_id, alice_pub, root_id, alice_pub)
+        tags.push(nostr.Tag { items: ["q".clone(), root_id.hex(), "".clone(), alice_pub.hex()] })
+        let reply1 = thr_rumor(bob, KindThread, "first".clone(), 1001i64, tags)
+        let e1 = s.apply_chat(cid, reply1.clone(), bob_pub, now)
+        let thread_events = 0u64
+        for ev in e1.clone() {
+            match ev.clone() {
+                .ThreadReply(tr) => {
+                    assert tr.community == access.identity.id
+                    assert tr.channel == cid
+                    assert tr.reply.id == reply1.id
+                    assert tr.reply.root == root_id
+                    assert tr.reply.parent == root_id
+                    assert tr.reply.root_author == alice_pub
+                    assert tr.reply.parent_author == alice_pub
+                    assert tr.reply.author == bob_pub
+                    assert tr.reply.content == "first"
+                    assert tr.reply.quote_id == root_id
+                    assert tr.reply.quote_author == alice_pub
+                    thread_events += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert thread_events == 1u64
+        // No MessageEvent rides along for a thread reply.
+        let messages = 0u64
+        for ev in e1.clone() {
+            match ev.clone() {
+                .Message(_) => messages += 1u64,
+                _ => {}
+            }
+        }
+        assert messages == 0u64
+
+        // Alice replies nested under Bob's reply: root stays
+        // fixed, parent is Bob's reply.
+        let nested_tags = thr_root_tags(root_id, alice_pub, reply1.id, bob_pub)
+        let reply2 = thr_rumor(alice, KindThread, "nested".clone(), 1002i64, nested_tags)
+        let _e2 = s.apply_chat(cid, reply2.clone(), alice_pub, now)
+        let converted = s.thread_reply_from_rumor(cid, reply2)
+        assert converted.root == root_id
+        assert converted.parent == reply1.id
+        assert converted.parent_author == bob_pub
+
+        let summaries = s.thread_summaries(cid, [])
+        assert summaries.len() == 1u64
+        assert summaries[0u64].root == root_id
+        assert summaries[0u64].count == 2u64
+        assert summaries[0u64].last_at.v == 1002000i64
+        assert summaries[0u64].last_author == alice_pub
+
+        let picked = s.thread_summaries(cid, [root_id])
+        assert picked.len() == 1u64
+        assert picked[0u64].count == 2u64
+        let unknown = s.thread_summaries(cid, [reply1.id])
+        assert unknown.len() == 0u64
+    }
+}
+
+test "backfill thread replies aggregate without emitting" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = thr_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let alice = thr_key(3u8)
+        let alice_pub = alice.public_key()
+        let bob = thr_key(4u8)
+        let bob_pub = bob.public_key()
+
+        let root_msg = thr_rumor(alice, nostr.KindSimpleGroupChatMessage, "root".clone(), 100i64, [])
+        let root_id = root_msg.id
+        let _rm = s.apply_chat(cid, root_msg, alice_pub, now)
+        let reply = thr_rumor(bob, KindThread, "old reply".clone(), 100i64, thr_root_tags(root_id, alice_pub, root_id, alice_pub))
+        let emitted = s.apply_chat(cid, reply, bob_pub, now)
+        assert emitted.len() == 0u64
+
+        let summaries = s.thread_summaries(cid, [root_id])
+        assert summaries.len() == 1u64
+        assert summaries[0u64].count == 1u64
+        assert summaries[0u64].last_author == bob_pub
+    }
+}

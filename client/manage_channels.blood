@@ -1,0 +1,498 @@
+// Channel and category administration, first slice: plain
+// channel create/update/delete, categories (reads, create,
+// update, delete, move with backfill, channel assignment),
+// overwrites and syncs. Ported from ../concord-go/client/manage.go
+// and categories.go.
+//
+// Deferred to follow-up slices: sealed v2 private channel
+// genesis/conversion/update (key delivery rotations), the
+// store-backed Load call inside MoveCategory, and persistence
+// of the session index entry beyond delete (persist_session
+// already covers it).
+namespace concord.client
+
+priv fn merge_raw_fields(existing: Map<str, str>, incoming: Map<str, str>) -> Map<str, str> {
+    let out = existing.clone()
+    for (k, v) in incoming.entries() {
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+priv fn find_channel_meta(s: Session, ch_id: [u8; 32]) -> Option<concord.community.ChannelMetadata> {
+    for meta in s.state.channels.clone() {
+        if meta.channel_id == ch_id {
+            return .Some(meta.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_known_channel(s: Session, ch_id: [u8; 32]) -> Option<concord.community.Channel> {
+    for ch in s.channels.clone() {
+        if ch.id == ch_id {
+            return .Some(ch.clone())
+        }
+    }
+    .None
+}
+
+// ---- channels (plain forms) ----
+
+priv fn create_channel_mode(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let id = concord.community.new_channel_id()?
+    let def = def.clone()
+    def.deleted = false
+    let v2_active = s.state.roster.roles_v2_active()
+    let vac = s.require_staff()?
+    if def.private && v2_active {
+        return create_sealed_channel(mut s, mut pool, relays, config, id, def.clone(), ts, vac, author_key, timeout_ms, best_effort)?
+    }
+    let key: Option<[u8; 32]> = if def.private {
+        .Some(concord.community.new_channel_key()?)
+    } else {
+        .None
+    }
+    let ch = concord.community.Channel { id: id, private: def.private, key: key, epoch: 0u64 }
+    let rumor: nostr.Event = if v2_active {
+        concord.community.channel_rumor_marked(s.account, id, 1u64, .None, def.clone(), vac, concord.community.edition_binding(s.community_id), ts)?
+    } else {
+        concord.community.channel_rumor(s.account, id, 1u64, .None, def.clone(), vac, ts)?
+    }
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer_copy_of(author_key), timeout_ms, best_effort)?
+    s.add_channel(ch.clone())?
+    (ch, emitted)
+}
+
+/// Mints a channel (and its key when private), publishes the
+/// genesis edition, and registers it (Go: CreateChannel;
+/// sealed v2 genesis rides the next slice).
+pub fn Session.create_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    create_channel_mode(mut s, mut pool, relays.clone(), config.clone(), def.clone(), at, author_key, timeout_ms, false)?
+}
+
+priv fn update_channel_mode(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64, merge: bool) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(ch_id)
+    let (head, hash): (concord.community.Edition, [u8; 32]) = match head_opt {
+        .Some(pair) => pair,
+        .None => fail .UnknownChannel,
+    }
+    let meta_opt = find_channel_meta(s.clone(), ch_id)
+    match meta_opt.clone() {
+        .Some(m) => {
+            if m.deleted {
+                fail concord.client.Error.ChannelDeleted
+            }
+        }
+        .None => {}
+    }
+    let vac = s.require_staff()?
+    let def = def.clone()
+    def.deleted = false
+    if merge {
+        match meta_opt.clone() {
+            .Some(m) => {
+                def.custom = merge_raw_fields(m.custom.clone(), def.custom.clone())
+                def.extra = merge_raw_fields(m.extra.clone(), def.extra.clone())
+            }
+            .None => {}
+        }
+    }
+    let current: concord.community.Channel = match find_known_channel(s.clone(), ch_id) {
+        .Some(ch) => ch,
+        .None => concord.community.Channel { id: ch_id, private: false, key: .None, epoch: 0u64 },
+    }
+    if def.private && !current.private {
+        return s.convert_channel_private(mut pool, relays, config, ch_id, def.clone(), at, author_key, timeout_ms)?
+    }
+    let v2_active = s.state.roster.roles_v2_active()
+    if v2_active && def.private {
+        return s.update_sealed_channel(mut pool, relays, config, ch_id, def.clone(), at, author_key, timeout_ms)?
+    }
+    let next = current.clone()
+    next.id = ch_id
+    next.private = def.private
+    if !def.private {
+        next.key = .None
+    }
+    let rumor: nostr.Event = if v2_active {
+        concord.community.channel_rumor_marked(s.account, ch_id, head.version + 1u64, .Some(hash), def.clone(), vac, concord.community.edition_binding(s.community_id), ts)?
+    } else {
+        concord.community.channel_rumor(s.account, ch_id, head.version + 1u64, .Some(hash), def.clone(), vac, ts)?
+    }
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer_copy_of(author_key), timeout_ms, false)?
+    s.add_channel(next.clone())?
+    (next, emitted)
+}
+
+/// Publishes a new channel definition, carrying over fields
+/// the caller did not name (Go: UpdateChannel; sealed and
+/// conversion forms ride the next slice).
+pub fn Session.update_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    update_channel_mode(mut s, mut pool, relays.clone(), config.clone(), ch_id, def.clone(), at, author_key, timeout_ms, true)?
+}
+
+/// Publishes the terminal channel deletion carrying the
+/// folded definition verbatim, drops the key material, and
+/// persists the session (Go: DeleteChannel).
+pub fn Session.delete_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let meta: concord.community.ChannelMetadata = match find_channel_meta(s.clone(), ch_id) {
+        .Some(m) => m,
+        .None => fail .UnknownChannel,
+    }
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(ch_id)
+    let (head, hash): (concord.community.Edition, [u8; 32]) = match head_opt {
+        .Some(pair) => pair,
+        .None => fail .UnknownChannel,
+    }
+    let vac = s.require_staff()?
+    let def = concord.community.ChannelDefinition {
+        name: meta.name.clone(),
+        private: meta.private,
+        deleted: true,
+        custom: meta.custom.clone(),
+        extra: meta.extra.clone(),
+    }
+    let v2_active = s.state.roster.roles_v2_active()
+    let rumor: nostr.Event = if v2_active {
+        concord.community.channel_rumor_marked(s.account, ch_id, head.version + 1u64, .Some(hash), def, vac, concord.community.edition_binding(s.community_id), ts)?
+    } else {
+        concord.community.channel_rumor(s.account, ch_id, head.version + 1u64, .Some(hash), def, vac, ts)?
+    }
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let kept_channels: Vec<concord.community.Channel> = []
+    for ch in s.channels.clone() {
+        if ch.id != ch_id {
+            kept_channels.push(ch.clone())
+        }
+    }
+    s.channels = kept_channels
+    let kept_names: Vec<ChannelName> = []
+    for n in s.names.clone() {
+        if n.channel_id != ch_id {
+            kept_names.push(n.clone())
+        }
+    }
+    s.names = kept_names
+    persist_session(s.clone())?
+    emitted
+}
+
+// ---- categories ----
+
+priv fn category_less(a: concord.community.Category, b: concord.community.Category) -> bool {
+    if a.position != b.position {
+        return a.position.clone() < b.position
+    }
+    if a.name != b.name {
+        return a.name.clone() < b.name
+    }
+    id_bytes_less(a.category_id, b.category_id)
+}
+
+/// The live categories in sidebar display order (Go:
+/// Session.Categories).
+pub fn Session.categories(s: Session) -> Vec<concord.community.Category> {
+    let out: Vec<concord.community.Category> = []
+    for cat in s.state.categories.clone() {
+        if !cat.deleted {
+            out.push(cat.clone())
+        }
+    }
+    sort_categories(out)
+}
+
+priv fn sort_categories(items_in: Vec<concord.community.Category>) -> Vec<concord.community.Category> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && category_less(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+/// One live category by id (Go: Session.Category).
+pub fn Session.category(s: Session, id: [u8; 32]) -> Option<concord.community.Category> {
+    for cat in s.state.categories.clone() {
+        if cat.category_id == id && !cat.deleted {
+            return .Some(cat.clone())
+        }
+    }
+    .None
+}
+
+/// The category a channel belongs to, or the zero id (Go:
+/// Session.ChannelCategory).
+pub fn Session.channel_category(s: Session, id: [u8; 32]) -> [u8; 32] {
+    match find_channel_meta(s.clone(), id) {
+        .Some(m) => m.category_id(),
+        .None => [0u8; 32],
+    }
+}
+
+/// Publishes a genesis category edition (Go: CreateCategory).
+/// An empty position lands below every existing category.
+pub fn Session.create_category(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, cat: concord.community.Category, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (concord.community.Category, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    if s.state.categories.len() >= concord.community.MaxCategories {
+        fail .CategoryLimit
+    }
+    let cat = cat.clone()
+    cat.category_id = concord.community.new_category_id()?
+    cat.deleted = false
+    if cat.position.len() == 0u64 {
+        let lowest = "".clone()
+        for existing in s.state.categories.clone() {
+            if existing.position.len() != 0u64 && (lowest.len() == 0u64 || existing.position.clone() < lowest.clone()) {
+                lowest = existing.position.clone()
+            }
+        }
+        cat.position = concord.community.between_rank("".clone(), lowest.clone())?
+    }
+    let vac = s.require_staff()?
+    let rumor = concord.community.category_rumor(s.account, cat.clone(), 1u64, .None, vac, concord.community.edition_binding(s.community_id), ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    (cat, emitted)
+}
+
+priv fn category_head(s: Session, cat_id: [u8; 32]) -> (concord.community.Edition, [u8; 32]) fails { Error } {
+    match s.state.fold.head(cat_id) {
+        .Some(pair) => pair,
+        .None => fail .NoEditionHead,
+    }
+}
+
+/// Republishes a category preserving unnamed fields from the
+/// folded head (Go: UpdateCategory).
+pub fn Session.update_category(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, cat: concord.community.Category, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let (head, hash) = category_head(s.clone(), cat.category_id)?
+    let prior = concord.community.decode_category(bytes_to_str(head.content.clone()))?
+    let cat = cat.clone()
+    if cat.name.len() == 0u64 {
+        cat.name = prior.name.clone()
+    }
+    if cat.position.len() == 0u64 {
+        cat.position = prior.position.clone()
+    }
+    cat.extra = merge_raw_fields(prior.extra.clone(), cat.extra.clone())
+    cat.category_id = head.eid
+    cat.deleted = false
+    let vac = s.require_staff()?
+    let rumor = concord.community.category_rumor(s.account, cat, head.version + 1u64, .Some(hash), vac, concord.community.edition_binding(s.community_id), ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}
+
+/// Publishes the terminal category tombstone (Go:
+/// DeleteCategory).
+pub fn Session.delete_category(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, cat_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let (head, hash) = category_head(s.clone(), cat_id)?
+    let prior = concord.community.decode_category(bytes_to_str(head.content.clone()))?
+    let prior = prior.clone()
+    prior.category_id = cat_id
+    prior.deleted = true
+    let vac = s.require_staff()?
+    let rumor = concord.community.category_rumor(s.account, prior, head.version + 1u64, .Some(hash), vac, concord.community.edition_binding(s.community_id), ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}
+
+/// Places a category between two siblings by minting a rank
+/// key, backfilling positions once when any are missing or
+/// the gap is exhausted (Go: MoveCategory, minus its Load).
+pub fn Session.move_category(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, cat_id: [u8; 32], before: [u8; 32], after: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if cat_id == before || cat_id == after {
+        fail .InvalidMove
+    }
+    let emitted: Vec<ClientEvent> = []
+    let attempt = 0u64
+    while attempt < 3u64 {
+        let cats = s.categories()
+        let ordered: Vec<[u8; 32]> = []
+        let keyed: Vec<(str, str)> = []
+        for cat in cats.clone() {
+            ordered.push(cat.category_id)
+            if cat.position.len() != 0u64 {
+                let cid_hex = persist_hex32(cat.category_id)
+                keyed.push((cid_hex, cat.position.clone()))
+            }
+        }
+        let contains = false
+        for id in ordered.clone() {
+            if id == cat_id {
+                contains = true
+            }
+        }
+        if !contains {
+            fail .NoEditionHead
+        }
+        if keyed.len() == ordered.len() {
+            let before_key = "".clone()
+            let after_key = "".clone()
+            let missing = false
+            if before != [0u8; 32] {
+                let found = false
+                for (cid_hex, pos) in keyed.clone() {
+                    if cid_hex == persist_hex32(before) {
+                        before_key = pos.clone()
+                        found = true
+                    }
+                }
+                if !found {
+                    missing = true
+                }
+            }
+            if after != [0u8; 32] {
+                let found = false
+                for (cid_hex, pos) in keyed.clone() {
+                    if cid_hex == persist_hex32(after) {
+                        after_key = pos.clone()
+                        found = true
+                    }
+                }
+                if !found {
+                    missing = true
+                }
+            }
+            if missing {
+                fail .UnknownChannel
+            }
+            let key_opt: Option<str> = try { .Some(concord.community.between_rank(before_key.clone(), after_key.clone())?) } catch {
+                err => .None
+            }
+            match key_opt {
+                .Some(key) => {
+                    let cat: concord.community.Category = match s.category(cat_id) {
+                        .Some(c) => c,
+                        .None => fail .NoEditionHead,
+                    }
+                    let cat = cat.clone()
+                    cat.position = key.clone()
+                    let moved = s.update_category(mut pool, relays.clone(), config.clone(), cat, at, signer.clone(), timeout_ms)?
+                    for ev in moved.clone() {
+                        emitted.push(ev.clone())
+                    }
+                    return emitted
+                }
+                .None => {
+                    if before != [0u8; 32] && after != [0u8; 32] {
+                        fail .PublishFailed
+                    }
+                }
+            }
+        }
+        // Backfill evenly spaced rank keys in display order.
+        let key = "".clone()
+        for id in ordered.clone() {
+            let next = concord.community.between_rank(key.clone(), "".clone())?
+            key = next.clone()
+            match s.category(id) {
+                .Some(c) => {
+                    let c = c.clone()
+                    c.position = next.clone()
+                    let updated = s.update_category(mut pool, relays.clone(), config.clone(), c, at, signer.clone(), timeout_ms)?
+                    for ev in updated.clone() {
+                        emitted.push(ev.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        attempt += 1u64
+    }
+    fail .InvalidMove
+}
+
+/// Assigns a channel to a category, or clears the assignment
+/// with the zero id, restating the exact extras so clearing
+/// removes the category field (Go: SetChannelCategory).
+pub fn Session.set_channel_category(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], cat_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let meta: concord.community.ChannelMetadata = match find_channel_meta(s.clone(), ch_id) {
+        .Some(m) => m,
+        .None => fail .UnknownChannel,
+    }
+    if meta.deleted {
+        fail .UnknownChannel
+    }
+    if cat_id != [0u8; 32] {
+        match s.category(cat_id) {
+            .Some(_) => {}
+            .None => fail .UnknownChannel,
+        }
+    }
+    let extra = meta.extra.clone()
+    if cat_id == [0u8; 32] {
+        extra.remove("category".clone())
+    } else {
+        extra.insert("category".clone(), "\"${persist_hex32(cat_id)}\"".clone())
+    }
+    let def = concord.community.ChannelDefinition {
+        name: s.channel_name(ch_id),
+        private: meta.private,
+        deleted: false,
+        custom: meta.custom.clone(),
+        extra: extra,
+    }
+    let (_ch, emitted) = update_channel_mode(mut s, mut pool, relays, config, ch_id, def, at, author_key, timeout_ms, false)?
+    emitted
+}
+
+// ---- overwrites and syncs ----
+
+/// Publishes one CORD-04 §8 overwrite (vsk 14) (Go:
+/// SetChannelOverwrite).
+pub fn Session.set_channel_overwrite(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, scope: [u8; 32], kind: str, target: [u8; 32], allow: u64, deny: u64, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let acl = concord.community.Acl { scope: scope, kind: kind.clone(), target_id: target, allow: allow, deny: deny }
+    let content = acl.encode()
+    let locator_target: [u8; 32] = if kind == concord.community.AclEveryone {
+        concord.community.everyone_locator(s.community_id)
+    } else {
+        target
+    }
+    let eid = concord.community.acl_locator(s.community_id, scope, kind.clone(), locator_target)
+    let (version, prev) = next_head(s.clone(), eid)
+    let vac = s.require_staff()?
+    let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskAcl, eid, version, prev, str_to_bytes(content), vac, concord.community.edition_binding(s.community_id), ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}
+
+/// Links a channel to a category's overwrites, or clears the
+/// link with None (Go: SetChannelSync).
+pub fn Session.set_channel_sync(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], category: Option<[u8; 32]>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    match find_channel_meta(s.clone(), channel_id) {
+        .Some(_) => {}
+        .None => fail .UnknownChannel,
+    }
+    match category.clone() {
+        .Some(cat) => {
+            match s.category(cat) {
+                .Some(_) => {}
+                .None => fail .UnknownChannel,
+            }
+        }
+        .None => {}
+    }
+    let eid = concord.community.sync_locator(s.community_id, channel_id)
+    let (version, prev) = next_head(s.clone(), eid)
+    let vac = s.require_staff()?
+    let sync = concord.community.Sync { channel: channel_id, sync_to: category.clone() }
+    let content = sync.encode()
+    let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskSync, eid, version, prev, str_to_bytes(content), vac, concord.community.edition_binding(s.community_id), ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}

@@ -1,0 +1,397 @@
+// Control-plane administration, first slice: the control
+// publish path, metadata (+timer notices), guestbook
+// moderation, banlist, and role/grant writes. Ported from
+// ../concord-go/client/manage.go.
+//
+// Deferred to follow-up slices: channel create/update/delete
+// (including sealed conversion), categories, overwrites and
+// syncs, ActivateRolesV2 with reduction tenures, and key
+// backfill draining after publishes.
+namespace concord.client
+
+/// The latest Grant edition signed by this account, cited as
+/// authority (Go: actorGrantVac). Note the filter is on the
+/// edition signer, matching Go: an owner-signed grant naming
+/// this account does not surface here.
+priv fn control_vac(s: Session) -> Option<concord.community.Vac> {
+    if s.account == s.access.identity.owner {
+        return .None
+    }
+    let best: Option<concord.community.AuditEntry> = .None
+    for e in s.state.audit_log() {
+        if e.vsk != concord.community.VskGrant || e.actor != s.account {
+            continue
+        }
+        let better: bool = match best.clone() {
+            .Some(b) => e.version > b.version,
+            .None => true,
+        }
+        if better {
+            best = .Some(e.clone())
+        }
+    }
+    match best {
+        .Some(b) => .Some(concord.community.Vac { grant_eid: b.entity, version: b.version, hash: b.hash }),
+        .None => .None,
+    }
+}
+
+/// The authority citation for a control write: the owner's
+/// latest Grant head, or None for the owner (Go: controlVac
+/// via requireStaff). Fails NotStaff for a non-owner with no
+/// Grant.
+pub fn Session.require_staff(s: Session) -> Option<concord.community.Vac> fails { Error } {
+    let vac = control_vac(s.clone())
+    match vac.clone() {
+        .Some(_) => {}
+        .None => {
+            if s.account != s.access.identity.owner {
+                fail .NotStaff
+            }
+        }
+    }
+    vac
+}
+
+priv fn next_head(s: Session, eid: [u8; 32]) -> (u64, Option<[u8; 32]>) {
+    match s.state.fold.head(eid) {
+        .Some((e, h)) => (e.version + 1u64, .Some(h)),
+        .None => (1u64, .None),
+    }
+}
+
+priv fn manage_timestamp(at: concord.wire.Millis) -> nostr.Timestamp fails { Error } {
+    if at.v < 0i64 {
+        fail .BadTimestamp
+    }
+    nostr.Timestamp { secs: at.v / 1000i64 }
+}
+
+/// Seals and sends a caller-built Control Plane edition
+/// rumor authored by this account, persists the wrap, folds
+/// it, and returns (wrap, emitted) (Go: publishControl). Key
+/// backfill draining rides its slice.
+pub fn Session.publish_control(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, signer: nostr.KeySigner, timeout_ms: u64, best_effort: bool) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if rumor.pubkey != s.account {
+        fail .WrongAuthor
+    }
+    let keys = concord.community.control_keys(s.access.clone())?
+    let set = keys.key_set()?
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneControl)?
+    let wrap = concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+    let accepted: bool = if best_effort && relays.len() == 0u64 {
+        true
+    } else {
+        publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone())
+    }
+    if !accepted {
+        fail .PublishFailed
+    }
+    let emitted: Vec<ClientEvent> = []
+    let dummy_scope = PlaneScope {
+        plane: concord.community.PlaneControl,
+        channel_id: [0u8; 32],
+        has_channel: false,
+        address: wrap.pubkey,
+        keys: set.clone(),
+        alt_keys: [],
+    }
+    let opened = concord.stream.Opened { wrap: wrap.clone(), seal: wrap.clone(), rumor: rumor.clone() }
+    if !persist_opened(s.clone(), dummy_scope, opened) {
+        emitted.push(error_event(s.community_id, "store".clone(), "persist control wrap failed".clone()))
+    }
+    let folded = s.apply_edition_buffered(rumor.clone(), true)?
+    for ev in folded.clone() {
+        emitted.push(ev.clone())
+    }
+    (wrap, emitted)
+}
+
+priv fn publish_guestbook_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let keys = concord.community.guestbook_keys(s.access.clone())?
+    let set = keys.key_set()?
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneGuestbook)?
+    let wrap = concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+    let accepted = publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone())
+    if !accepted {
+        fail .PublishFailed
+    }
+    let emitted: Vec<ClientEvent> = []
+    let dummy_scope = PlaneScope {
+        plane: concord.community.PlaneGuestbook,
+        channel_id: [0u8; 32],
+        has_channel: false,
+        address: wrap.pubkey,
+        keys: set.clone(),
+        alt_keys: [],
+    }
+    let opened = concord.stream.Opened { wrap: wrap.clone(), seal: wrap.clone(), rumor: rumor.clone() }
+    if !persist_opened(s.clone(), dummy_scope, opened) {
+        emitted.push(error_event(s.community_id, "store".clone(), "persist guestbook wrap failed".clone()))
+    }
+    let folded = s.apply_guestbook_rumor(rumor.clone())
+    for ev in folded.clone() {
+        emitted.push(ev.clone())
+    }
+    (wrap, emitted)
+}
+
+/// Publishes new community metadata as the next metadata
+/// edition, then posts timer notices to every held channel
+/// (Go: SetMetadata/setMetadata + publishTimerNotices).
+/// Timer-notice failures surface as ErrorEvents (Go returns
+/// the first failure; the edition itself still stands).
+pub fn Session.set_metadata(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, meta: concord.community.Metadata, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64, best_effort: bool) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let content = meta.encode()?
+    let eid = s.community_id
+    let (version, prev) = next_head(s.clone(), eid)
+    let vac = s.require_staff()?
+    let v2_active = s.state.roster.roles_v2_active()
+    let rumor: nostr.Event = if v2_active {
+        concord.community.edition_rumor_marked(s.account, concord.community.VskMetadata, eid, version, prev, str_to_bytes(content.clone()), vac, concord.community.edition_binding(s.community_id), ts)?
+    } else {
+        concord.community.edition_rumor(s.account, concord.community.VskMetadata, eid, version, prev, str_to_bytes(content.clone()), vac, ts)?
+    }
+    let (_wrap, emitted) = s.publish_control(mut pool, relays.clone(), config.clone(), rumor, signer.clone(), timeout_ms, best_effort)?
+    // Timer notices into every held channel.
+    for ch in s.channels() {
+        let epoch: u64 = if ch.private { ch.epoch } else { s.access.root_epoch }
+        let notice: Option<nostr.Event> = try { .Some(concord.community.timer_notice_rumor(s.account, ch.id, epoch, meta.message_expiration, at)?) } catch {
+            _ => .None
+        }
+        match notice {
+            .Some(n) => {
+                let keys_opt: Option<concord.community.PlaneKeys> = try { .Some(concord.community.chat_keys(s.access.clone(), ch.clone())?) } catch {
+                    _ => .None
+                }
+                match keys_opt {
+                    .Some(keys) => {
+                        let set_opt: Option<concord.stream.KeySet> = try { .Some(keys.key_set()?) } catch {
+                            _ => .None
+                        }
+                        match set_opt {
+                            .Some(set) => {
+                                let seal_kind_opt: Option<nostr.Kind> = try { .Some(concord.community.plane_seal_kind(concord.community.PlaneChat)?) } catch {
+                                    _ => .None
+                                }
+                                match seal_kind_opt {
+                                    .Some(seal_kind) => {
+                                        let wrap: Option<nostr.Event> = try { .Some(concord.stream.publish_signer(set, seal_kind, n.clone(), signer.clone(), nostr.Tags { items: [] })?) } catch {
+                                            _ => .None
+                                        }
+                                        match wrap {
+                                            .Some(w) => {
+                                                let accepted = publish_to_relays(mut pool, relays.clone(), w.clone(), timeout_ms, config.clone())
+                                                if accepted {
+                                                    let folded = s.apply_chat(ch.id, n.clone(), w.pubkey, at)
+                                                    for ev in folded.clone() {
+                                                        emitted.push(ev.clone())
+                                                    }
+                                                } else {
+                                                    emitted.push(error_event(s.community_id, "timer-notice".clone(), "publish timer notice failed".clone()))
+                                                }
+                                            }
+                                            .None => emitted.push(error_event(s.community_id, "timer-notice".clone(), "seal timer notice failed".clone())),
+                                        }
+                                    }
+                                    .None => emitted.push(error_event(s.community_id, "timer-notice".clone(), "seal kind failed".clone())),
+                                }
+                            }
+                            .None => emitted.push(error_event(s.community_id, "timer-notice".clone(), "channel key set failed".clone())),
+                        }
+                    }
+                    .None => emitted.push(error_event(s.community_id, "timer-notice".clone(), "channel keys failed".clone())),
+                }
+            }
+            .None => emitted.push(error_event(s.community_id, "timer-notice".clone(), "timer notice build failed".clone())),
+        }
+    }
+    emitted
+}
+
+/// Publishes an authorized Guestbook Kick (Go: Kick). The
+/// owner omits the authority citation; others cite their Grant.
+pub fn Session.kick(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let vac = s.require_staff()?
+    let tags: Vec<nostr.Tag> = [nostr.Tag { items: ["p".clone(), target.hex()] }]
+    match vac.clone() {
+        .Some(v) => tags.push(v.tag()),
+        .None => {}
+    }
+    tags.push(concord.wire.ms(at))
+    let rumor = nostr.Event.new()
+    rumor.kind = concord.community.KindKick
+    rumor.pubkey = s.account
+    rumor.created_at = ts
+    rumor.content = "".clone()
+    rumor.tags = nostr.Tags { items: tags }
+    rumor.id = rumor.get_id()
+    publish_guestbook_rumor(mut s, mut pool, relays, config, rumor, signer, timeout_ms)?
+}
+
+priv fn publish_guestbook_moderation(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, kind: nostr.Kind, target: nostr.PubKey, content: str, until: u64, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let vac = s.require_staff()?
+    let tags: Vec<nostr.Tag> = [nostr.Tag { items: ["p".clone(), target.hex()] }]
+    if kind == concord.community.KindTimeout {
+        tags.push(nostr.Tag { items: ["until".clone(), concord.wire.tag_number(until)] })
+    }
+    if target != s.account {
+        match vac.clone() {
+            .Some(v) => tags.push(v.tag()),
+            .None => {}
+        }
+    }
+    tags.push(concord.wire.ms(at))
+    let rumor = nostr.Event.new()
+    rumor.kind = kind
+    rumor.pubkey = s.account
+    rumor.created_at = ts
+    rumor.content = content.clone()
+    rumor.tags = nostr.Tags { items: tags }
+    rumor.id = rumor.get_id()
+    publish_guestbook_rumor(mut s, mut pool, relays, config, rumor, signer, timeout_ms)?
+}
+
+/// Publishes a Guestbook Timeout silencing target until the
+/// unix second (0 lifts it) (Go: SetTimeout).
+pub fn Session.set_timeout(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, until: u64, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    publish_guestbook_moderation(mut s, mut pool, relays, config, concord.community.KindTimeout, target, "".clone(), until, at, signer, timeout_ms)?
+}
+
+/// Publishes a Guestbook Nickname; empty clears it (Go:
+/// SetNickname).
+pub fn Session.set_nickname(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, name: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    publish_guestbook_moderation(mut s, mut pool, relays, config, concord.community.KindNickname, target, name.clone(), 0u64, at, signer, timeout_ms)?
+}
+
+/// Replaces the whole banlist with a new edition (Go:
+/// SetBanlist).
+pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, members: Vec<nostr.PubKey>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let banlist = concord.community.Banlist { members: members.clone() }
+    let content = banlist.encode()?
+    let eid = concord.community.banlist_locator(s.community_id)
+    let (version, prev) = next_head(s.clone(), eid)
+    let vac = s.require_staff()?
+    let rumor = concord.community.edition_rumor(s.account, concord.community.VskBanlist, eid, version, prev, str_to_bytes(content), vac, ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}
+
+// ---- roles and grants ----
+
+/// Creates a role and publishes its first edition (Go:
+/// CreateRole). On Roles v2 a missing rank key goes below
+/// every existing role. Returns the (possibly re-identified)
+/// role with the emitted events.
+pub fn Session.create_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (concord.community.Role, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let role = role.clone()
+    if role.role_id == [0u8; 32] {
+        role.role_id = concord.community.new_role_id()?
+    }
+    let active = s.state.roster.roles_v2_active()
+    if active && role.rank_key.len() == 0u64 {
+        let lowest = "".clone()
+        for r in s.state.roster.roles() {
+            if r.rank_key.len() != 0u64 && (lowest.len() == 0u64 || r.rank_key.clone() < lowest.clone()) {
+                lowest = r.rank_key.clone()
+            }
+        }
+        role.rank_key = concord.community.between_rank("".clone(), lowest.clone())?
+    }
+    let vac = s.require_staff()?
+    let rumor: nostr.Event = if active {
+        let v2 = concord.community.RoleV2 {
+            role_id: role.role_id,
+            name: role.name.clone(),
+            rank: role.rank_key.clone(),
+            permissions: role.permissions,
+            color: role.color,
+            display: role.display,
+            mentionable: role.mentionable,
+            deleted: role.deleted,
+            extra: Map.new(),
+        }
+        concord.community.role_v2_rumor(s.account, v2, 1u64, .None, vac, concord.community.edition_binding(s.community_id), ts)?
+    } else {
+        concord.community.role_rumor(s.account, role.clone(), 1u64, .None, vac, ts)?
+    }
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    (role, emitted)
+}
+
+/// Publishes a new version of an existing role on the wire
+/// form the community currently folds (Go: UpdateRole).
+pub fn Session.update_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(role.role_id)
+    let (head, hash): (concord.community.Edition, [u8; 32]) = match head_opt {
+        .Some(pair) => pair,
+        .None => fail .NoEditionHead,
+    }
+    let vac = s.require_staff()?
+    let active = s.state.roster.roles_v2_active()
+    let rumor: nostr.Event = if active {
+        let rank: str = if role.rank_key.len() != 0u64 {
+            role.rank_key.clone()
+        } else {
+            let content_str: str = try { std.text.from_utf8(head.content.clone())? } catch {
+                _ => "".clone()
+            }
+            let prior = concord.community.decode_role_v2(content_str)?
+            prior.rank.clone()
+        }
+        let v2 = concord.community.RoleV2 {
+            role_id: role.role_id,
+            name: role.name.clone(),
+            rank: rank,
+            permissions: role.permissions,
+            color: role.color,
+            display: role.display,
+            mentionable: role.mentionable,
+            deleted: role.deleted,
+            extra: Map.new(),
+        }
+        concord.community.role_v2_rumor(s.account, v2, head.version + 1u64, .Some(hash), vac, concord.community.edition_binding(s.community_id), ts)?
+    } else {
+        concord.community.role_rumor(s.account, role.clone(), head.version + 1u64, .Some(hash), vac, ts)?
+    }
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}
+
+/// Grants roles to a member with a new edition (Go: Grant).
+/// The reduction-tenure sealing for role strips rides the
+/// rekey slice; control_wrap is caller-sealed delivery bytes.
+pub fn Session.grant(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, member: nostr.PubKey, role_ids: Vec<[u8; 32]>, control_wrap: Vec<u8>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let eid = concord.community.grant_locator(s.community_id, member)
+    let (version, prev) = next_head(s.clone(), eid)
+    let vac = s.require_staff()?
+    let emitted: Vec<ClientEvent> = []
+    // A strip under Roles v2 seals the member's standing first
+    // so their earlier decisions keep standing (CORD-04 §9).
+    if s.state.roster.roles_v2_active() {
+        let prior_ids: Vec<[u8; 32]> = []
+        for prior_role in s.state.roster.member_roles(member) {
+            prior_ids.push(prior_role.role_id)
+        }
+        if role_removed(prior_ids, role_ids.clone()) {
+            let tenure_events = s.publish_reduction_tenure(mut pool, relays.clone(), config.clone(), member, at, signer.clone(), timeout_ms)?
+            for ev in tenure_events.clone() {
+                emitted.push(ev.clone())
+            }
+        }
+    }
+    let grant = concord.community.Grant { member: member, role_ids: role_ids.clone(), control_wrap: control_wrap.clone() }
+    let rumor = concord.community.grant_rumor(s.account, s.community_id, grant, version, prev, vac, ts)?
+    let (_wrap, grant_emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    for ev in grant_emitted.clone() {
+        emitted.push(ev.clone())
+    }
+    emitted
+}

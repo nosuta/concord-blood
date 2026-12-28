@@ -1,0 +1,236 @@
+// Leaving communities: local leave tombstones, session
+// forgetting, and the Guestbook Leave send. Ported from
+// ../concord-go/client/leave.go and the local-tombstone
+// helpers in communitylist.go.
+//
+// Deferred: publishing the Community List tombstone to relays
+// (the communitylist sync slice). Local behavior — dropping
+// records and recording the tombstone — matches Go, whose
+// tombstone publish is best-effort and logged on failure.
+namespace concord.client
+
+/// Blob key for the account's locally recorded leave
+/// tombstones (Go: localTombstonesKey).
+pub fn local_tombstones_key(account: nostr.PubKey) -> str {
+    let k = "concord/left/".clone()
+    k.push(account.hex())
+    k
+}
+
+priv fn encode_local_tombstones(tombstones: Vec<concord.communitylist.Tombstone>) -> Vec<u8> {
+    let json = "[".clone()
+    let first = true
+    for t in tombstones.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("{\"community_id\":\"${persist_hex32(t.community_id)}\",\"removed_at\":${t.removed_at}}".clone())
+    }
+    json.push("]".clone())
+    str_to_bytes(json)
+}
+
+priv fn decode_local_tombstones(data: Vec<u8>) -> Vec<concord.communitylist.Tombstone> {
+    let out: Vec<concord.communitylist.Tombstone> = []
+    for fields in parse_object_array(bytes_to_str(data)) {
+        match parse_hex32(jstr(fields.clone(), "community_id".clone())) {
+            .Some(cid) => out.push(concord.communitylist.Tombstone {
+                community_id: cid,
+                removed_at: jnum(fields.clone(), "removed_at".clone()),
+                custom: Map.new(),
+            }),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Merges tombstone sets keeping the newest removal per
+/// community (Go: mergeTombstones).
+pub fn merge_tombstones(existing: Vec<concord.communitylist.Tombstone>, extra: Vec<concord.communitylist.Tombstone>) -> Vec<concord.communitylist.Tombstone> {
+    let out = existing.clone()
+    for t in extra.clone() {
+        let found: Option<u64> = .None
+        let i = 0u64
+        while i < out.len() {
+            if out[i].community_id == t.community_id {
+                found = .Some(i)
+            }
+            i += 1u64
+        }
+        match found {
+            .Some(idx) => {
+                if t.removed_at > out[idx].removed_at {
+                    out[idx] = t.clone()
+                }
+            }
+            .None => out.push(t.clone()),
+        }
+    }
+    out
+}
+
+/// Reads the account's locally recorded leave tombstones
+/// (empty when none or unreadable).
+pub fn load_local_tombstones(account: nostr.PubKey) -> Vec<concord.communitylist.Tombstone> needs { concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(local_tombstones_key(account))? } catch {
+        _ => .None
+    }
+    match raw {
+        .Some(bytes) => decode_local_tombstones(bytes),
+        .None => [],
+    }
+}
+
+priv fn save_local_tombstones(account: nostr.PubKey, tombstones: Vec<concord.communitylist.Tombstone>) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put_blob(local_tombstones_key(account), encode_local_tombstones(tombstones))?
+}
+
+/// Records leave tombstones in the local set (Go:
+/// addLocalTombstones).
+pub fn add_local_tombstones(account: nostr.PubKey, extra: Vec<concord.communitylist.Tombstone>) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    if extra.len() == 0u64 {
+        return ()
+    }
+    let merged = merge_tombstones(load_local_tombstones(account), extra)
+    save_local_tombstones(account, merged)?
+}
+
+/// Whether the account left this community on this device
+/// (Go: hasLocalTombstone).
+pub fn Client.has_local_tombstone(c: Client, account: nostr.PubKey, community_id: [u8; 32]) -> bool needs { concord.store.Store } {
+    for t in load_local_tombstones(account) {
+        if t.community_id == community_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the account left this community on this device:
+/// its local tombstone is present and no rejoin cleared it
+/// (Go: IsLeft).
+pub fn Client.is_left(c: Client, account: nostr.PubKey, community_id: [u8; 32]) -> bool needs { concord.store.Store } {
+    c.has_local_tombstone(account, community_id)
+}
+
+/// Drops one community's local leave tombstone so an explicit
+/// rejoin is not blocked (Go: clearLocalTombstone).
+pub fn Client.clear_local_tombstone(c: Client, account: nostr.PubKey, community_id: [u8; 32]) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let current = load_local_tombstones(account)
+    if current.len() == 0u64 {
+        return ()
+    }
+    let kept: Vec<concord.communitylist.Tombstone> = []
+    let changed = false
+    for t in current.clone() {
+        if t.community_id == community_id {
+            changed = true
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    if changed {
+        save_local_tombstones(account, kept)?
+    }
+}
+
+/// Closes a session and drops its persisted access, channel
+/// keys, and index entry (Go: forgetCommunity).
+pub fn Client.forget_community(mut c: Client, account: nostr.PubKey, community_id: [u8; 32]) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let _removed = c.remove_session(account, community_id)
+    concord.store.Store.delete_blob(access_key(community_id, account))?
+    concord.store.Store.delete_blob(channels_key(community_id, account))?
+    let refs = load_refs()?
+    let kept: Vec<SessionRef> = []
+    let cid_hex = persist_hex32(community_id)
+    for r in refs.clone() {
+        if !(r.community == cid_hex && r.account == account.hex()) {
+            kept.push(r.clone())
+        }
+    }
+    save_refs(kept)?
+}
+
+/// Publishes the local account's Guestbook Leave best-effort
+/// and folds it (Go: Session.SendLeave).
+pub fn Session.send_leave(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let (set, rumor) = build_join_leave_rumor(s.access.clone(), s.account, "leave".clone(), .None, at)?
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneGuestbook)?
+    let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+    let accepted: bool = relays.len() == 0u64 || publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone())
+    if !accepted {
+        fail .PublishFailed
+    }
+    s.apply_guestbook_rumor(rumor.clone())
+}
+
+/// Makes the local account depart a community: courtesy
+/// Guestbook Leave (best-effort), local records dropped, and
+/// a local leave tombstone recorded (Go: LeaveCommunity,
+/// minus the Community List tombstone publish).
+pub fn Client.leave_community(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, community_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    match c.session_for(account, community_id) {
+        .Some(sess) => {
+            let sess = sess.clone()
+            let sent: Option<Vec<ClientEvent>> = try { .Some(sess.send_leave(mut pool, sess.relays.clone(), config.clone(), at, signer.clone(), timeout_ms)?) } catch {
+                _ => .None
+            }
+            match sent {
+                .Some(events) => {
+                    for ev in events.clone() {
+                        let _dropped = c.publish_event(ev.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    c.forget_community(account, community_id)?
+    let tombstone = concord.communitylist.Tombstone {
+        community_id: community_id,
+        removed_at: at.v / 1000i64,
+        custom: Map.new(),
+    }
+    let _recorded: bool = try { add_local_tombstones(account, [tombstone])?; true } catch {
+        _ => false
+    }
+}
+
+/// Retires every community membership of account locally
+/// (Go: ForgetAccount, minus the tombstone publish).
+pub fn Client.forget_account(mut c: Client, account: nostr.PubKey, at: concord.wire.Millis) -> () needs { concord.store.Store } fails { Error, concord.store.Error } {
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    let ids: Vec<[u8; 32]> = []
+    for sess in c.sessions() {
+        if sess.account == account {
+            ids.push(sess.community_id)
+        }
+    }
+    if ids.len() == 0u64 {
+        return ()
+    }
+    let i = 0u64
+    while i < ids.len() {
+        c.forget_community(account, ids[i])?
+        i += 1u64
+    }
+    let tombstones: Vec<concord.communitylist.Tombstone> = []
+    for id in ids.clone() {
+        tombstones.push(concord.communitylist.Tombstone {
+            community_id: id,
+            removed_at: at.v / 1000i64,
+            custom: Map.new(),
+        })
+    }
+    let _recorded: bool = try { add_local_tombstones(account, tombstones)?; true } catch {
+        _ => false
+    }
+}

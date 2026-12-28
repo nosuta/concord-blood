@@ -50,11 +50,13 @@ pub fn default_config() -> Config {
     }
 }
 
-/// A local signing identity in the keyring (Go: account's local
-/// half; external signers ride a later slice).
+/// A signing identity in the keyring (Go: account). Local
+/// accounts hold the raw secret; external accounts hold only a
+/// signer and report no raw key.
 pub struct AccountRecord {
     pub pubkey: nostr.PubKey,
-    pub secret: nostr.SecretKey,
+    pub secret: Option<nostr.SecretKey>,
+    pub signer: Option<nostr.KeySigner>,
 }
 
 /// The engine facade registry: effective Config, keyring, the
@@ -129,8 +131,8 @@ pub fn Client.add_account(mut c: Client, move sk: nostr.SecretKey) -> nostr.PubK
         i += 1u64
     }
     match existing {
-        .Some(idx) => c.accounts[idx] = AccountRecord { pubkey: pubkey, secret: sk },
-        .None => c.accounts.push(AccountRecord { pubkey: pubkey, secret: sk }),
+        .Some(idx) => c.accounts[idx] = AccountRecord { pubkey: pubkey, secret: .Some(sk), signer: .None },
+        .None => c.accounts.push(AccountRecord { pubkey: pubkey, secret: .Some(sk), signer: .None }),
     }
     pubkey
 }
@@ -176,14 +178,20 @@ priv fn sort_pubkeys(items_in: Vec<nostr.PubKey>) -> Vec<nostr.PubKey> {
 }
 
 /// The raw secret for a local account, if registered (Go:
-/// Client.accountKey). The key bytes copy out through the
-/// deliberate SecretKey.bytes() point.
+/// Client.accountKey). External accounts report None. The key
+/// bytes copy out through the deliberate SecretKey.bytes()
+/// point.
 pub fn Client.account_key(c: Client, pk: nostr.PubKey) -> Option<nostr.SecretKey> {
     let i = 0u64
     while i < c.accounts.len() {
         if c.accounts[i].pubkey == pk {
-            let b: [u8] = c.accounts[i].secret.bytes()
-            return nostr.SecretKey.from_slice(b)
+            match c.accounts[i].secret {
+                .Some(sk) => {
+                    let b: [u8] = sk.bytes()
+                    return nostr.SecretKey.from_slice(b)
+                }
+                .None => return .None,
+            }
         }
         i += 1u64
     }
@@ -212,15 +220,21 @@ pub fn Client.register_session(mut c: Client, s: Session) -> () fails { Error } 
 /// Opens and registers a session from access material
 /// (Go: Client.openSession, minus store loads/persistence, the
 /// leave tombstone, and the Ready bus event).
-pub fn Client.open_session(mut c: Client, account: nostr.PubKey, access: concord.community.Access, relays: Vec<str>, channels: Vec<concord.community.Channel>, names: Vec<ChannelName>, now: concord.wire.Millis) -> () needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+pub fn Client.open_session(mut c: Client, account: nostr.PubKey, access: concord.community.Access, relays: Vec<str>, channels: Vec<concord.community.Channel>, names: Vec<ChannelName>, now: concord.wire.Millis) -> () needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     if !c.has_account(account) {
         fail .NoAccount
     }
     access.validate()?
+    let community_id = access.identity.id
+    // A local leave tombstone blocks re-adoption from every
+    // open path; an explicit rejoin clears it first (Go:
+    // openSession's hasLocalTombstone check).
+    if c.has_local_tombstone(account, community_id) {
+        fail .CommunityLeft
+    }
     if c.closed {
         fail .Closed
     }
-    let community_id = access.identity.id
     let i = 0u64
     while i < c.sessions.len() {
         if c.sessions[i].account == account && c.sessions[i].community_id == community_id {
@@ -234,6 +248,7 @@ pub fn Client.open_session(mut c: Client, account: nostr.PubKey, access: concord
         relays.clone()
     }
     let session = new_session(account, access.clone(), effective_relays, channels.clone(), names.clone(), now)?
+    session.chat_kind = c.config.chat_kind
     c.sessions.push(session)
 }
 

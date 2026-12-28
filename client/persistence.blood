@@ -1,0 +1,746 @@
+// Session persistence codecs and blob store wiring. Ported from
+// ../concord-go/client/client.go (access persistence section).
+//
+// This slice is the on-disk formats and the blob reads/writes:
+// access JSON, channel records, relays, the community name and
+// rail-order hints, and the session index refs. Warm-open
+// Restore and the retained chatPast scopes ride the next slice
+// (Session has no chatPast field yet). The JSON here is the
+// engine's own blob format, parsed by a small flat-object
+// scanner sized to these shapes (hex ids, urls, names).
+namespace concord.client
+
+/// One persisted session index entry (Go: sessionRef).
+pub struct SessionRef {
+    pub community: str,
+    pub account: str,
+}
+
+/// One persisted channel key record (Go: channelRecord).
+pub struct ChannelRecord {
+    pub id: str,
+    pub name: str,
+    pub private: bool,
+    pub key: str,
+    pub epoch: u64,
+}
+
+priv fn persist_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn scoped_key(prefix: str, id: [u8; 32], account: nostr.PubKey) -> str {
+    let k = prefix.clone()
+    k.push(persist_hex32(id))
+    k.push("/".clone())
+    k.push(account.hex())
+    k
+}
+
+/// Blob key for persisted access material (Go: accessKey).
+pub fn access_key(id: [u8; 32], account: nostr.PubKey) -> str {
+    scoped_key("concord/access/".clone(), id, account)
+}
+
+/// Blob key for the prior root's access material kept across a
+/// base rotation (Go: priorAccessKey).
+pub fn prior_access_key(id: [u8; 32], account: nostr.PubKey) -> str {
+    scoped_key("concord/prior-access/".clone(), id, account)
+}
+
+/// Blob key for persisted channel records (Go: channelsKey).
+pub fn channels_key(id: [u8; 32], account: nostr.PubKey) -> str {
+    scoped_key("concord/channels/".clone(), id, account)
+}
+
+/// Blob key for retained superseded chat scopes (Go:
+/// chatPastKey; the records ride the rekey slice).
+pub fn chat_past_key(id: [u8; 32], account: nostr.PubKey) -> str {
+    scoped_key("concord/chat-past/".clone(), id, account)
+}
+
+/// Blob key for the persisted relay set (Go: relaysKey).
+pub fn relays_key(id: [u8; 32], account: nostr.PubKey) -> str {
+    scoped_key("concord/relays/".clone(), id, account)
+}
+
+/// Blob key for the community-list name hint (Go: metaNameKey).
+pub fn meta_name_key(id: [u8; 32], account: nostr.PubKey) -> str {
+    scoped_key("concord/meta-name/".clone(), id, account)
+}
+
+/// Blob key for the rail-order record (Go: orderKey).
+pub fn order_key(id: [u8; 32], account: nostr.PubKey) -> str {
+    scoped_key("concord/order/".clone(), id, account)
+}
+
+/// Blob key of the session index (Go: sessionIndexKey).
+pub const SessionIndexKey: str = "concord/sessions"
+
+/// Inserts or replaces one index entry (Go: upsertRef).
+pub fn upsert_ref(refs_in: Vec<SessionRef>, r: SessionRef) -> Vec<SessionRef> {
+    let refs = refs_in.clone()
+    let i = 0u64
+    while i < refs.len() {
+        if refs[i].community == r.community && refs[i].account == r.account {
+            refs[i] = r.clone()
+            return refs
+        }
+        i += 1u64
+    }
+    refs.push(r.clone())
+    refs
+}
+
+// ---- minimal JSON for engine-owned blobs ----
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b {
+        out.push(c)
+    }
+    out
+}
+
+priv fn bytes_to_str(data: Vec<u8>) -> str {
+    let text: str = try { std.text.from_utf8(data.clone())? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+priv fn json_escape(s: str) -> str {
+    let b: [u8] = s
+    let hexdigits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push(92u8)
+            out.push(34u8)
+        } else if c == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else if c == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if c == 13u8 {
+            out.push(92u8)
+            out.push(114u8)
+        } else if c == 9u8 {
+            out.push(92u8)
+            out.push(116u8)
+        } else if c < 32u8 {
+            out.push(92u8)
+            out.push(117u8)
+            out.push(48u8)
+            out.push(48u8)
+            out.push(hexdigits[(c >> 4u8).to_u64()])
+            out.push(hexdigits[(c & 15u8).to_u64()])
+        } else {
+            out.push(c)
+        }
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv enum JsonVal {
+    S(str),
+    N(i64),
+    B(bool),
+}
+
+/// Parses a JSON string starting at byte `start` (the opening
+/// quote), returning the decoded string and the index just
+/// past the closing quote. `\u` escapes decode ASCII only;
+/// engine blobs carry hex ids and urls.
+priv fn parse_json_string(b: [u8], start: u64) -> (str, u64) {
+    let i = start + 1u64
+    let out: Vec<u8> = []
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            return (bytes_to_str(out), i + 1u64)
+        }
+        if c == 92u8 && i + 1u64 < b.len() {
+            let e = b[i + 1u64]
+            if e == 110u8 {
+                out.push(10u8)
+                i += 2u64
+            } else if e == 114u8 {
+                out.push(13u8)
+                i += 2u64
+            } else if e == 116u8 {
+                out.push(9u8)
+                i += 2u64
+            } else if e == 117u8 {
+                // \uXXXX: keep ASCII, replace the rest.
+                if i + 5u64 < b.len() {
+                    let hi = b[i + 2u64]
+                    out.push(hex_digit_value(hi))
+                } else {
+                    out.push(63u8)
+                }
+                i += 6u64
+            } else {
+                out.push(e)
+                i += 2u64
+            }
+            continue
+        }
+        out.push(c)
+        i += 1u64
+    }
+    (bytes_to_str(out), i)
+}
+
+priv fn hex_digit_value(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c - 87u8
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return c - 55u8
+    }
+    63u8
+}
+
+priv fn skip_ws(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i += 1u64
+    }
+    i
+}
+
+/// Parses one flat JSON object into (key, value) fields.
+priv fn parse_flat_object(json: str) -> Vec<(str, JsonVal)> {
+    let fields: Vec<(str, JsonVal)> = []
+    let b: [u8] = json
+    let first_i = skip_ws(b, 0u64)
+    if first_i >= b.len() || b[first_i] != 123u8 {
+        return fields
+    }
+    let i = first_i + 1u64
+    while i < b.len() {
+        let i2 = skip_ws(b, i)
+        i = i2
+        if i >= b.len() || b[i] == 125u8 {
+            break
+        }
+        if b[i] == 44u8 {
+            i += 1u64
+            continue
+        }
+        if b[i] != 34u8 {
+            i += 1u64
+            continue
+        }
+        let (key, after_key) = parse_json_string(b, i)
+        i = skip_ws(b, after_key)
+        if i < b.len() && b[i] == 58u8 {
+            i += 1u64
+        }
+        i = skip_ws(b, i)
+        if i >= b.len() {
+            break
+        }
+        let c = b[i]
+        if c == 34u8 {
+            let (value, after) = parse_json_string(b, i)
+            fields.push((key, .S(value)))
+            i = after
+        } else if c == 116u8 {
+            fields.push((key, .B(true)))
+            i += 4u64
+        } else if c == 102u8 {
+            fields.push((key, .B(false)))
+            i += 5u64
+        } else if (c >= 48u8 && c <= 57u8) || c == 45u8 {
+            let start = i
+            let neg = false
+            if b[i] == 45u8 {
+                neg = true
+                i += 1u64
+            }
+            let n = 0i64
+            while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+                n = n * 10i64 + (b[i] - 48u8).to_i64()
+                i += 1u64
+            }
+            let _ = start
+            fields.push((key, .N(if neg { -n } else { n })))
+        } else {
+            // Nested value: skip one balanced group.
+            let depth = 0i64
+            while i < b.len() {
+                if b[i] == 123u8 || b[i] == 91u8 {
+                    depth += 1i64
+                } else if b[i] == 125u8 || b[i] == 93u8 {
+                    depth -= 1i64
+                    i += 1u64
+                    if depth <= 0i64 {
+                        break
+                    }
+                    continue
+                } else if b[i] == 34u8 {
+                    let (_s, after) = parse_json_string(b, i)
+                    i = after
+                    continue
+                }
+                i += 1u64
+            }
+            fields.push((key, .S("".clone())))
+        }
+    }
+    fields
+}
+
+priv fn jstr(fields: Vec<(str, JsonVal)>, name: str) -> str {
+    for (k, v) in fields.clone() {
+        if k == name {
+            match v {
+                .S(s) => return s.clone(),
+                _ => return "".clone(),
+            }
+        }
+    }
+    "".clone()
+}
+
+priv fn jnum(fields: Vec<(str, JsonVal)>, name: str) -> i64 {
+    for (k, v) in fields.clone() {
+        if k == name {
+            match v {
+                .N(n) => return n,
+                _ => return 0i64,
+            }
+        }
+    }
+    0i64
+}
+
+priv fn jbool(fields: Vec<(str, JsonVal)>, name: str) -> bool {
+    for (k, v) in fields.clone() {
+        if k == name {
+            match v {
+                .B(b) => return b,
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Splits a JSON array text into its top-level object segments.
+priv fn parse_object_array(json: str) -> Vec<Vec<(str, JsonVal)>> {
+    let out: Vec<Vec<(str, JsonVal)>> = []
+    let b: [u8] = json
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 123u8 {
+            let start = i
+            let depth = 0i64
+            while i < b.len() && (depth > 0i64 || i == start) {
+                if b[i] == 34u8 {
+                    let (_s, after) = parse_json_string(b, i)
+                    i = after
+                    continue
+                }
+                if b[i] == 123u8 {
+                    depth += 1i64
+                } else if b[i] == 125u8 {
+                    depth -= 1i64
+                    i += 1u64
+                    if depth == 0i64 {
+                        break
+                    }
+                    continue
+                }
+                i += 1u64
+            }
+            out.push(parse_flat_object(json[start..i].clone()))
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_string_array(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = json
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 34u8 {
+            let (s, after) = parse_json_string(b, i)
+            out.push(s)
+            i = after
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_hex32(s: str) -> Option<[u8; 32]> {
+    let decoded: Vec<u8> = try { nostr.hex_decode(s.clone())? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 32u64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = decoded[i]
+        i += 1u64
+    }
+    .Some(out)
+}
+
+// ---- access codec ----
+
+/// Encodes access material to its blob JSON (Go: encodeAccess).
+/// Field order and omitempty rules mirror accessJSON.
+pub fn encode_access(a: concord.community.Access) -> Vec<u8> {
+    let json = "{\"community_id\":\"${persist_hex32(a.identity.id)}\",\"owner\":\"${a.identity.owner.hex()}\",\"owner_salt\":\"${persist_hex32(a.identity.owner_salt)}\",\"community_root\":\"${persist_hex32(a.community_root)}\",\"root_epoch\":${a.root_epoch}".clone()
+    if a.control_pk != nostr.ZeroPK {
+        json.push(",\"control_pk\":\"${a.control_pk.hex()}\"".clone())
+    }
+    match a.control_root.clone() {
+        .Some(root) => json.push(",\"control_root\":\"${persist_hex32(root)}\"".clone()),
+        .None => {}
+    }
+    if a.legacy {
+        json.push(",\"legacy\":true".clone())
+    }
+    json.push("}".clone())
+    str_to_bytes(json)
+}
+
+/// Decodes access material (Go: decodeAccess): hex fields are
+/// length-checked and the result is validated; any failure is
+/// None (Go's loadAccess drops the session the same way).
+pub fn decode_access(data: Vec<u8>) -> Option<concord.community.Access> needs { nostr.Shim } {
+    let fields = parse_flat_object(bytes_to_str(data))
+    let id: [u8; 32] = match parse_hex32(jstr(fields.clone(), "community_id".clone())) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let owner_parsed: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(jstr(fields.clone(), "owner".clone()))?) } catch {
+        _ => .None,
+    }
+    let owner: nostr.PubKey = match owner_parsed {
+        .Some(pk) => pk,
+        .None => return .None,
+    }
+    let salt: [u8; 32] = match parse_hex32(jstr(fields.clone(), "owner_salt".clone())) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let root: [u8; 32] = match parse_hex32(jstr(fields.clone(), "community_root".clone())) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let epoch_raw = jnum(fields.clone(), "root_epoch".clone())
+    if epoch_raw < 0i64 {
+        return .None
+    }
+    let control_pk_raw = jstr(fields.clone(), "control_pk".clone())
+    let control_pk_parsed: Option<nostr.PubKey> = if control_pk_raw.len() == 0u64 {
+        .Some(nostr.ZeroPK)
+    } else {
+        try { .Some(nostr.PubKey.from_hex(control_pk_raw.clone())?) } catch {
+            _ => .None,
+        }
+    }
+    let control_pk: nostr.PubKey = match control_pk_parsed {
+        .Some(pk) => pk,
+        .None => return .None,
+    }
+    let control_root_raw = jstr(fields.clone(), "control_root".clone())
+    let control_root: Option<[u8; 32]> = if control_root_raw.len() == 0u64 {
+        .None
+    } else {
+        match parse_hex32(control_root_raw.clone()) {
+            .Some(v) => .Some(v),
+            .None => return .None,
+        }
+    }
+    let access = concord.community.Access {
+        identity: concord.community.Identity { id: id, owner: owner, owner_salt: salt },
+        community_root: root,
+        root_epoch: epoch_raw.to_u64(),
+        control_pk: control_pk,
+        control_root: control_root,
+        legacy: jbool(fields.clone(), "legacy".clone()),
+    }
+    let valid: bool = try { access.validate()?; true } catch {
+        _ => false,
+    }
+    if valid {
+        .Some(access)
+    } else {
+        .None
+    }
+}
+
+// ---- channel records ----
+
+/// Snapshots the session's channel key material and names for
+/// storage (Go: channelRecords).
+pub fn channel_records(s: Session) -> Vec<ChannelRecord> {
+    let out: Vec<ChannelRecord> = []
+    for ch in s.channels() {
+        let key_hex = match ch.key.clone() {
+            .Some(k) => persist_hex32(k),
+            .None => "".clone(),
+        }
+        out.push(ChannelRecord {
+            id: persist_hex32(ch.id),
+            name: s.channel_name(ch.id),
+            private: ch.private,
+            key: key_hex,
+            epoch: ch.epoch,
+        })
+    }
+    out
+}
+
+priv fn encode_channels(records: Vec<ChannelRecord>) -> Vec<u8> {
+    let json = "[".clone()
+    let first = true
+    for rec in records.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("{\"id\":\"${json_escape(rec.id.clone())}\"".clone())
+        if rec.name.len() != 0u64 {
+            json.push(",\"name\":\"${json_escape(rec.name.clone())}\"".clone())
+        }
+        if rec.private {
+            json.push(",\"private\":true".clone())
+        }
+        if rec.key.len() != 0u64 {
+            json.push(",\"key\":\"${json_escape(rec.key.clone())}\"".clone())
+        }
+        if rec.epoch != 0u64 {
+            json.push(",\"epoch\":${rec.epoch}".clone())
+        }
+        json.push("}".clone())
+    }
+    json.push("]".clone())
+    str_to_bytes(json)
+}
+
+/// Decodes channel records into definitions and remembered
+/// names (Go: loadChannels' decode half). Records with an
+/// unparsable id or key are skipped.
+pub fn decode_channels(data: Vec<u8>) -> (Vec<concord.community.Channel>, Vec<ChannelName>) {
+    let channels: Vec<concord.community.Channel> = []
+    let names: Vec<ChannelName> = []
+    for fields in parse_object_array(bytes_to_str(data)) {
+        let id: [u8; 32] = match parse_hex32(jstr(fields.clone(), "id".clone())) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let key_raw = jstr(fields.clone(), "key".clone())
+        let key: Option<[u8; 32]> = if key_raw.len() == 0u64 {
+            .None
+        } else {
+            match parse_hex32(key_raw.clone()) {
+                .Some(v) => .Some(v),
+                .None => continue,
+            }
+        }
+        let epoch_raw = jnum(fields.clone(), "epoch".clone())
+        channels.push(concord.community.Channel {
+            id: id,
+            private: jbool(fields.clone(), "private".clone()),
+            key: key,
+            epoch: if epoch_raw < 0i64 { 0u64 } else { epoch_raw.to_u64() },
+        })
+        let name = jstr(fields.clone(), "name".clone())
+        if name.len() != 0u64 {
+            names.push(ChannelName { channel_id: id, name: name })
+        }
+    }
+    (channels, names)
+}
+
+// ---- store-backed blob wiring ----
+
+priv fn encode_refs(refs: Vec<SessionRef>) -> Vec<u8> {
+    let json = "[".clone()
+    let first = true
+    for r in refs.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("{\"community\":\"${json_escape(r.community.clone())}\",\"account\":\"${json_escape(r.account.clone())}\"}".clone())
+    }
+    json.push("]".clone())
+    str_to_bytes(json)
+}
+
+priv fn decode_refs(data: Vec<u8>) -> Vec<SessionRef> {
+    let out: Vec<SessionRef> = []
+    for fields in parse_object_array(bytes_to_str(data)) {
+        out.push(SessionRef {
+            community: jstr(fields.clone(), "community".clone()),
+            account: jstr(fields.clone(), "account".clone()),
+        })
+    }
+    out
+}
+
+/// Reads the session index; a missing or corrupt index reads
+/// empty (Go: loadRefs).
+pub fn load_refs() -> Vec<SessionRef> needs { concord.store.Store } fails { concord.store.Error } {
+    let raw: Option<Vec<u8>> = concord.store.Store.blob(SessionIndexKey.clone())?
+    match raw {
+        .Some(bytes) => decode_refs(bytes),
+        .None => [],
+    }
+}
+
+/// Writes the session index (Go: saveRefs).
+pub fn save_refs(refs: Vec<SessionRef>) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put_blob(SessionIndexKey.clone(), encode_refs(refs))?
+}
+
+/// Persists a session's relay set merged (Go: persistRelays).
+pub fn persist_relays(id: [u8; 32], account: nostr.PubKey, relays: Vec<str>) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let merged = merge_relays([relays.clone()])
+    let json = "[".clone()
+    let first = true
+    for relay in merged.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("\"${json_escape(relay.clone())}\"".clone())
+    }
+    json.push("]".clone())
+    concord.store.Store.put_blob(relays_key(id, account), str_to_bytes(json))?
+}
+
+/// Restores a session's persisted relay set (Go: loadRelays).
+pub fn load_relays(id: [u8; 32], account: nostr.PubKey) -> Vec<str> needs { concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(relays_key(id, account))? } catch {
+        _ => .None,
+    }
+    match raw {
+        .Some(bytes) => parse_string_array(bytes_to_str(bytes)),
+        .None => [],
+    }
+}
+
+/// Persists the community-list name hint (Go:
+/// persistCommunityName). An empty name stores nothing.
+pub fn persist_community_name(id: [u8; 32], account: nostr.PubKey, name: str) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    if name.len() == 0u64 {
+        return ()
+    }
+    concord.store.Store.put_blob(meta_name_key(id, account), str_to_bytes(name.clone()))?
+}
+
+/// Restores the name hint, or "" (Go: loadCommunityName).
+pub fn load_community_name(id: [u8; 32], account: nostr.PubKey) -> str needs { concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(meta_name_key(id, account))? } catch {
+        _ => .None,
+    }
+    match raw {
+        .Some(bytes) => bytes_to_str(bytes),
+        .None => "".clone(),
+    }
+}
+
+/// Persists the rail-order record (Go: persistCommunityOrder).
+pub fn persist_community_order(id: [u8; 32], account: nostr.PubKey, order: str, at: i64) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let json = "{\"order\":\"${json_escape(order.clone())}\"".clone()
+    if at != 0i64 {
+        json.push(",\"at\":${at}".clone())
+    }
+    json.push("}".clone())
+    concord.store.Store.put_blob(order_key(id, account), str_to_bytes(json))?
+}
+
+/// Restores the rail-order record, or ("", 0); a legacy bare
+/// string loads with at 0 (Go: loadCommunityOrder).
+pub fn load_community_order(id: [u8; 32], account: nostr.PubKey) -> (str, i64) needs { concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(order_key(id, account))? } catch {
+        _ => .None,
+    }
+    match raw {
+        .Some(bytes) => {
+            let text = bytes_to_str(bytes)
+            let b: [u8] = text
+            let first = skip_ws(b, 0u64)
+            if first < b.len() && b[first] == 34u8 {
+                let (bare, _after) = parse_json_string(b, first)
+                return (bare, 0i64)
+            }
+            let fields = parse_flat_object(text)
+            (jstr(fields.clone(), "order".clone()), jnum(fields.clone(), "at".clone()))
+        }
+        .None => ("".clone(), 0i64),
+    }
+}
+
+/// Restores persisted access material (Go: loadAccess).
+/// Any failure reads as not-held.
+pub fn load_access(id: [u8; 32], account: nostr.PubKey) -> Option<concord.community.Access> needs { nostr.Shim, concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(access_key(id, account))? } catch {
+        _ => .None,
+    }
+    match raw {
+        .Some(bytes) => {
+            if bytes.len() == 0u64 {
+                return .None
+            }
+            decode_access(bytes)
+        }
+        .None => .None,
+    }
+}
+
+/// Restores persisted channel definitions and remembered
+/// names (Go: loadChannels).
+pub fn load_channels(id: [u8; 32], account: nostr.PubKey) -> (Vec<concord.community.Channel>, Vec<ChannelName>) needs { concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(channels_key(id, account))? } catch {
+        _ => .None,
+    }
+    match raw {
+        .Some(bytes) => decode_channels(bytes),
+        .None => ([], []),
+    }
+}
+
+/// Writes the session's access material (and prior root when
+/// held), channel records, relays, and index entry (Go:
+/// persistSession, minus chatPast).
+pub fn persist_session(s: Session) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    concord.store.Store.put_blob(access_key(s.community_id, s.account), encode_access(s.access.clone()))?
+    match s.prior_access.clone() {
+        .Some(prior) => concord.store.Store.put_blob(prior_access_key(s.community_id, s.account), encode_access(prior))?,
+        .None => concord.store.Store.delete_blob(prior_access_key(s.community_id, s.account))?,
+    }
+    concord.store.Store.put_blob(channels_key(s.community_id, s.account), encode_channels(channel_records(s.clone())))?
+    persist_relays(s.community_id, s.account, s.relays.clone())?
+    let refs = load_refs()?
+    let updated = upsert_ref(refs, SessionRef {
+        community: persist_hex32(s.community_id),
+        account: s.account.hex(),
+    })
+    save_refs(updated)?
+}

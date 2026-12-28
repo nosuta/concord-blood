@@ -1,0 +1,174 @@
+// Send variant tests: comment tag building, thread rumor
+// round-trip, ephemeral wrap shape, reaction/delete validation
+// and authorization, presence/typing/directive publish paths.
+namespace concord.client
+
+priv fn var_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn var_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn var_session(access: concord.community.Access, owner_pub: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn var_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+test "comment tags predicate and inherit root pointers" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let alice = var_key(3u8)
+        let alice_pub = alice.public_key()
+        let bob = var_key(4u8)
+        let bob_pub = bob.public_key()
+        let root_id: [u8; 32] = [0xABu8; 32]
+        let root = ThreadRef { id: nostr.ID.from_slice(root_id) ?? nostr.ID.zero(), author: alice_pub, kind: nostr.KindSimpleGroupChatMessage, tags: [] }
+
+        // Direct reply: predicated K/E/P then k/e/p.
+        let direct = build_comment_tags(root.clone(), root.clone())
+        assert direct.len() == 6u64
+        assert direct[0u64].items[0u64] == "K"
+        assert direct[0u64].items[1u64] == "9"
+        assert direct[1u64].items[0u64] == "E"
+        assert direct[1u64].items[1u64] == var_hex32(root_id)
+        assert direct[2u64].items[0u64] == "P"
+        assert direct[3u64].items[0u64] == "k"
+        assert direct[3u64].items[1u64] == "9"
+        assert direct[4u64].items[0u64] == "e"
+        assert direct[5u64].items[0u64] == "p"
+        assert direct[5u64].items[1u64] == alice_pub.hex()
+
+        // Nested reply: parent carries K/E/P, inherited verbatim.
+        let parent = ThreadRef { id: root.id, author: bob_pub, kind: KindThread, tags: direct.clone() }
+        let nested = build_comment_tags(root.clone(), parent)
+        assert nested.len() == 6u64
+        assert nested[0u64].items[0u64] == "K"
+        assert nested[1u64].items[1u64] == var_hex32(root_id)
+        assert nested[3u64].items[0u64] == "k"
+        assert nested[4u64].items[1u64] == var_hex32(root_id)
+        assert nested[5u64].items[1u64] == bob_pub.hex()
+    }
+}
+
+test "ephemeral wrap carries expiration" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = var_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = var_session(access.clone(), owner_pub, cid)?
+        let at = concord.wire.Millis { v: 1000000i64 }
+        let rumor = concord.typing.rumor(owner_pub, nostr.ID.from_slice(cid) ?? nostr.ID.zero(), 0u64, at)?
+        let ch = concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 }
+        let keys = concord.community.chat_keys(access.clone(), ch)?
+        let set = keys.key_set()?
+        let conv = set.conv_key
+        let addr = set.public_key
+        let wsecret = set.secret_key
+        let signer = nostr.KeySigner.new(move owner)
+        let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+        let seal = concord.giftwrap.build_seal_signer(seal_kind, rumor.clone(), signer, conv)?
+        let group = concord.giftwrap.group_adapter(addr, move wsecret, conv)
+        let expires = concord.typing.expiry_for(at)?
+        let wrap = concord.giftwrap.wrap_ephemeral(seal, group, expires)?
+        assert wrap.kind == concord.giftwrap.KindEphemeralWrap
+        let found_expiry = false
+        for tag in wrap.tags.items.clone() {
+            if tag.items.len() >= 2u64 && tag.items[0u64] == "expiration" {
+                found_expiry = true
+            }
+        }
+        assert found_expiry
+        let _ = s
+    }
+}
+
+test "reaction and delete validation" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = var_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = var_session(access.clone(), owner_pub, cid)?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let at = concord.wire.Millis { v: 1000000i64 }
+
+            let no_target: bool = try { s.send_reaction(mut pool, [], var_config(), cid, nostr.ID.zero(), nostr.ZeroPK, "+".clone(), "".clone(), at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert no_target
+            let no_retract: bool = try { s.retract_reaction(mut pool, [], var_config(), cid, nostr.ID.zero(), at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert no_retract
+            let no_message: bool = try { s.delete_message(mut pool, [], var_config(), cid, nostr.ID.zero(), at, signer.clone(), 100u64, at)?; false } catch { _ => true }
+            assert no_message
+
+            // Presence to an unknown channel refuses.
+            let no_presence: bool = try { s.send_presence(mut pool, [], var_config(), [9u8; 32], concord.voice.VerbJoined, "id".clone(), "https://broker.example".clone(), at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert no_presence
+            pool.close("test")
+        }
+    }
+}
+
+test "delete message authorizes against the store scan" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = var_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = var_session(access.clone(), owner_pub, cid)?
+            let at = concord.wire.Millis { v: 1000000i64 }
+            let alice = var_key(3u8)
+
+            // Seed Alice's message in the store via its chat scope.
+            let scope = s.chat_scope(cid)?
+            let msg = nostr.Event.new()
+            msg.kind = nostr.KindSimpleGroupChatMessage
+            msg.pubkey = alice.public_key()
+            msg.created_at = nostr.Timestamp { secs: 1000i64 }
+            msg.content = "mine".clone()
+            msg.id = msg.get_id()
+            concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: msg.clone() }])?
+            concord.store.Store.put_rumors([concord.store.Rumor { scope: scope, id: msg.id, event: msg.clone() }])?
+
+            // A stranger (the session account is the owner here, so
+            // use a fresh session owned by a third party) may not
+            // delete Alice's message.
+            let stranger = var_key(5u8)
+            let stranger_pub = stranger.public_key()
+            let stranger_access = concord.community.new_access(stranger_pub)?
+            let s2 = var_session(stranger_access.clone(), stranger_pub, cid)?
+            let signer2 = nostr.KeySigner.new(move stranger)
+            let pool = nostr.transport.Pool.new()
+            let unauthorized: bool = try { s2.delete_message(mut pool, [], var_config(), cid, msg.id, at, signer2, 100u64, at)?; false } catch { _ => true }
+            assert unauthorized
+
+            // The owner deleting Alice's message passes judging
+            // and fails only at publish (no relays).
+            let signer = nostr.KeySigner.new(move owner)
+            let outcome: Option<(nostr.Event, Vec<ClientEvent>)> = try { .Some(s.delete_message(mut pool, [], var_config(), cid, msg.id, at, signer, 100u64, at)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            pool.close("test")
+        }
+    }
+}

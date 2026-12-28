@@ -1,0 +1,181 @@
+// Thread reply fold. Ported from ../concord-go/client/threads.go
+// (threadReplyFromRumor, noteThreadReplyLocked,
+// ThreadSummaries' in-memory read).
+//
+// This slice covers the live fold: kind-1111 conversion to
+// ThreadReply, the per-root aggregate, ThreadReplyEvent
+// emission, and aggregate summaries. Store-backed reads
+// (ThreadReplies pages, RecentThreadReplies, and the index
+// rebuild from scopes) ride the History slice.
+namespace concord.client
+
+/// One thread root's reply aggregate (Go: threadAggregate).
+pub struct ThreadAggregate {
+    pub root: nostr.ID,
+    pub channel_id: [u8; 32],
+    pub count: u64,
+    pub last_at: concord.wire.Millis,
+    pub last_author: nostr.PubKey,
+}
+
+/// One thread root's reply tally (Go: ThreadSummary).
+pub struct ThreadSummary {
+    pub root: nostr.ID,
+    pub count: u64,
+    pub last_at: concord.wire.Millis,
+    pub last_author: nostr.PubKey,
+}
+
+priv fn tag_id_at(rumor: nostr.Event, name: str, idx: u64) -> Option<nostr.ID> {
+    match find_tag(rumor.clone(), name.clone()) {
+        .Some(tag) => {
+            if tag.items.len() <= idx {
+                return .None
+            }
+            let parsed: Option<nostr.ID> = try { .Some(nostr.ID.from_hex(tag.items[idx].clone())?) } catch {
+                _ => .None,
+            }
+            parsed
+        }
+        .None => .None,
+    }
+}
+
+priv fn tag_pubkey_at(rumor: nostr.Event, name: str, idx: u64) -> Option<nostr.PubKey> {
+    match find_tag(rumor.clone(), name.clone()) {
+        .Some(tag) => {
+            if tag.items.len() <= idx {
+                return .None
+            }
+            let parsed: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(tag.items[idx].clone())?) } catch {
+                _ => .None,
+            }
+            parsed
+        }
+        .None => .None,
+    }
+}
+
+/// Converts an opened kind-1111 rumor into its local view,
+/// pulling the NIP-22 root/parent pointers from the tags
+/// (Go: threadReplyFromRumor). The lowercase-k root/parent
+/// kind tags are not decoded into the view; Tags carries them.
+pub fn Session.thread_reply_from_rumor(s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> ThreadReply {
+    let (quote_id, quote_author) = quote_of(rumor.clone())
+    let root: nostr.ID = match tag_id_at(rumor.clone(), "E".clone(), 1u64) {
+        .Some(id) => id,
+        .None => nostr.ID.zero(),
+    }
+    // P (root author hint) overwrites E's author field.
+    let root_author: nostr.PubKey = match tag_pubkey_at(rumor.clone(), "E".clone(), 3u64) {
+        .Some(pk) => pk,
+        .None => nostr.ZeroPK,
+    }
+    let root_author: nostr.PubKey = match tag_pubkey_at(rumor.clone(), "P".clone(), 1u64) {
+        .Some(pk) => pk,
+        .None => root_author,
+    }
+    let parent: nostr.ID = match tag_id_at(rumor.clone(), "e".clone(), 1u64) {
+        .Some(id) => id,
+        .None => nostr.ID.zero(),
+    }
+    let parent_author: nostr.PubKey = match tag_pubkey_at(rumor.clone(), "e".clone(), 3u64) {
+        .Some(pk) => pk,
+        .None => nostr.ZeroPK,
+    }
+    let parent_author: nostr.PubKey = match tag_pubkey_at(rumor.clone(), "p".clone(), 1u64) {
+        .Some(pk) => pk,
+        .None => parent_author,
+    }
+    ThreadReply {
+        community: s.community_id,
+        channel: channel_id,
+        author: rumor.pubkey,
+        content: rumor.content.clone(),
+        at: rumor_millis(rumor.clone()),
+        expires_at: expiration_or_zero(rumor.clone()),
+        id: rumor.id,
+        root: root,
+        parent: parent,
+        root_author: root_author,
+        parent_author: parent_author,
+        quote_id: quote_id,
+        quote_author: quote_author,
+        emojis: emoji_tags_of(rumor.tags.items.clone()),
+        media: media_tags_of(rumor.tags.items.clone()),
+        mentions_everyone: s.state.mentions_everyone(rumor.clone()),
+        tags: rumor.tags.clone(),
+    }
+}
+
+/// Folds one kind-1111 reply into its root's aggregate
+/// (Go: noteThreadReplyLocked). Replies without a usable
+/// uppercase E root pointer do not aggregate.
+priv fn note_thread_reply(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> () {
+    let root: nostr.ID = match tag_id_at(rumor.clone(), "E".clone(), 1u64) {
+        .Some(id) => id,
+        .None => return (),
+    }
+    let at = rumor_millis(rumor.clone())
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < s.threads.len() {
+        if s.threads[i].root == root {
+            existing = .Some(i)
+        }
+        i += 1u64
+    }
+    let idx: u64 = match existing {
+        .Some(found) => found,
+        .None => {
+            s.threads.push(ThreadAggregate {
+                root: root,
+                channel_id: channel_id,
+                count: 0u64,
+                last_at: concord.wire.Millis { v: 0i64 },
+                last_author: nostr.ZeroPK,
+            })
+            s.threads.len() - 1u64
+        }
+    }
+    s.threads[idx].channel_id = channel_id
+    s.threads[idx].count += 1u64
+    if at.v > s.threads[idx].last_at.v {
+        s.threads[idx].last_at = at
+        s.threads[idx].last_author = rumor.pubkey
+    }
+}
+
+/// Thread summaries from the in-memory aggregates: every root
+/// in the channel when roots is empty, else the requested
+/// roots that have aggregates, in request order (Go:
+/// ThreadSummaries without the store-backed index build).
+pub fn Session.thread_summaries(s: Session, channel_id: [u8; 32], roots: Vec<nostr.ID>) -> Vec<ThreadSummary> {
+    let out: Vec<ThreadSummary> = []
+    if roots.len() == 0u64 {
+        for agg in s.threads.clone() {
+            if agg.channel_id == channel_id {
+                out.push(ThreadSummary {
+                    root: agg.root,
+                    count: agg.count,
+                    last_at: agg.last_at,
+                    last_author: agg.last_author,
+                })
+            }
+        }
+        return out
+    }
+    for root in roots.clone() {
+        for agg in s.threads.clone() {
+            if agg.root == root && agg.channel_id == channel_id {
+                out.push(ThreadSummary {
+                    root: agg.root,
+                    count: agg.count,
+                    last_at: agg.last_at,
+                    last_author: agg.last_author,
+                })
+            }
+        }
+    }
+    out
+}

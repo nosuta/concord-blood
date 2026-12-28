@@ -1,0 +1,299 @@
+// History reads over the store service. Ported from
+// ../concord-go/client/history.go (History, HistoryBefore,
+// MessageByID, LatestMessageAt, historyMessage).
+//
+// Blood adaptation: reads run against the single current chat
+// scope (retained superseded epoch scopes ride the rekey
+// slice) and read every stored wrap in the window in one pass
+// (Go's widening-window scan is a store-traffic optimization).
+// Opened rows are the store's cached rumors: a wrap with no
+// cached rumor is skipped, exactly as Go drops wraps it cannot
+// open here. Disappearing-message enforcement is the read-side
+// NIP-40 expiration filter, mirroring ingest.
+namespace concord.client
+
+/// One stored chat message: the local, decrypted view of a
+/// Chat Plane rumor (Go: HistoryMessage).
+pub struct HistoryMessage {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub content: str,
+    pub at: concord.wire.Millis,
+    pub expires_at: nostr.Timestamp,
+    pub id: nostr.ID,
+    pub quote_id: nostr.ID,
+    pub quote_author: nostr.PubKey,
+    pub subject: str,
+    pub emojis: Vec<CustomEmoji>,
+    pub media: Vec<MediaAttachment>,
+    pub tags: Vec<nostr.Tag>,
+    pub role_mentions: Vec<concord.community.RoleMention>,
+    pub mentions_everyone: bool,
+}
+
+/// A paging position in one channel's history (Go:
+/// HistoryCursor). The zero cursor is the newest page.
+pub struct HistoryCursor {
+    pub at: concord.wire.Millis,
+    pub id: nostr.ID,
+}
+
+/// The zero cursor: no position (Go: HistoryCursor{}).
+pub fn zero_cursor() -> HistoryCursor {
+    HistoryCursor { at: concord.wire.Millis { v: 0i64 }, id: nostr.ID.zero() }
+}
+
+/// Whether the cursor carries no position.
+pub fn HistoryCursor.is_zero(c: HistoryCursor) -> bool {
+    c.at.v == 0i64 && c.id == nostr.ID.zero()
+}
+
+/// Whether a message sorts strictly older than the cursor.
+pub fn HistoryCursor.older_than(c: HistoryCursor, m: HistoryMessage) -> bool {
+    if m.at.v != c.at.v {
+        return m.at.v < c.at.v
+    }
+    m.id.hex() < c.id.hex()
+}
+
+/// The folded CORD-08 timer in seconds, 0 = off (Go:
+/// Session.MessageExpiration).
+pub fn Session.message_expiration(s: Session) -> u64 {
+    match s.state.meta.clone() {
+        .Some(m) => m.message_expiration,
+        .None => 0u64,
+    }
+}
+
+/// The store scope for a known channel's chat plane: the
+/// community plus the chat stream address (Go: the current
+/// planeScope for the channel). Fails UnknownChannel when the
+/// session holds no such channel definition.
+pub fn Session.chat_scope(s: Session, channel_id: [u8; 32]) -> concord.store.Scope needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            let keys = concord.community.chat_keys(s.access.clone(), ch.clone())?
+            return concord.store.Scope { community: s.community_id, address: keys.address }
+        }
+    }
+    fail .UnknownChannel
+}
+
+priv fn delete_authorized(s: Session, deleter: nostr.PubKey, author: nostr.PubKey) -> bool {
+    // The author always may; anyone else must hold
+    // MANAGE_MESSAGES and strictly outrank the author (the
+    // owner always may). Channel overwrites ride the
+    // permissions slice's channel view later.
+    deleter == author || s.state.roster.can_act(deleter, author, concord.community.PermManageMessages)
+}
+
+priv fn message_deleted(deletes: Vec<DeletedMessage>, s: Session, id: nostr.ID, author: nostr.PubKey) -> bool {
+    for d in deletes.clone() {
+        if d.id == id && delete_authorized(s.clone(), d.deleter, author) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn history_message(s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> HistoryMessage {
+    let (quote_id, quote_author) = quote_of(rumor.clone())
+    HistoryMessage {
+        community: s.community_id,
+        channel: channel_id,
+        author: rumor.pubkey,
+        content: rumor.content.clone(),
+        at: rumor_millis(rumor.clone()),
+        expires_at: expiration_or_zero(rumor.clone()),
+        id: rumor.id,
+        quote_id: quote_id,
+        quote_author: quote_author,
+        subject: subject_of(rumor.clone()),
+        emojis: emoji_tags_of(rumor.tags.items.clone()),
+        media: media_tags_of(rumor.tags.items.clone()),
+        tags: rumor.tags.items.clone(),
+        role_mentions: s.state.role_mentions(rumor.clone(), s.account),
+        mentions_everyone: s.state.mentions_everyone(rumor.clone()),
+    }
+}
+
+priv fn history_rows(s: Session, channel_id: [u8; 32], before: HistoryCursor) -> Vec<concord.store.OpenedEvent> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let scope = s.chat_scope(channel_id)?
+    let q = concord.store.Query.new()
+    if !before.is_zero() {
+        // A wrap's created_at mirrors the rumor's second, a
+        // sound lower bound for paging backward (Go).
+        q.until = nostr.Timestamp { secs: before.at.v / 1000i64 }
+    }
+    let nested = concord.store.Store.query_scopes([concord.store.ScopeQuery { scope: scope, query: q }])?
+    if nested.len() == 0u64 {
+        return []
+    }
+    nested[0u64].clone()
+}
+
+priv fn collect_deletes(s: Session, rows: Vec<concord.store.OpenedEvent>) -> Vec<DeletedMessage> {
+    let deletes = s.deleted_messages.clone()
+    for row in rows.clone() {
+        if row.has_rumor && is_message_delete(row.rumor.clone()) {
+            for id in delete_targets(row.rumor.clone()) {
+                let known = false
+                for d in deletes.clone() {
+                    if d.id == id && d.deleter == row.rumor.pubkey {
+                        known = true
+                    }
+                }
+                if !known {
+                    deletes.push(DeletedMessage { id: id, deleter: row.rumor.pubkey })
+                }
+            }
+        }
+    }
+    deletes
+}
+
+/// Whether a rumor is a live top-level chat message for
+/// history at `now`: chat kind, unexpired, not deleted.
+priv fn history_visible(s: Session, deletes: Vec<DeletedMessage>, rumor: nostr.Event, now: concord.wire.Millis) -> bool {
+    if rumor.kind != s.chat_kind {
+        return false
+    }
+    if concord.ephemeral.expired(rumor.clone(), now.v / 1000i64) {
+        return false
+    }
+    !message_deleted(deletes, s.clone(), rumor.id, rumor.pubkey)
+}
+
+priv fn sort_history(items_in: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && history_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn history_before(a: HistoryMessage, b: HistoryMessage) -> bool {
+    if a.at.v != b.at.v {
+        return a.at.v < b.at.v
+    }
+    a.id.hex() < b.id.hex()
+}
+
+/// Messages strictly older than the cursor (or every visible
+/// message for the zero cursor), ascending.
+priv fn visible_messages(s: Session, channel_id: [u8; 32], before: HistoryCursor, now: concord.wire.Millis) -> Vec<HistoryMessage> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let rows = history_rows(s.clone(), channel_id, before.clone())?
+    let deletes = collect_deletes(s.clone(), rows.clone())
+    let out: Vec<HistoryMessage> = []
+    let seen: Vec<nostr.ID> = []
+    for row in rows.clone() {
+        if !row.has_rumor {
+            continue
+        }
+        let rumor = row.rumor.clone()
+        if !history_visible(s.clone(), deletes.clone(), rumor.clone(), now) {
+            continue
+        }
+        let dup = false
+        for prior in seen.clone() {
+            if prior == rumor.id {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(rumor.id)
+        let message = history_message(s.clone(), channel_id, rumor)
+        if !before.is_zero() && !before.older_than(message.clone()) {
+            continue
+        }
+        out.push(message)
+    }
+    sort_history(out)
+}
+
+/// Up to `limit` stored chat messages strictly older than the
+/// cursor, ascending, with whether older messages remain
+/// beyond the page. A zero cursor returns the newest page; a
+/// limit of 0 returns every message older than the cursor
+/// (Go: HistoryBefore).
+pub fn Session.history_before(s: Session, channel_id: [u8; 32], before: HistoryCursor, limit: u64, now: concord.wire.Millis) -> (Vec<HistoryMessage>, bool) needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let all = visible_messages(s.clone(), channel_id, before, now)?
+    if limit == 0u64 || all.len() <= limit {
+        return (all, false)
+    }
+    let start = all.len() - limit
+    let page: Vec<HistoryMessage> = []
+    let i = start
+    while i < all.len() {
+        page.push(all[i].clone())
+        i += 1u64
+    }
+    (page, true)
+}
+
+/// Up to `limit` stored chat messages in ascending time order;
+/// 0 returns every message (Go: History).
+pub fn Session.history(s: Session, channel_id: [u8; 32], limit: u64, now: concord.wire.Millis) -> Vec<HistoryMessage> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let (messages, _more) = s.history_before(channel_id, zero_cursor(), limit, now)?
+    messages
+}
+
+/// One stored chat or thread-reply message by rumor id
+/// (Go: MessageByID). Expired and deleted messages report
+/// not-found.
+pub fn Session.message_by_id(s: Session, channel_id: [u8; 32], id: nostr.ID, now: concord.wire.Millis) -> Option<HistoryMessage> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let rows = history_rows(s.clone(), channel_id, zero_cursor())?
+    let deletes = collect_deletes(s.clone(), rows.clone())
+    for row in rows.clone() {
+        if !row.has_rumor {
+            continue
+        }
+        let rumor = row.rumor.clone()
+        if rumor.id != id {
+            continue
+        }
+        if rumor.kind != s.chat_kind && rumor.kind != KindThread {
+            return .None
+        }
+        if concord.ephemeral.expired(rumor.clone(), now.v / 1000i64) {
+            return .None
+        }
+        if message_deleted(deletes.clone(), s.clone(), rumor.id, rumor.pubkey) {
+            return .None
+        }
+        return .Some(history_message(s.clone(), channel_id, rumor))
+    }
+    .None
+}
+
+/// The timestamp of the newest live stored chat message, if
+/// any. The in-memory latest cache answers when still valid;
+/// otherwise the store scan recomputes it (Go:
+/// LatestMessageAt).
+pub fn Session.latest_message_at(s: Session, channel_id: [u8; 32], now: concord.wire.Millis) -> Option<concord.wire.Millis> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    match s.latest_message(channel_id) {
+        .Some(entry) => {
+            let still_valid: bool = entry.cached && entry.found && !(entry.expires_at.secs != 0i64 && entry.expires_at.secs <= now.v / 1000i64)
+            if still_valid {
+                return .Some(entry.at)
+            }
+        }
+        .None => {}
+    }
+    let messages = visible_messages(s.clone(), channel_id, zero_cursor(), now)?
+    if messages.len() == 0u64 {
+        return .None
+    }
+    .Some(messages[messages.len() - 1u64].at)
+}

@@ -1,0 +1,94 @@
+// Roles v2 activation and reduction tenures. Ported from
+// ../concord-go/client/manage.go (ActivateRolesV2,
+// publishReductionTenure, roleRemoved).
+namespace concord.client
+
+/// Moves a legacy community to Roles v2 (owner-only,
+/// one-way): carries each legacy role as the next edition of
+/// its chain with a rank key, then publishes @everyone with
+/// the standing channel list. Best-effort like genesis
+/// (Go: ActivateRolesV2). Already-active is a no-op.
+pub fn Session.activate_roles_v2(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    if s.account != s.access.identity.owner {
+        fail .NotStaff
+    }
+    if s.state.roster.roles_v2_active() {
+        return []
+    }
+    let cid = s.community_id
+    let legacy = s.state.roster.roles()
+    let carried = concord.community.migration_roles(legacy.clone())
+    let rumors: Vec<nostr.Event> = []
+    let i = 0u64
+    while i < legacy.len() {
+        let role = legacy[i].clone()
+        let (version, prev) = next_head(s.clone(), role.role_id)
+        let rumor = concord.community.role_v2_rumor(s.account, carried[i].clone(), version, prev, .None, concord.community.edition_binding(cid), ts)?
+        rumors.push(rumor)
+        i += 1u64
+    }
+    let ids: Vec<[u8; 32]> = []
+    for ch in s.active_channels() {
+        ids.push(ch.channel_id)
+    }
+    let everyone_eid = concord.community.everyone_locator(cid)
+    let (ever_version, ever_prev) = next_head(s.clone(), everyone_eid)
+    let every_rumor = concord.community.everyone_rumor(s.account, cid, concord.community.migration_everyone(ids), ever_version, ever_prev, .None, ts)?
+    rumors.push(every_rumor)
+    let emitted: Vec<ClientEvent> = []
+    for rumor in rumors.clone() {
+        let (_wrap, evs) = s.publish_control(mut pool, relays.clone(), config.clone(), rumor, signer.clone(), timeout_ms, true)?
+        for ev in evs.clone() {
+            emitted.push(ev.clone())
+        }
+    }
+    emitted
+}
+
+/// Writes a member's sealed standing before a reduction
+/// (strip or ban), so decisions they made in office keep
+/// standing (Go: publishReductionTenure). No-ops when Roles
+/// v2 is inactive, the member is this account, this account
+/// is the owner (the owner needs none), or the member has no
+/// sealed heads.
+pub fn Session.publish_reduction_tenure(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, member: nostr.PubKey, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    if !s.state.roster.roles_v2_active() || member == s.account || s.account == s.access.identity.owner {
+        return []
+    }
+    let (rank, bits, present) = s.state.roster.v2_standing(member)
+    let heads = s.state.roster.v2_sealed_heads(member)
+    if !present || heads.len() == 0u64 {
+        return []
+    }
+    let cid = s.community_id
+    let eid = concord.community.tenure_locator(cid, member, s.account)
+    let (version, prev) = next_head(s.clone(), eid)
+    let vac = s.require_staff()?
+    match vac.clone() {
+        .Some(_) => {}
+        .None => fail .NotStaff,
+    }
+    let standing = concord.community.SealedStanding { rank: rank.clone(), permissions: bits, heads: heads.clone() }
+    let rumor = concord.community.tenure_rumor(s.account, cid, member, standing, version, prev, vac, ts)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    emitted
+}
+
+/// Whether next drops any role the member held before
+/// (Go: roleRemoved).
+pub fn role_removed(prior: Vec<[u8; 32]>, next: Vec<[u8; 32]>) -> bool {
+    for id in prior.clone() {
+        let kept = false
+        for id2 in next.clone() {
+            if id2 == id {
+                kept = true
+            }
+        }
+        if !kept {
+            return true
+        }
+    }
+    false
+}

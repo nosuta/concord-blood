@@ -149,3 +149,62 @@ test "session grouped members" {
         assert owner_group == "owner"
     }
 }
+
+test "session emits membership and edition events" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = sess_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+
+        // A guestbook join emits exactly one MembershipEvent.
+        let joiner = sess_key(3u8)
+        let joiner_pub = joiner.public_key()
+        let join_rumor = guestbook_rumor(joiner, concord.community.KindJoinLeave, "join", 100i64, [])
+        let emitted = s.apply_opened(concord.community.PlaneGuestbook, [0u8; 32], opened_of(join_rumor.clone()), concord.wire.Millis { v: 1000000i64 })?
+        assert emitted.len() == 1u64
+        match emitted[0u64].clone() {
+            .Membership(m) => {
+                assert m.member == joiner_pub
+                assert m.present
+                assert m.community == access.identity.id
+            }
+            _ => { assert false },
+        }
+        // Re-applying the same wrap emits nothing (folded skip).
+        let again = s.apply_opened(concord.community.PlaneGuestbook, [0u8; 32], opened_of(join_rumor.clone()), concord.wire.Millis { v: 1000000i64 })?
+        assert again.len() == 0u64
+
+        // A control edition emits Membership (actor newly present)
+        // then Edition, in that order.
+        let meta_eid = access.identity.id
+        let v1 = edition_rumor_of(owner, concord.community.VskMetadata, meta_eid, 1u64, .None, "{\"name\":\"Vector\"}")?
+        let control_emitted = s.apply_opened(concord.community.PlaneControl, [0u8; 32], opened_of(v1), concord.wire.Millis { v: 1000000i64 })?
+        assert control_emitted.len() == 2u64
+        match control_emitted[0u64].clone() {
+            .Membership(m) => {
+                assert m.member == owner_pub
+                assert m.present
+            }
+            _ => { assert false },
+        }
+        match control_emitted[1u64].clone() {
+            .Edition(e) => {
+                assert e.community == meta_eid
+                assert e.entry.entity == meta_eid
+                assert e.entry.version == 1u64
+                assert e.entry.actor == owner_pub
+            }
+            _ => { assert false },
+        }
+
+        // A rejected guestbook rumor surfaces as an ErrorEvent.
+        let bad_kick = guestbook_rumor(joiner, concord.community.KindKick, "kick", 100i64, [])
+        let kick_emitted = s.apply_guestbook_rumor(bad_kick)
+        assert kick_emitted.len() == 1u64
+        match kick_emitted[0u64].clone() {
+            .Error(e) => assert e.op == "guestbook",
+            _ => { assert false },
+        }
+    }
+}

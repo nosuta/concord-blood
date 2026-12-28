@@ -1,0 +1,103 @@
+// External signer tests: registration validation, raw-key
+// gating, signer retrieval, and signing through both local
+// and external accounts.
+namespace concord.client
+
+priv fn sgn_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn sgn_event(pub: nostr.PubKey) -> nostr.Event {
+    let e = nostr.Event.new()
+    e.kind = nostr.Kind { v: 1u16 }
+    e.pubkey = pub
+    e.content = "hi".clone()
+    e.created_at = nostr.Timestamp { secs: 1000i64 }
+    e
+}
+
+test "external account registers and signs without raw key" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let sk = sgn_key(3u8)
+        let pub = sk.public_key()
+        let signer = nostr.KeySigner.new(move sk)
+        let c = new_client(default_config())?
+        let added = c.add_external_account(pub, move signer)?
+        assert added == pub
+        assert c.has_account(pub)
+
+        // No raw key is held for an external account.
+        match c.account_key(pub) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        let rejected: bool = try { c.require_local_key(pub)?; false } catch { Error.ExternalSigner => true, _ => ? }
+        assert rejected
+
+        // The signer is retrievable and signs verifiably.
+        match c.account_signer(pub) {
+            .Some(s) => assert s.public_key() == pub,
+            .None => { assert false },
+        }
+        let evt = sgn_event(pub)
+        assert c.sign_event(pub, mut evt)?
+        assert evt.verify_id_and_signature()
+    }
+}
+
+test "external account validation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let c = new_client(default_config())?
+        let sk = sgn_key(3u8)
+        let pub = sk.public_key()
+        let other = sgn_key(4u8)
+
+        // Mismatched pubkey is refused.
+        let signer1 = nostr.KeySigner.new(move sk)
+        let mismatch: bool = try { c.add_external_account(other.public_key(), move signer1)?; false } catch { _ => true }
+        assert mismatch
+
+        // Zero pubkey is refused.
+        let sk2 = sgn_key(5u8)
+        let signer2 = nostr.KeySigner.new(move sk2)
+        let zero: bool = try { c.add_external_account(nostr.ZeroPK, move signer2)?; false } catch { _ => true }
+        assert zero
+        assert !c.has_account(pub)
+
+        // A closed client refuses new external accounts.
+        let sk3 = sgn_key(6u8)
+        let signer3 = nostr.KeySigner.new(move sk3)
+        c.close_client()
+        let closed: bool = try { c.add_external_account(pub, move signer3)?; false } catch { _ => true }
+        assert closed
+    }
+}
+
+test "local account signer and raw key gates" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = sgn_key(1u8)
+        let owner_pub = owner.public_key()
+        let c = new_client(default_config())?
+        let _added = c.add_account(move owner)?
+
+        match c.account_signer(owner_pub) {
+            .Some(s) => assert s.public_key() == owner_pub,
+            .None => { assert false },
+        }
+        let raw_ok: bool = try { c.require_local_key(owner_pub)?.public_key() == owner_pub } catch { _ => false }
+        assert raw_ok
+        let evt = sgn_event(owner_pub)
+        assert c.sign_event(owner_pub, mut evt)?
+        assert evt.verify_id_and_signature()
+
+        // Unregistered accounts report NoAccount / not found.
+        let stranger = sgn_key(8u8)
+        let stranger_pub = stranger.public_key()
+        let rejected: bool = try { c.require_local_key(stranger_pub)?; false } catch { Error.NoAccount => true, _ => ? }
+        assert rejected
+        let evt2 = sgn_event(stranger_pub)
+        assert !c.sign_event(stranger_pub, mut evt2)?
+    }
+}

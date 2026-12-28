@@ -1,6 +1,6 @@
 Package {
     name: "concord.cli"
     deps: [
-        Dep { name: "concord.client", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.client", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
     ]
 }

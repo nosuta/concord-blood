@@ -5,7 +5,7 @@
 // application paths and read views; the Client registry (Config,
 // local keyring, session registration) lives in registry.blood.
 // Deferred to follow-up slices (documented at their Go sites):
-// Session event emission onto the bus (events.blood), store
+// thread/reaction/presence/typing folds with their slices, store
 // persistence and warm-open caches beyond
 // State.snapshot, the Run subscription loops over the relay pool,
 // chat application (messages/threads/reactions/latest/frontiers),
@@ -25,6 +25,37 @@ pub enum Error {
     NoAccount,
     SessionExists,
     BadBlobKey,
+    UnknownChannel,
+    ExternalSigner,
+    PublishFailed,
+    SubjectTooLong,
+    ReactionTarget,
+    MessageTarget,
+    MessageAuthor,
+    BadBundle,
+    BundleAnchor,
+    BundleBase,
+    NotStaff,
+    NoEditionHead,
+    BadTimestamp,
+    WrongAuthor,
+    Unsupported,
+    CategoryLimit,
+    ChannelDeleted,
+    InvalidMove,
+    NoChannelKey,
+    PinsFull,
+    MessageNotFound,
+    NoRecipient,
+    NoDmRelays,
+    PeerNoDmRelays,
+    DmBlocked,
+    JoinRequestBanned,
+    InviteListLocked,
+    EmptyMedia,
+    NoBlossomServer,
+    UploadFailed,
+    CommunityLeft,
 }
 
 /// A remembered channel display name (Go: Session.names entries).
@@ -84,6 +115,32 @@ pub struct Session {
     pub live_since: concord.wire.Millis,
     /// The current epoch's rotation time when known (Go: epochAt).
     pub epoch_at: concord.wire.Millis,
+    /// The rumor kind top-level chat messages use (Go:
+    /// Client.Config.ChatKind, carried per session in Blood).
+    pub chat_kind: nostr.Kind,
+    /// Newest folded chat message per channel (Go: Session.latest).
+    pub latest: Vec<LatestMessage>,
+    /// Future-dated messages held until their time (Go:
+    /// Session.heldMessages).
+    pub held: Vec<HeldMessage>,
+    /// Per-channel voice presence trackers (Go: Session.presence).
+    pub presence: Vec<PresenceChannel>,
+    /// Per-(target, key) reaction tallies (Go: Session.reactionIndex).
+    pub reactions: Vec<ReactionTally>,
+    /// Reaction rumor id to tally ref, for kind-5 retraction
+    /// (Go: Session.reactionIDs).
+    pub reaction_refs: Vec<ReactionRef>,
+    /// Reaction ids retracted by a delete (Go:
+    /// Session.deletedReactions).
+    pub deleted_reactions: Vec<nostr.ID>,
+    /// Message ids a delete named, per deleter (Go:
+    /// Session.deletedMessages).
+    pub deleted_messages: Vec<DeletedMessage>,
+    /// Per-root thread reply aggregates (Go: Session.threadIndex).
+    pub threads: Vec<ThreadAggregate>,
+    /// Live plane subscriptions and their pool serials (Go:
+    /// Session.Run's subscription set).
+    pub subscriptions: Vec<RunSubscription>,
 }
 
 /// Creates a session over fresh folded state (Go: newSession;
@@ -109,6 +166,16 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         dissolved: false,
         live_since: now,
         epoch_at: concord.wire.Millis { v: 0i64 },
+        chat_kind: DefaultChatKind,
+        latest: [],
+        held: [],
+        presence: [],
+        reactions: [],
+        reaction_refs: [],
+        deleted_reactions: [],
+        deleted_messages: [],
+        threads: [],
+        subscriptions: [],
     }
 }
 
@@ -673,45 +740,87 @@ priv fn session_mark_folded(mut s: Session, id: nostr.ID) -> () {
     }
 }
 
-/// Routes one opened stream event to its plane and folds it.
-/// Control editions are buffered and applied in version order so
-/// relays that deliver newest-first still converge. Store
-/// persistence, key backfills, and event-bus emission ride their
-/// slices; chat-plane wraps are accepted and marked folded here
-/// (the chat fold lands in its slice) (Go: Session.ApplyOpened).
-pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], opened: concord.stream.Opened, now: concord.wire.Millis) -> () needs { nostr.Shim } fails { Error } {
+priv fn error_event(community_id: [u8; 32], op: str, err: str) -> ClientEvent {
+    .Error(ErrorEvent { community: community_id, op: op.clone(), err: err.clone() })
+}
+
+/// Marks an author observably present (Go: observeAuthorLocked).
+/// A presence flip emits a MembershipEvent when notify is set;
+/// folding history passes notify=false so reloads stay quiet.
+priv fn observe_author(mut s: Session, pk: nostr.PubKey, at: concord.wire.Millis, notify: bool) -> Vec<ClientEvent> {
+    let before: Option<concord.community.MemberState> = s.state.guest.state(pk)
+    let guest = s.state.guest.clone()
+    guest.observe(pk, at)
+    s.state.guest = guest
+    if !notify {
+        return []
+    }
+    match s.state.guest.state(pk) {
+        .Some(after) => {
+            let before_present: bool = match before {
+                .Some(b) => b.present,
+                .None => false,
+            }
+            if after.present != before_present {
+                return [.Membership(MembershipEvent {
+                    community: s.community_id,
+                    member: pk,
+                    present: after.present,
+                    kicked: after.kicked,
+                    at: after.time,
+                    rumor: nostr.Event.new(),
+                })]
+            }
+            []
+        }
+        .None => [],
+    }
+}
+
+/// Routes one opened stream event to its plane and folds it,
+/// returning the events to publish on the bus (Go: ApplyOpened;
+/// Go publishes inline through the client back-reference, Blood
+/// returns the emissions to the caller). Control editions are
+/// buffered and applied in version order so relays that deliver
+/// newest-first still converge. Store persistence and key
+/// backfills ride their slices; chat-plane wraps fold through
+/// apply_chat (chat.blood).
+pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], opened: concord.stream.Opened, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } fails { Error } {
     if s.closed {
         fail .Closed
     }
     // Skip wraps already opened and folded into state.
     if session_is_folded(s.clone(), opened.wrap.id) {
-        return ()
+        return []
     }
     // CORD-08 §3: refuse an already-expired rumor at ingest.
     if rumor_expired(opened.rumor.clone(), now) {
         session_mark_folded(mut s, opened.wrap.id)
-        return ()
+        return []
     }
+    let emitted: Vec<ClientEvent> = []
     if plane == concord.community.PlaneControl {
-        // Edition errors are surfaced on the event bus in Go; the
-        // bus rides a later slice, so they are swallowed here.
-        let applied: bool = try { s.apply_edition_buffered(opened.rumor.clone(), true)?; true } catch {
-            _ => false,
+        let outcome: Vec<ClientEvent> = try { s.apply_edition_buffered(opened.rumor.clone(), true)? } catch {
+            _ => [error_event(s.community_id, "edition".clone(), "edition apply failed".clone())],
         }
-        let _ = applied
+        emitted = outcome
     } else if plane == concord.community.PlaneGuestbook {
-        s.apply_guestbook_rumor(opened.rumor.clone())
+        emitted = s.apply_guestbook_rumor(opened.rumor.clone())
     } else if plane == concord.community.PlaneChat {
-        // Chat application lands with the chat slice.
+        emitted = s.apply_chat(channel_id, opened.rumor.clone(), opened.wrap.pubkey, now)
     }
     session_mark_folded(mut s, opened.wrap.id)
+    emitted
 }
 
 /// Buffers a control edition and drains whatever prefix is now
-/// contiguous (Go: Session.applyEditionLocked, minus the bus,
-/// key warnings/backfills, and held-post rejudgement, which ride
-/// their slices). Returns the first apply failure.
-pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: bool) -> () needs { nostr.Shim } fails { Error, concord.community.Error } {
+/// contiguous, returning the events to publish: a MembershipEvent
+/// when the accepted edition's actor newly appears, and an
+/// EditionEvent per accepted edition (Go:
+/// Session.applyEditionLocked, minus key warnings/backfills and
+/// held-post rejudgement, which ride their slices). Returns the
+/// first apply failure.
+pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: bool) -> Vec<ClientEvent> needs { nostr.Shim } fails { Error, concord.community.Error } {
     let (e, _hash) = concord.community.verify_edition(rumor.clone())?
     // Keep every rival at a version: on Roles v2 the head is
     // settled by authority and rumor id, not by arrival order.
@@ -742,6 +851,7 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
     }
 
     let first_err: Option<concord.community.Error> = .None
+    let emitted: Vec<ClientEvent> = []
     while true {
         let next_version: u64 = match s.state.fold.head(e.eid) {
             .Some((head, _h)) => head.version + 1u64,
@@ -802,6 +912,8 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
                                                 }
                                                 if opened_ok {
                                                     s.state = st
+                                                } else {
+                                                    emitted.push(error_event(s.community_id, "channel-seal".clone(), "open sealed channel failed".clone()))
                                                 }
                                             }
                                             .None => {}
@@ -833,12 +945,25 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
             }
             .None => break,
         }
-        // The accepted edition's actor is observably present.
+        // The accepted edition's actor is observably present, and
+        // the acceptance itself is announced on the bus.
         match s.state.fold.head(e.eid) {
-            .Some((accepted, _h)) => {
-                let guest = s.state.guest.clone()
-                guest.observe(accepted.rumor.pubkey, rumor_millis(accepted.rumor.clone()))
-                s.state.guest = guest
+            .Some((accepted, hash)) => {
+                let observed = observe_author(mut s, accepted.rumor.pubkey, rumor_millis(accepted.rumor.clone()), true)
+                for ev in observed.clone() {
+                    emitted.push(ev.clone())
+                }
+                emitted.push(.Edition(EditionEvent {
+                    community: s.community_id,
+                    entry: concord.community.AuditEntry {
+                        entity: accepted.eid,
+                        vsk: accepted.vsk,
+                        version: accepted.version,
+                        actor: accepted.rumor.pubkey,
+                        hash: hash,
+                        created_at: accepted.rumor.created_at,
+                    },
+                }))
             }
             .None => {}
         }
@@ -857,17 +982,21 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
         .Some(err) => fail err,
         .None => {}
     }
+    emitted
 }
 
-/// Folds one Guestbook rumor (Go: Session.applyGuestbookLocked,
-/// minus key-view notes and the membership event bus emission).
-pub fn Session.apply_guestbook_rumor(mut s: Session, rumor: nostr.Event) -> () needs { nostr.Shim } {
+/// Folds one Guestbook rumor, returning the events to publish:
+/// an ErrorEvent when the rumor is rejected, else a
+/// MembershipEvent the first time this rumor id is folded
+/// (Go: Session.applyGuestbookLocked, minus key-view notes).
+pub fn Session.apply_guestbook_rumor(mut s: Session, rumor: nostr.Event) -> Vec<ClientEvent> needs { nostr.Shim } {
     let guest = s.state.guest.clone()
-    let applied: bool = try { guest.apply(rumor.clone())?; true } catch {
-        _ => false,
+    let apply_err: Option<concord.community.Error> = try { guest.apply(rumor.clone())?; .None } catch {
+        err => .Some(err),
     }
-    if !applied {
-        return ()
+    match apply_err {
+        .Some(err) => return [error_event(s.community_id, "guestbook".clone(), "${err}")],
+        .None => {}
     }
     s.state.guest = guest
     // A CORD-06 Guestbook snapshot is published at the new epoch's
@@ -896,14 +1025,24 @@ pub fn Session.apply_guestbook_rumor(mut s: Session, rumor: nostr.Event) -> () n
     let guest = s.state.guest.clone()
     guest.observe(subject, at)
     s.state.guest = guest
-    // Dedupe membership notifications by rumor id (bus emission
-    // rides the client slice).
+    // Dedupe membership notifications by rumor id.
     let already_seen = false
     for seen in s.seen_ids.clone() {
         if seen == rumor.id { already_seen = true }
     }
     if already_seen {
-        return ()
+        return []
     }
     s.seen_ids.push(rumor.id)
+    match s.state.guest.state(subject) {
+        .Some(state) => [.Membership(MembershipEvent {
+            community: s.community_id,
+            member: subject,
+            present: state.present,
+            kicked: state.kicked,
+            at: state.time,
+            rumor: rumor.clone(),
+        })],
+        .None => [],
+    }
 }

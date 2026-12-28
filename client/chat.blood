@@ -1,0 +1,558 @@
+// Chat-plane fold, first slice. Ported from
+// ../concord-go/client/session.go (applyChatLocked and helpers),
+// quote.go, subject.go, emoji.go, and media.go.
+//
+// This slice covers the ingest path shared by every chat rumor:
+// the future-dated hold, the latest-message cache, presence
+// observation, shared dedupe, timer notices, and top-level
+// MessageEvent emission (quote/subject/emoji/media/mention
+// extraction). Presence, typing, and directive folds live in
+// ephemeral_chat.blood; reactions and kind-5 deletes in
+// reactions.blood; thread replies and aggregates in
+// threads.blood. Deferred: held-post rejudgement and History
+// reads.
+namespace concord.client
+
+/// The kind threaded replies use (Go: DefaultThreadKind).
+pub const KindThread: nostr.Kind = nostr.Kind { v: 1111u16 }
+
+/// How far before a session opened a chat rumor may be
+/// timestamped and still count as live (Go: backfillSlack).
+pub const BackfillSlackMs: i64 = 600000i64
+
+/// A message this far ahead of now is held rather than shown
+/// early (Go: futureHoldAfter).
+pub const FutureHoldAfterMs: i64 = 5000i64
+
+/// Beyond this horizon a future message is left on the relays,
+/// never held locally (Go: maxFutureHold).
+pub const MaxFutureHoldMs: i64 = 3600000i64
+
+/// CORD-03 §3's cap on a titled post's subject, in UTF-8 bytes
+/// (Go: MaxSubjectBytes).
+pub const MaxSubjectBytes: u64 = 256u64
+
+/// One channel's newest folded chat message (Go: latestMessage).
+pub struct LatestMessage {
+    pub channel_id: [u8; 32],
+    pub at: concord.wire.Millis,
+    pub expires_at: nostr.Timestamp,
+    pub found: bool,
+    pub cached: bool,
+}
+
+/// A future-dated message buffered until its time
+/// (Go: heldMessage).
+pub struct HeldMessage {
+    pub channel_id: [u8; 32],
+    pub rumor: nostr.Event,
+    pub wrap_author: nostr.PubKey,
+    pub due: concord.wire.Millis,
+}
+
+/// The cached newest chat message for a channel, if any
+/// (Go: Session.latest reads).
+pub fn Session.latest_message(s: Session, channel_id: [u8; 32]) -> Option<LatestMessage> {
+    let i = 0u64
+    while i < s.latest.len() {
+        if s.latest[i].channel_id == channel_id {
+            return .Some(s.latest[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn expiration_or_zero(rumor: nostr.Event) -> nostr.Timestamp {
+    let exp: Option<nostr.Timestamp> = try { concord.ephemeral.expiration(rumor.clone())? } catch {
+        _ => .None,
+    }
+    match exp {
+        .Some(ts) => ts,
+        .None => nostr.Timestamp { secs: 0i64 },
+    }
+}
+
+priv fn session_mark_seen(mut s: Session, id: nostr.ID) -> bool {
+    for seen in s.seen_ids.clone() {
+        if seen == id {
+            return false
+        }
+    }
+    s.seen_ids.push(id)
+    true
+}
+
+priv fn note_latest(mut s: Session, channel_id: [u8; 32], at: concord.wire.Millis, expires_at: nostr.Timestamp) -> () {
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < s.latest.len() {
+        if s.latest[i].channel_id == channel_id {
+            existing = .Some(i)
+        }
+        i += 1u64
+    }
+    let entry = LatestMessage {
+        channel_id: channel_id,
+        at: at,
+        expires_at: expires_at,
+        found: true,
+        cached: true,
+    }
+    match existing {
+        .Some(idx) => {
+            let cur = s.latest[idx].clone()
+            if cur.cached && cur.found && at.v <= cur.at.v {
+                return ()
+            }
+            s.latest[idx] = entry
+        }
+        .None => s.latest.push(entry),
+    }
+}
+
+/// Keeps the latest-message cache in step with a folded chat
+/// rumor (Go: noteChatIngestLocked; the thread aggregate rides
+/// the threads slice). Non-chat kinds and expired messages do
+/// not count, matching History.
+priv fn note_chat_ingest(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, now: concord.wire.Millis) -> () {
+    if rumor.kind == KindThread {
+        if !concord.ephemeral.expired(rumor.clone(), now.v / 1000i64) {
+            note_thread_reply(mut s, channel_id, rumor.clone())
+        }
+    } else if rumor.kind != s.chat_kind || concord.ephemeral.expired(rumor.clone(), now.v / 1000i64) {
+        return ()
+    }
+    let at = rumor_millis(rumor.clone())
+    let expires_at = expiration_or_zero(rumor.clone())
+    note_latest(mut s, channel_id, at, expires_at)
+}
+
+priv fn hold_message(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, wrap_author: nostr.PubKey, due: concord.wire.Millis) -> () {
+    for held in s.held.clone() {
+        if held.rumor.id == rumor.id {
+            return ()
+        }
+    }
+    s.held.push(HeldMessage {
+        channel_id: channel_id,
+        rumor: rumor.clone(),
+        wrap_author: wrap_author,
+        due: due,
+    })
+}
+
+/// Folds one Chat Plane rumor, returning the events to publish
+/// (Go: applyChatLocked). Future-dated top-level messages and
+/// thread replies are held until their time; messages more than
+/// an hour ahead are left on the relay. Backfill older than the
+/// live window updates presence/latest but emits no message.
+pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, wrap_author: nostr.PubKey, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    let at = rumor_millis(rumor.clone())
+    // CORD-03 §3: hold a future-dated message until its time.
+    if rumor.kind == s.chat_kind || rumor.kind == KindThread {
+        if at.v > now.v + FutureHoldAfterMs {
+            if at.v > now.v + MaxFutureHoldMs {
+                return []
+            }
+            hold_message(mut s, channel_id, rumor.clone(), wrap_author, at)
+            return []
+        }
+    }
+    note_chat_ingest(mut s, channel_id, rumor.clone(), now)
+    // CORD-02 §5: the author is observably present; live traffic
+    // notifies the bus, reloaded history stays silent.
+    let observed = observe_author(mut s, rumor.pubkey, at, at.v >= s.live_since.v - BackfillSlackMs)
+    for ev in observed.clone() {
+        emitted.push(ev.clone())
+    }
+    if !session_mark_seen(mut s, rumor.id) {
+        return emitted
+    }
+    // CORD-07 §4: presence rides the Chat Plane in an ephemeral wrap.
+    if rumor.kind == concord.voice.KindPresence {
+        let events = s.apply_presence(channel_id, rumor.clone(), now)
+        for ev in events.clone() {
+            emitted.push(ev.clone())
+        }
+        return emitted
+    }
+    // CORD-07 §7: a voice directive is realtime moderation on the
+    // same plane.
+    if rumor.kind == concord.voice.KindDirective {
+        let events = s.apply_directive(channel_id, rumor.clone(), now)
+        for ev in events.clone() {
+            emitted.push(ev.clone())
+        }
+        return emitted
+    }
+    // A CORD-08 §4 timer notice is believed only from a
+    // MANAGE_METADATA holder (CORD-04 §3), and is emitted even
+    // for old rumors (timers are rare and control-like).
+    if rumor.kind == concord.community.KindTimerNotice {
+        let (_pos, perms) = s.state.roster.rank(rumor.pubkey)
+        if perms & concord.community.PermManageMetadata == concord.community.PermManageMetadata {
+            match concord.community.timer_of(rumor.clone()) {
+                .Some(timer) => emitted.push(.Timer(TimerEvent {
+                    community: s.community_id,
+                    channel: channel_id,
+                    author: rumor.pubkey,
+                    timer_seconds: timer,
+                    at: at,
+                })),
+                .None => {}
+            }
+        }
+        return emitted
+    }
+    // A typing indicator rides the Chat Plane in an ephemeral
+    // wrap; it folds into a TypingEvent, never a timeline post.
+    if rumor.kind == concord.typing.KindTyping {
+        let events = s.apply_typing(channel_id, rumor.clone(), now)
+        for ev in events.clone() {
+            emitted.push(ev.clone())
+        }
+        return emitted
+    }
+    // A NIP-25 reaction folds into its target's tally; a NIP-09
+    // delete retracts reactions and/or messages. Both fold even
+    // when old but only emit when fresh (reactions.blood).
+    if rumor.kind == KindReaction {
+        let events = s.apply_reaction(channel_id, rumor.clone())
+        for ev in events.clone() {
+            emitted.push(ev.clone())
+        }
+        return emitted
+    }
+    if rumor.kind == KindDelete {
+        let retracts = s.apply_reaction_delete(channel_id, rumor.clone())
+        for ev in retracts.clone() {
+            emitted.push(ev.clone())
+        }
+        let deletions = s.apply_message_delete(channel_id, rumor.clone())
+        for ev in deletions.clone() {
+            emitted.push(ev.clone())
+        }
+        return emitted
+    }
+    // Thread folds ride their own slice; the kind is recognized
+    // by the ingest path above and emits nothing here yet.
+    if at.v < s.live_since.v - BackfillSlackMs {
+        return emitted
+    }
+    // A threaded reply is live activity but not a top-level
+    // message: it emits ThreadReplyEvent, never a MessageEvent.
+    if rumor.kind == KindThread {
+        emitted.push(.ThreadReply(ThreadReplyEvent {
+            community: s.community_id,
+            channel: channel_id,
+            reply: s.thread_reply_from_rumor(channel_id, rumor.clone()),
+        }))
+        return emitted
+    }
+    if rumor.kind != s.chat_kind {
+        return emitted
+    }
+    let (quote_id, quote_author) = quote_of(rumor.clone())
+    emitted.push(.Message(MessageEvent {
+        community: s.community_id,
+        channel: channel_id,
+        author: rumor.pubkey,
+        content: rumor.content.clone(),
+        at: at,
+        expires_at: expiration_or_zero(rumor.clone()),
+        quote_id: quote_id,
+        quote_author: quote_author,
+        subject: subject_of(rumor.clone()),
+        emojis: emoji_tags_of(rumor.tags.items.clone()),
+        media: media_tags_of(rumor.tags.items.clone()),
+        rumor: rumor.clone(),
+        role_mentions: s.state.role_mentions(rumor.clone(), s.account),
+        mentions_everyone: s.state.mentions_everyone(rumor.clone()),
+    }))
+    emitted
+}
+
+/// Re-applies held messages whose time has arrived, in due
+/// order, returning their events (Go: drainHeldMessages).
+pub fn Session.release_due_holds(mut s: Session, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let due: Vec<HeldMessage> = []
+    let keep: Vec<HeldMessage> = []
+    for held in s.held.clone() {
+        if held.due.v <= now.v {
+            due.push(held.clone())
+        } else {
+            keep.push(held.clone())
+        }
+    }
+    s.held = keep
+    let sorted = sort_held(due)
+    let emitted: Vec<ClientEvent> = []
+    for held in sorted.clone() {
+        let evs = s.apply_chat(held.channel_id, held.rumor.clone(), held.wrap_author, now)
+        for ev in evs.clone() {
+            emitted.push(ev.clone())
+        }
+    }
+    emitted
+}
+
+priv fn sort_held(items_in: Vec<HeldMessage>) -> Vec<HeldMessage> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].due.v > key.due.v {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+// ---- rumor tag extraction (quote/subject/emoji/media) ----
+
+priv fn find_tag(rumor: nostr.Event, name: str) -> Option<nostr.Tag> {
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() >= 1u64 && tag.items[0u64] == name {
+            return .Some(tag.clone())
+        }
+    }
+    .None
+}
+
+/// The inline-quote target (rumor id, author) from the NIP-C7 q
+/// tag, or zero values for a plain message (Go: quoteOf).
+pub fn quote_of(rumor: nostr.Event) -> (nostr.ID, nostr.PubKey) {
+    match find_tag(rumor.clone(), "q".clone()) {
+        .Some(tag) => {
+            if tag.items.len() < 2u64 {
+                return (nostr.ID.zero(), nostr.ZeroPK)
+            }
+            let id_opt: Option<nostr.ID> = try { .Some(nostr.ID.from_hex(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            match id_opt {
+                .Some(id) => {
+                    let author: nostr.PubKey = if tag.items.len() >= 4u64 {
+                        let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(tag.items[3u64].clone())?) } catch {
+                            _ => .None,
+                        }
+                        match pk_opt {
+                            .Some(pk) => pk,
+                            .None => nostr.ZeroPK,
+                        }
+                    } else {
+                        nostr.ZeroPK
+                    }
+                    (id, author)
+                }
+                .None => (nostr.ID.zero(), nostr.ZeroPK),
+            }
+        }
+        .None => (nostr.ID.zero(), nostr.ZeroPK),
+    }
+}
+
+/// A message's subject tag, truncated to MaxSubjectBytes on a
+/// UTF-8 boundary (Go: subjectOf).
+pub fn subject_of(rumor: nostr.Event) -> str {
+    match find_tag(rumor.clone(), "subject".clone()) {
+        .Some(tag) => {
+            if tag.items.len() < 2u64 {
+                return "".clone()
+            }
+            truncate_subject(tag.items[1u64].clone())
+        }
+        .None => "".clone(),
+    }
+}
+
+priv fn truncate_subject(subject: str) -> str {
+    if subject.len() <= MaxSubjectBytes {
+        return subject.clone()
+    }
+    let b: [u8] = subject
+    let end = MaxSubjectBytes
+    while end > 0u64 && (b[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    subject[0u64..end].clone()
+}
+
+priv fn valid_shortcode(shortcode: str) -> bool {
+    if shortcode.len() == 0u64 {
+        return false
+    }
+    let b: [u8] = shortcode
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 43u8 || c == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_prefix(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len() < pb.len() {
+        return false
+    }
+    let i = 0u64
+    while i < pb.len() {
+        if sb[i] != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The http(s) scheme-plus-host rule parseCustomEmoji applies
+/// (Go: url.Parse host and scheme checks).
+priv fn valid_emoji_url(raw: str) -> bool {
+    let host_start: u64 = if has_prefix(raw.clone(), "https://".clone()) {
+        8u64
+    } else if has_prefix(raw.clone(), "http://".clone()) {
+        7u64
+    } else {
+        return false
+    }
+    let b: [u8] = raw
+    let i = host_start
+    let host_len = 0u64
+    while i < b.len() && b[i] != 47u8 {
+        if b[i] == 32u8 {
+            return false
+        }
+        host_len += 1u64
+        i += 1u64
+    }
+    host_len > 0u64
+}
+
+/// A rumor's NIP-30 emoji definitions (Go: emojiTagsOf). The
+/// first definition of a shortcode wins; malformed definitions
+/// are skipped.
+pub fn emoji_tags_of(tags: Vec<nostr.Tag>) -> Vec<CustomEmoji> {
+    let out: Vec<CustomEmoji> = []
+    let seen: Vec<str> = []
+    for tag in tags.clone() {
+        if tag.items.len() < 3u64 || tag.items[0u64] != "emoji" {
+            continue
+        }
+        let shortcode = tag.items[1u64].clone()
+        let url = tag.items[2u64].clone()
+        if !valid_shortcode(shortcode.clone()) || !valid_emoji_url(url.clone()) {
+            continue
+        }
+        let dup = false
+        for prior in seen.clone() {
+            if prior == shortcode {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(shortcode.clone())
+        out.push(CustomEmoji { shortcode: shortcode, url: url })
+    }
+    out
+}
+
+priv fn split_first_space(part: str) -> Option<(str, str)> {
+    let b: [u8] = part
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 32u8 {
+            return .Some((part[0u64..i].clone(), part[i + 1u64..b.len()].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// A rumor's NIP-92 `imeta` attachments, in order (Go:
+/// mediaTagsOf). A tag with no url is skipped; fallback is the
+/// one repeatable field.
+pub fn media_tags_of(tags: Vec<nostr.Tag>) -> Vec<MediaAttachment> {
+    let out: Vec<MediaAttachment> = []
+    for tag in tags.clone() {
+        if tag.items.len() < 2u64 || tag.items[0u64] != "imeta" {
+            continue
+        }
+        let url = "".clone()
+        let mime = "".clone()
+        let name = "".clone()
+        let size = 0u64
+        let dim = "".clone()
+        let blurhash = "".clone()
+        let algorithm = "".clone()
+        let key = "".clone()
+        let nonce = "".clone()
+        let hash = "".clone()
+        let fallbacks: Vec<str> = []
+        let idx = 1u64
+        while idx < tag.items.len() {
+            match split_first_space(tag.items[idx].clone()) {
+                .Some((k, v)) => {
+                    if k == "fallback" {
+                        fallbacks.push(v.clone())
+                    } else if k == "url" {
+                        url = v.clone()
+                    } else if k == "m" {
+                        mime = v.clone()
+                    } else if k == "name" {
+                        name = v.clone()
+                    } else if k == "size" {
+                        let parsed: u64 = try { concord.wire.parse_tag_number(v.clone())? } catch {
+                            _ => 0u64,
+                        }
+                        size = parsed
+                    } else if k == "dim" {
+                        dim = v.clone()
+                    } else if k == "blurhash" {
+                        blurhash = v.clone()
+                    } else if k == "encryption-algorithm" {
+                        algorithm = v.clone()
+                    } else if k == "decryption-key" {
+                        key = v.clone()
+                    } else if k == "decryption-nonce" {
+                        nonce = v.clone()
+                    } else if k == "ox" {
+                        hash = v.clone()
+                    }
+                }
+                .None => {}
+            }
+            idx += 1u64
+        }
+        if url.len() == 0u64 {
+            continue
+        }
+        out.push(MediaAttachment {
+            url: url.clone(),
+            mime: mime.clone(),
+            name: name.clone(),
+            size: size,
+            dim: dim.clone(),
+            blurhash: blurhash.clone(),
+            algorithm: algorithm.clone(),
+            key: key.clone(),
+            nonce: nonce.clone(),
+            hash: hash.clone(),
+            fallbacks: fallbacks.clone(),
+        })
+    }
+    out
+}

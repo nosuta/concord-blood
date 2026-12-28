@@ -1,0 +1,152 @@
+// History read tests over the MemStore layer: expiration and
+// delete filtering, cursor paging, message lookup, latest
+// computation, and unknown-channel refusal.
+namespace concord.client
+
+priv fn hist_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn hist_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let tags = extra_tags.clone()
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+priv fn hist_session(owner_pub: nostr.PubKey, access: concord.community.Access, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn hist_seed(s: Session, cid: [u8; 32], rumor: nostr.Event) -> () needs { nostr.Shim, concord.store.Store } fails { Error, concord.store.Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let scope = s.chat_scope(cid)?
+    concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: rumor.clone() }])?
+    concord.store.Store.put_rumors([concord.store.Rumor { scope: scope, id: rumor.id, event: rumor.clone() }])?
+}
+
+test "history filters expired deleted and threads, and pages" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = hist_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = hist_session(owner_pub, access.clone(), cid)?
+            let now = concord.wire.Millis { v: 1500000i64 }
+            let alice = hist_key(3u8)
+            let bob = hist_key(4u8)
+
+            let m1 = hist_rumor(alice, nostr.KindSimpleGroupChatMessage, "one".clone(), 1000i64, [])
+            let m2 = hist_rumor(bob, nostr.KindSimpleGroupChatMessage, "two".clone(), 1001i64, [])
+            let m3 = hist_rumor(alice, nostr.KindSimpleGroupChatMessage, "three".clone(), 1002i64, [
+                nostr.Tag { items: ["expiration".clone(), "1002".clone()] },
+            ])
+            let m4 = hist_rumor(alice, nostr.KindSimpleGroupChatMessage, "four".clone(), 1003i64, [])
+            let del4 = hist_rumor(alice, KindDelete, "".clone(), 1004i64, [
+                nostr.Tag { items: ["e".clone(), m4.id.hex()] },
+            ])
+            let reply = hist_rumor(bob, KindThread, "reply".clone(), 1005i64, [
+                nostr.Tag { items: ["E".clone(), m1.id.hex()] },
+            ])
+            hist_seed(s.clone(), cid, m1.clone())?
+            hist_seed(s.clone(), cid, m2.clone())?
+            hist_seed(s.clone(), cid, m3.clone())?
+            hist_seed(s.clone(), cid, m4.clone())?
+            hist_seed(s.clone(), cid, del4)?
+            hist_seed(s.clone(), cid, reply.clone())?
+
+            let all = s.history(cid, 0u64, now)?
+            assert all.len() == 2u64
+            assert all[0u64].content == "one"
+            assert all[1u64].content == "two"
+            assert all[0u64].subject == ""
+            assert all[0u64].expires_at.secs == 0i64
+
+            let (page, more) = s.history_before(cid, zero_cursor(), 1u64, now)?
+            assert more
+            assert page.len() == 1u64
+            assert page[0u64].content == "two"
+
+            let cursor = HistoryCursor { at: concord.wire.Millis { v: 1001000i64 }, id: m2.id }
+            let (older, more2) = s.history_before(cid, cursor, 0u64, now)?
+            assert !more2
+            assert older.len() == 1u64
+            assert older[0u64].content == "one"
+
+            match s.message_by_id(cid, m1.id, now)? {
+                .Some(m) => assert m.content == "one",
+                .None => { assert false },
+            }
+            match s.message_by_id(cid, m3.id, now)? {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            match s.message_by_id(cid, m4.id, now)? {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            match s.message_by_id(cid, reply.id, now)? {
+                .Some(m) => assert m.content == "reply",
+                .None => { assert false },
+            }
+
+            match s.latest_message_at(cid, now)? {
+                .Some(at) => assert at.v == 1001000i64,
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "history refuses unknown channels" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = hist_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = hist_session(owner_pub, access.clone(), cid)?
+            let unknown: [u8; 32] = [9u8; 32]
+            let rejected: bool = try { s.history_before(unknown, zero_cursor(), 0u64, concord.wire.Millis { v: 1500000i64 })?; false } catch { _ => true }
+            assert rejected
+        }
+    }
+}
+
+test "history honors moderator deletes" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = hist_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = hist_session(owner_pub, access.clone(), cid)?
+            let now = concord.wire.Millis { v: 1500000i64 }
+            let alice = hist_key(3u8)
+
+            let m1 = hist_rumor(alice, nostr.KindSimpleGroupChatMessage, "one".clone(), 1000i64, [])
+            let del = hist_rumor(owner, KindDelete, "".clone(), 1001i64, [
+                nostr.Tag { items: ["e".clone(), m1.id.hex()] },
+            ])
+            hist_seed(s.clone(), cid, m1.clone())?
+            hist_seed(s.clone(), cid, del)?
+
+            let all = s.history(cid, 0u64, now)?
+            assert all.len() == 0u64
+            match s.message_by_id(cid, m1.id, now)? {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+        }
+    }
+}

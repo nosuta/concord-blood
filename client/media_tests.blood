@@ -1,0 +1,89 @@
+// Media upload tests with an in-test Blossom layer: plain and
+// encrypted uploads, server resolution, and gate refusals.
+namespace concord.client
+
+pub layer TestBlossom: BlossomUpload {
+    fn put(url: str, content_type: str, data: Vec<u8>, authorization: str) -> nostr.nipb0.blossom.BlobDescriptor fails { Error } {
+        let _auth = authorization.clone()
+        let hash = persist_hex32(std.crypto.sha256(data.clone()))
+        let base = url.clone()
+        if base.ends_with("/upload") {
+            base = base[0..base.len() - 7u64].clone()
+        }
+        nostr.nipb0.blossom.BlobDescriptor {
+            url: "${base}/${hash}".clone(),
+            sha256: hash,
+            size: data.len().to_i64(),
+            mime_type: content_type.clone(),
+            uploaded: nostr.Timestamp { secs: 1000i64 },
+        }
+    }
+}
+
+priv fn med_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn med_sha_hex(data: Vec<u8>) -> str {
+    persist_hex32(std.crypto.sha256(data))
+}
+
+test "upload plain media resolves server and hashes" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { TestBlossom } {
+            let me = med_key(1u8)
+            let me_pub = me.public_key()
+            let cfg = default_config()
+            cfg.blossom_servers = [" https://blossom.example ".clone()]
+            let c = new_client(cfg)?
+            let _added = c.add_account(move me)?
+            let data = str_to_bytes("hello".clone())
+            let pointer = c.upload_media(me_pub, "".clone(), "text/plain".clone(), data.clone(), false, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
+            assert pointer.hash == med_sha_hex(data.clone())
+            assert pointer.url == "https://blossom.example/${med_sha_hex(data)}"
+            assert pointer.key.len() == 0u64
+            assert pointer.nonce.len() == 0u64
+        }
+    }
+}
+
+test "upload encrypted media carries key nonce and plaintext hash" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { TestBlossom } {
+            let me = med_key(1u8)
+            let me_pub = me.public_key()
+            let c = new_client(default_config())?
+            let _added = c.add_account(move me)?
+            let data = str_to_bytes("secret bytes".clone())
+            let pointer = c.upload_media(me_pub, "https://blossom.example".clone(), "application/octet-stream".clone(), data.clone(), true, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
+            assert pointer.hash == med_sha_hex(data.clone())
+            assert pointer.key.len() == 64u64
+            assert pointer.nonce.len() == 32u64
+            // The URL addresses the ciphertext, not the plaintext.
+            assert pointer.url != "https://blossom.example/${med_sha_hex(data)}"
+        }
+    }
+}
+
+test "upload media gates" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { TestBlossom } {
+            let me = med_key(1u8)
+            let me_pub = me.public_key()
+            let c = new_client(default_config())?
+            let _added = c.add_account(move me)?
+            let at = concord.wire.Millis { v: 1000000i64 }
+            let data = str_to_bytes("x".clone())
+
+            let empty: bool = try { c.upload_media(me_pub, "https://b.example".clone(), "text/plain".clone(), [], false, med_key(1u8), at)?; false } catch { Error.EmptyMedia => true, _ => false }
+            assert empty
+            let no_server: bool = try { c.upload_media(me_pub, "".clone(), "text/plain".clone(), data.clone(), false, med_key(1u8), at)?; false } catch { Error.NoBlossomServer => true, _ => false }
+            assert no_server
+            let stranger = med_key(8u8).public_key()
+            let no_account: bool = try { c.upload_media(stranger, "https://b.example".clone(), "text/plain".clone(), data.clone(), false, med_key(1u8), at)?; false } catch { Error.NoAccount => true, _ => false }
+            assert no_account
+        }
+    }
+}

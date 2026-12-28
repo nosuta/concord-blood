@@ -1,0 +1,196 @@
+// CreateCommunity / Join tests: minting + persistence,
+// bundle-to-access conversion, base/merge rules, anchor
+// deferral, and the held-community gap-fill join.
+namespace concord.client
+
+priv fn cj_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn cj_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn cj_bundle(access: concord.community.Access, channels: Vec<concord.invite.Channel>) -> concord.invite.Bundle {
+    concord.invite.Bundle {
+        community_id: access.identity.id,
+        owner: access.identity.owner,
+        owner_salt: access.identity.owner_salt,
+        community_root: access.community_root,
+        root_epoch: access.root_epoch,
+        control_pk: .Some(access.control_pk),
+        channels: channels.clone(),
+        relays: [],
+        name: "".clone(),
+        icon: .None,
+        banner: .None,
+        description: "".clone(),
+        expires_at: 0i64,
+        creator: .None,
+        label: "".clone(),
+        hints: [],
+    }
+}
+
+test "create community opens persists and lists sessions" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = cj_key(1u8)
+            let owner_pub = owner.public_key()
+            let stranger = cj_key(8u8)
+            let c = new_client(default_config())?
+            let unknown: bool = try { c.create_community(stranger.public_key(), default_community_options(), concord.wire.Millis { v: 1000000i64 })?; false } catch { _ => true }
+            assert unknown
+
+            let _added = c.add_account(move owner)?
+            assert c.create_community(owner_pub, default_community_options(), concord.wire.Millis { v: 1000000i64 })?
+            assert c.sessions().len() == 1u64
+            let sess = c.sessions()[0u64].clone()
+            let cid = sess.community_id()
+            match load_access(cid, owner_pub) {
+                .Some(a) => assert a.identity.owner == owner_pub,
+                .None => { assert false },
+            }
+            // A second mint is a distinct community.
+            assert c.create_community(owner_pub, default_community_options(), concord.wire.Millis { v: 1000000i64 })?
+            assert c.sessions().len() == 2u64
+        }
+    }
+}
+
+test "access from bundle validates and maps legacy" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = cj_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let bundle = cj_bundle(access.clone(), [])
+        match access_from_bundle(bundle.clone()) {
+            .Some(a) => {
+                assert a.identity.id == access.identity.id
+                assert a.community_root == access.community_root
+                assert a.control_pk == access.control_pk
+                assert !a.legacy
+            }
+            .None => { assert false },
+        }
+        // Legacy bundles carry no control pubkey.
+        let legacy_bundle = bundle.clone()
+        legacy_bundle.control_pk = .None
+        match access_from_bundle(legacy_bundle) {
+            .Some(a) => assert a.legacy,
+            .None => { assert false },
+        }
+        // A salt that no longer derives the community id fails.
+        let bad = bundle.clone()
+        bad.owner_salt = [9u8; 32]
+        match access_from_bundle(bad) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "bundle base and channel gap filling" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = cj_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        assert same_bundle_base(access.clone(), access.clone())
+        let moved = access.clone()
+        moved.community_root = [9u8; 32]
+        assert !same_bundle_base(access.clone(), moved)
+
+        let held: Vec<concord.community.Channel> = [
+            concord.community.Channel { id: [8u8; 32], private: true, key: .Some([1u8; 32]), epoch: 1u64 },
+        ]
+        let vended: Vec<concord.community.Channel> = [
+            concord.community.Channel { id: [8u8; 32], private: true, key: .Some([2u8; 32]), epoch: 1u64 },
+            concord.community.Channel { id: [9u8; 32], private: true, key: .Some([3u8; 32]), epoch: 0u64 },
+        ]
+        let (merged, _names) = merge_vended_channels(held, [], vended, [ChannelName { channel_id: [9u8; 32], name: "chan".clone() }])
+        assert merged.len() == 2u64
+        // Equal epoch never replaces held key material.
+        match merged[0u64].key.clone() {
+            .Some(k) => assert k == [1u8; 32],
+            .None => { assert false },
+        }
+        assert merged[1u64].id == [9u8; 32]
+    }
+}
+
+test "join defers on missing anchor for fresh bundles" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = cj_key(1u8)
+            let owner_pub = owner.public_key()
+            let member = cj_key(3u8)
+            let member_pub = member.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let bundle = cj_bundle(access.clone(), [])
+            let c = new_client(default_config())?
+            let _added = c.add_account(move member)?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<bool> = try { .Some(c.join(mut pool, cj_config(), member_pub, bundle, concord.wire.Millis { v: 1000000i64 }, signer, 100u64)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            match c.session_for(member_pub, access.identity.id) {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            pool.close("test")
+        }
+    }
+}
+
+test "join gap-fills a held community and folds the join" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = cj_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let now = concord.wire.Millis { v: 1000000i64 }
+            let held = new_session(owner_pub, access.clone(), ["wss://a.example".clone()], [], [], now)?
+            held.add_channel(concord.community.Channel { id: [8u8; 32], private: true, key: .Some([1u8; 32]), epoch: 1u64 })?
+            persist_session(held)?;
+
+            let bundle = cj_bundle(access.clone(), [
+                concord.invite.Channel { id: [9u8; 32], key: [3u8; 32], epoch: 2u64, name: "chan".clone() },
+            ])
+            let c = new_client(default_config())?
+            let _added = c.add_account(move owner)?
+            let signer = nostr.KeySigner.new(move cj_key(1u8))
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<bool> = try { .Some(c.join(mut pool, cj_config(), owner_pub, bundle, now, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some(joined) => assert joined,
+                .None => { assert false },
+            }
+            match c.session_for(owner_pub, cid) {
+                .Some(sess) => {
+                    assert sess.channels().len() == 2u64
+                    match sess.member_state(owner_pub) {
+                        .Some(st) => assert st.present,
+                        .None => { assert false },
+                    }
+                }
+                .None => { assert false },
+            }
+            pool.close("test")
+        }
+    }
+}

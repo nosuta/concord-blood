@@ -1,0 +1,221 @@
+// Channel/category management tests: plain create (best
+// effort offline), category reads and limits, delete/overwrite/
+// sync validation gates.
+namespace concord.client
+
+priv fn mc_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn mc_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn mc_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn mc_session(access: concord.community.Access, owner_pub: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn mc_def(name: str, private: bool) -> concord.community.ChannelDefinition {
+    concord.community.ChannelDefinition {
+        name: name.clone(),
+        private: private,
+        deleted: false,
+        custom: Map.new(),
+        extra: Map.new(),
+    }
+}
+
+test "create channel best effort registers and folds" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = mc_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = mc_session(access.clone(), owner_pub, [7u8; 32])?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<(concord.community.Channel, Vec<ClientEvent>)> = try { .Some(create_channel_mode(mut s, mut pool, [], mc_config(), mc_def("general".clone(), false), concord.wire.Millis { v: 1000000i64 }, mc_key(1u8), 100u64, true)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some((ch, _emitted)) => {
+                    assert !ch.private
+                    assert ch.id != [0u8; 32]
+                }
+                .None => { assert false },
+            }
+            pool.close("test")
+        }
+    }
+}
+
+test "category reads sort and hide deleted" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = mc_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = mc_session(access.clone(), owner_pub, cid)?
+        let cat_b = concord.community.Category { category_id: [2u8; 32], name: "b".clone(), position: "b".clone(), deleted: false, extra: Map.new() }
+        let cat_a = concord.community.Category { category_id: [1u8; 32], name: "a".clone(), position: "a".clone(), deleted: false, extra: Map.new() }
+        let cat_dead = concord.community.Category { category_id: [3u8; 32], name: "gone".clone(), position: "0".clone(), deleted: true, extra: Map.new() }
+        s.state.categories = [cat_b, cat_a, cat_dead]
+        let cats = s.categories()
+        assert cats.len() == 2u64
+        assert cats[0u64].name == "a"
+        assert cats[1u64].name == "b"
+        match s.category([1u8; 32]) {
+            .Some(c) => assert c.name == "a",
+            .None => { assert false },
+        }
+        match s.category([3u8; 32]) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        // Channel category resolves through the folded extra.
+        let extra: Map<str, str> = Map.new()
+        extra.insert("category".clone(), "\"${mc_hex32([1u8; 32])}\"".clone())
+        s.state.channels = [concord.community.ChannelMetadata {
+            channel_id: cid,
+            name: "g".clone(),
+            private: false,
+            deleted: false,
+            custom: Map.new(),
+            extra: extra,
+            sealed: "".clone(),
+            sealed_epoch: 0u64,
+            sealed_prev: .None,
+            creator: .None,
+            public_until: 0i64,
+        }]
+        assert s.channel_category(cid) == [1u8; 32]
+    }
+}
+
+test "category limit and move validation" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = mc_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = mc_session(access.clone(), owner_pub, cid)?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let at = concord.wire.Millis { v: 1000000i64 }
+
+            let cat = concord.community.Category { category_id: [0u8; 32], name: "x".clone(), position: "".clone(), deleted: false, extra: Map.new() }
+            let bad_move: bool = try { s.move_category(mut pool, [], mc_config(), [1u8; 32], [1u8; 32], [0u8; 32], at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert bad_move
+
+            // Fill the fold to the category cap, then creation
+            // refuses before publishing.
+            let i = 0u64
+            while i < 100u64 {
+                let mut_id: [u8; 32] = [0u8; 32]
+                mut_id[0u64] = (i + 1u64).to_u8()
+                s.state.categories.push(concord.community.Category { category_id: mut_id, name: "c".clone(), position: "".clone(), deleted: false, extra: Map.new() })
+                i += 1u64
+            }
+            let limited: bool = try { s.create_category(mut pool, [], mc_config(), cat, at, signer.clone(), 100u64)?; false } catch { Error.CategoryLimit => true, _ => false }
+            assert limited
+            pool.close("test")
+        }
+    }
+}
+
+test "overwrite sync and delete validation gates" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = mc_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = mc_session(access.clone(), owner_pub, cid)?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let at = concord.wire.Millis { v: 1000000i64 }
+
+            let bad_sync: bool = try { s.set_channel_sync(mut pool, [], mc_config(), [9u8; 32], .None, at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert bad_sync
+            let bad_delete: bool = try { s.delete_channel(mut pool, [], mc_config(), [9u8; 32], at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert bad_delete
+            let bad_overwrite: bool = try { s.set_channel_overwrite(mut pool, [], mc_config(), cid, concord.community.AclEveryone, [0u8; 32], 0u64, 0u64, at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert bad_overwrite
+            pool.close("test")
+        }
+    }
+}
+
+test "sealed channel content round-trips" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let def = mc_def("vault".clone(), true)
+        let cid: [u8; 32] = [7u8; 32]
+        let key: [u8; 32] = [3u8; 32]
+        let creator: [u8; 32] = [1u8; 32]
+        let content = sealed_channel_content(def, cid, key, 1u64, .None, .Some(creator), 4242i64)
+        match content {
+            .Some(bytes) => {
+                let text: str = try { std.text.from_utf8(bytes)? } catch {
+                    _ => "".clone()
+                }
+                match concord.community.parse_sealed_channel(text.clone()) {
+                    .Some(sealed) => {
+                        let kb: [u8] = key
+                        let ib: [u8] = cid
+                        let derived = concord.ckdf.new_group_key(concord.community.LabelChannel, kb, ib, .Some(1u64))?
+                        let plain = concord.community.open_sealed_channel(sealed, derived.conv_key, .None)?
+                        assert plain.name == "vault"
+                        match plain.creator.clone() {
+                            .Some(c) => assert c == creator,
+                            .None => { assert false },
+                        }
+                        assert plain.public_until == 4242i64
+                    }
+                    .None => { assert false },
+                }
+            }
+            .None => { assert false },
+        }
+        // Empty names refuse.
+        let bad = mc_def("".clone(), true)
+        match sealed_channel_content(bad, cid, key, 1u64, .None, .None, 0i64) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "sealed update without held key refuses" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = mc_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = mc_session(access.clone(), owner_pub, cid)?
+            // Fold a plain private genesis edition so meta+head
+            // exist while the session holds no channel key.
+            let genesis = concord.community.channel_rumor(owner_pub, cid, 1u64, .None, mc_def("vault".clone(), true), .None, nostr.Timestamp { secs: 1000i64 })?
+            let _emitted = s.apply_edition_buffered(genesis, true)?
+            let pool = nostr.transport.Pool.new()
+            let refused: bool = try { s.update_sealed_channel(mut pool, [], mc_config(), cid, mc_def("renamed".clone(), true), concord.wire.Millis { v: 1000000i64 }, mc_key(1u8), 100u64)?; false } catch { Error.NoChannelKey => true, _ => false }
+            assert refused
+            pool.close("test")
+        }
+    }
+}

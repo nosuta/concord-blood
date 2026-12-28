@@ -1,0 +1,127 @@
+// Warm-open tests: restore round-trip (access, channels,
+// relays, hints, prior root, ReadyEvent), already-open and
+// unregistered skips, lazy single restore, corrupt refs.
+namespace concord.client
+
+priv fn warm_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn warm_setup() -> (nostr.SecretKey, nostr.PubKey, concord.community.Access, Session) needs { nostr.Shim, std.sys.Random } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let owner = warm_key(1u8)
+    let owner_pub = owner.public_key()
+    let access0 = concord.community.new_access(owner_pub)?
+    let access = concord.community.roll_access(access0.clone())?
+    let prior = access0.clone()
+    let s = new_session(owner_pub, access.clone(), ["wss://a.example".clone()], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: [9u8; 32], private: true, key: .Some([3u8; 32]), epoch: 5u64 })?
+    s.prior_access = .Some(prior)
+    (owner, owner_pub, access, s)
+}
+
+test "restore reopens persisted sessions with hints and prior root" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let (_owner, owner_pub, access, s) = warm_setup()?
+            let cid = access.identity.id
+            let now = concord.wire.Millis { v: 1000000i64 }
+            persist_session(s)?
+            persist_community_name(cid, owner_pub, "Vector".clone())?
+            persist_community_order(cid, owner_pub, "a0".clone(), 1234i64)?
+
+            let c2 = new_client(default_config())?
+            let _added = c2.add_account(move _owner)?
+            let sid = c2.subscribe_default()
+            let restored = c2.restore(now)?
+            assert restored == 1u64
+
+            match c2.session_for(owner_pub, cid) {
+                .Some(sess) => {
+                    assert sess.relays().len() == 1u64
+                    assert sess.relays()[0u64] == "wss://a.example"
+                    assert sess.channels().len() == 1u64
+                    assert sess.channels()[0u64].id == [9u8; 32]
+                    match sess.metadata() {
+                        .Some(m) => assert m.name == "Vector",
+                        .None => { assert false },
+                    }
+                    assert sess.order() == "a0"
+                    assert sess.order_at() == 1234i64
+                    match sess.prior_access.clone() {
+                        .Some(p) => assert p.root_epoch == 0u64,
+                        .None => { assert false },
+                    }
+                }
+                .None => { assert false },
+            }
+            // A ReadyEvent announced the reopened session.
+            let events = c2.poll_events(sid)
+            let readys = 0u64
+            for ev in events.clone() {
+                match ev.clone() {
+                    .Ready(r) => {
+                        assert r.community == cid
+                        assert r.account == owner_pub
+                        readys += 1u64
+                    }
+                    _ => {}
+                }
+            }
+            assert readys == 1u64
+
+            // Second restore skips the already-open session.
+            assert c2.restore(now)? == 0u64
+            assert c2.restore_session(owner_pub, cid, now)?
+        }
+    }
+}
+
+test "restore skips unregistered accounts and corrupt refs" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let (owner, owner_pub, access, s) = warm_setup()?
+            let cid = access.identity.id
+            let now = concord.wire.Millis { v: 1000000i64 }
+            persist_session(s)?
+
+            // No keyring entry: nothing restores.
+            let c2 = new_client(default_config())?
+            assert c2.restore(now)? == 0u64
+            match c2.session_for(owner_pub, cid) {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+
+            // Corrupt the index: the good ref is replaced by junk.
+            save_refs([SessionRef { community: "zz".clone(), account: "00".clone() }])?
+            let _added = c2.add_account(move owner)?
+            assert c2.restore(now)? == 0u64
+            match c2.session_for(owner_pub, cid) {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+        }
+    }
+}
+
+test "restore_session lazily opens one session" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let (owner, owner_pub, access, s) = warm_setup()?
+            let cid = access.identity.id
+            let now = concord.wire.Millis { v: 1000000i64 }
+            persist_session(s)?
+
+            let c2 = new_client(default_config())?
+            assert !c2.restore_session(owner_pub, cid, now)?
+            let _added = c2.add_account(move owner)?
+            assert c2.restore_session(owner_pub, cid, now)?
+            match c2.session_for(owner_pub, cid) {
+                .Some(_) => {},
+                .None => { assert false },
+            }
+        }
+    }
+}

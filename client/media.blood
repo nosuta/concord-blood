@@ -1,0 +1,80 @@
+// Media upload. Ported from ../concord-go/client/blossom.go
+// (UploadMedia).
+//
+// Blood adaptation: Go's injected Config.Blossom interface
+// becomes the BlossomUpload service below, provided by the
+// frontend layer (the HTTP PUT itself is frontend I/O, like
+// the relay pool's socket shell). The authorization token is
+// signed with the explicit author key.
+namespace concord.client
+
+/// The Blossom upload capability frontends inject (Go:
+/// Config.Blossom). Implementations PUT the blob with the
+/// BUD-11 authorization header and return its descriptor.
+pub service BlossomUpload {
+    fn put(url: str, content_type: str, data: Vec<u8>, authorization: str) -> nostr.nipb0.blossom.BlobDescriptor fails { Error }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+/// Uploads data to a Blossom server and returns its media
+/// pointer (Go: UploadMedia). When encrypt is true the bytes
+/// are AES-256-GCM encrypted and the pointer carries the hex
+/// key/nonce with Hash as the plaintext SHA-256. server may
+/// be empty to use the first configured Blossom server.
+pub fn Client.upload_media(c: Client, account: nostr.PubKey, server: str, content_type: str, data: Vec<u8>, encrypt: bool, author_key: nostr.SecretKey, now: concord.wire.Millis) -> concord.community.MediaPointer needs { nostr.Shim, std.sys.Random, concord.client.BlossomUpload } fails { Error, concord.community.Error, std.os.Errno, std.Malformed } {
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    if data.len() == 0u64 {
+        fail .EmptyMedia
+    }
+    let mut_server = trim_space_str(server.clone())
+    let server: str = if mut_server.len() != 0u64 {
+        mut_server.clone()
+    } else {
+        let picked = "".clone()
+        for candidate in c.config.blossom_servers.clone() {
+            let trimmed = trim_space_str(candidate.clone())
+            if trimmed.len() != 0u64 && picked.len() == 0u64 {
+                picked = trimmed.clone()
+            }
+        }
+        picked
+    }
+    if server.len() == 0u64 {
+        fail .NoBlossomServer
+    }
+    let pointer = concord.community.MediaPointer {
+        url: "".clone(),
+        key: "".clone(),
+        nonce: "".clone(),
+        hash: "".clone(),
+    }
+    let blob: Vec<u8> = if encrypt {
+        let db: [u8] = data.clone()
+        let (ciphertext, key_hex, nonce_hex, hash_hex) = concord.community.encrypt_media(db)?
+        pointer.key = key_hex.clone()
+        pointer.nonce = nonce_hex.clone()
+        pointer.hash = hash_hex.clone()
+        ciphertext
+    } else {
+        pointer.hash = persist_hex32(std.crypto.sha256(data.clone()))
+        data.clone()
+    }
+    let blob_hash = persist_hex32(std.crypto.sha256(blob.clone()))
+    let auth = nostr.nipb0.blossom.authorization_header(author_key, "upload".clone(), [blob_hash.clone()], server.clone(), "Upload Blob".clone(), 0i64, nostr.Timestamp { secs: now.v / 1000i64 })?
+    let desc = concord.client.BlossomUpload.put(nostr.nipb0.blossom.upload_url(server.clone()), content_type.clone(), blob.clone(), auth)?
+    pointer.url = if desc.url.len() != 0u64 {
+        desc.url.clone()
+    } else {
+        "${trim_trailing_slashes(server.clone())}/${blob_hash}".clone()
+    }
+    pointer
+}

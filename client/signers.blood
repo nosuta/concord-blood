@@ -1,0 +1,114 @@
+// External signer accounts. Ported from
+// ../concord-go/client/client.go (AddExternalAccount,
+// accountSigner, ErrExternalSigner).
+//
+// Blood adaptation: nostr-blood's KeySigner is the concrete
+// in-memory signer a frontend constructs host-side (a future
+// NIP-07/NIP-46 host shim hands the engine one by move). The
+// engine uses it for signing only; operations that need the raw
+// secret (rekey/refound sends) fail with ExternalSigner.
+namespace concord.client
+
+/// Registers an external signing identity whose raw secret the
+/// engine never holds beyond the signer (Go:
+/// Client.AddExternalAccount). The signer's public key must
+/// match `pub`.
+pub fn Client.add_external_account(mut c: Client, pub: nostr.PubKey, move signer: nostr.KeySigner) -> nostr.PubKey needs { nostr.Shim } fails { Error } {
+    if pub == nostr.ZeroPK {
+        fail .NoAccount
+    }
+    if signer.public_key() != pub {
+        fail .NoAccount
+    }
+    if c.closed {
+        fail .Closed
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == pub {
+            existing = .Some(i)
+        }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => c.accounts[idx] = AccountRecord { pubkey: pub, secret: .None, signer: .Some(signer) },
+        .None => c.accounts.push(AccountRecord { pubkey: pub, secret: .None, signer: .Some(signer) }),
+    }
+    pub
+}
+
+/// The signer for any registered account (Go:
+/// Client.accountSigner): local accounts synthesize one from
+/// the held secret; external accounts hand back their signer.
+pub fn Client.account_signer(c: Client, pk: nostr.PubKey) -> Option<nostr.KeySigner> {
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == pk {
+            match c.accounts[i].secret {
+                .Some(sk) => {
+                    let b: [u8] = sk.bytes()
+                    match nostr.SecretKey.from_slice(b) {
+                        .Some(copy) => return .Some(nostr.KeySigner.new(move copy)),
+                        .None => return .None,
+                    }
+                }
+                .None => return c.accounts[i].signer.clone(),
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The raw secret for an operation that cannot use an external
+/// signer (Go: accountKey at rekey/refound call sites).
+/// Fails ExternalSigner for external accounts and NoAccount
+/// for unregistered ones.
+pub fn Client.require_local_key(c: Client, pk: nostr.PubKey) -> nostr.SecretKey fails { Error } {
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == pk {
+            match c.account_key(pk) {
+                .Some(sk) => return sk,
+                .None => fail .ExternalSigner,
+            }
+        }
+        i += 1u64
+    }
+    fail .NoAccount
+}
+
+/// Signs an event with a registered account's key or signer,
+/// reporting whether the account was found (Go: signing
+/// through accountSigner at send call sites).
+pub fn Client.sign_event(mut c: Client, pk: nostr.PubKey, mut evt: nostr.Event) -> bool needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == pk {
+            match c.accounts[i].secret {
+                .Some(sk) => {
+                    let b: [u8] = sk.bytes()
+                    match nostr.SecretKey.from_slice(b) {
+                        .Some(copy) => {
+                            evt.sign(copy)?
+                            return true
+                        }
+                        .None => return false,
+                    }
+                }
+                .None => {
+                    match c.accounts[i].signer.clone() {
+                        .Some(signer) => {
+                            signer.sign_event(mut evt)?
+                            return true
+                        }
+                        .None => return false,
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}

@@ -1,0 +1,139 @@
+// Roles v2 activation tests: legacy carry-over + @everyone
+// publication, owner gating, idempotent re-activation, and
+// tenure early-return paths.
+namespace concord.client
+
+priv fn act_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn act_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn act_session(access: concord.community.Access, account: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(account, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+test "activate roles v2 carries roles and publishes everyone" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = act_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let s = act_session(access.clone(), owner_pub, [7u8; 32])?
+            let at = concord.wire.Millis { v: 1000000i64 }
+
+            // Fold one legacy role and one channel genesis.
+            let role_id: [u8; 32] = [0xA1u8; 32]
+            let role_rumor = concord.community.role_rumor(owner_pub, concord.community.Role {
+                role_id: role_id,
+                name: "mods".clone(),
+                position: 1u32,
+                permissions: 0u64,
+                scope_server: true,
+                scope_chan: [0u8; 32],
+                color: 0u32,
+                rank_key: "".clone(),
+                display: false,
+                mentionable: false,
+                deleted: false,
+            }, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+            let _e1 = s.apply_edition_buffered(role_rumor, true)?
+            let chan_rumor = concord.community.channel_rumor(owner_pub, [7u8; 32], 1u64, .None, concord.community.ChannelDefinition {
+                name: "general".clone(),
+                private: false,
+                deleted: false,
+                custom: Map.new(),
+                extra: Map.new(),
+            }, .None, nostr.Timestamp { secs: 1000i64 })?
+            let _e2 = s.apply_edition_buffered(chan_rumor, true)?
+            assert !s.state.roster.roles_v2_active()
+
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.activate_roles_v2(mut pool, [], act_config(), at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some(emitted) => {
+                    let editions = 0u64
+                    for ev in emitted.clone() {
+                        match ev.clone() {
+                            .Edition(_) => editions += 1u64,
+                            _ => {}
+                        }
+                    }
+                    assert editions == 2u64
+                }
+                .None => { assert false },
+            }
+            assert s.state.roster.roles_v2_active()
+
+            // Re-activation is a no-op.
+            let again: Option<Vec<ClientEvent>> = try { .Some(s.activate_roles_v2(mut pool, [], act_config(), at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match again {
+                .Some(events) => assert events.len() == 0u64,
+                .None => { assert false },
+            }
+            pool.close("test")
+        }
+    }
+}
+
+test "activate roles v2 requires the owner" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = act_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let stranger = act_key(3u8)
+            let s = act_session(access.clone(), stranger.public_key(), [7u8; 32])?
+            let signer = nostr.KeySigner.new(move stranger)
+            let pool = nostr.transport.Pool.new()
+            let rejected: bool = try { s.activate_roles_v2(mut pool, [], act_config(), concord.wire.Millis { v: 1000000i64 }, signer.clone(), 100u64)?; false } catch { Error.NotStaff => true, _ => false }
+            assert rejected
+            pool.close("test")
+        }
+    }
+}
+
+test "tenure early returns and role removal" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            assert role_removed([[1u8; 32]], [])
+            assert !role_removed([[1u8; 32]], [[1u8; 32]])
+            assert !role_removed([], [[1u8; 32]])
+
+            let owner = act_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = act_session(access.clone(), owner_pub, [7u8; 32])?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let at = concord.wire.Millis { v: 1000000i64 }
+            let other = act_key(3u8).public_key()
+            // Legacy roster: tenure is a no-op.
+            let events: Option<Vec<ClientEvent>> = try { .Some(s.publish_reduction_tenure(mut pool, [], act_config(), other, at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match events {
+                .Some(ev) => assert ev.len() == 0u64,
+                .None => { assert false },
+            }
+            pool.close("test")
+        }
+    }
+}

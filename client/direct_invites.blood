@@ -1,0 +1,422 @@
+// Direct invites (CORD-05 §6): sent-invite records and the
+// giftwrapped bundle send. Ported from
+// ../concord-go/client/directinvites.go and the
+// SendDirectInvite path in invites.go.
+//
+// Deferred: bearer-link CreateInvite/RevokeInvite/Refresh
+// (the invite-list sync slice), RunDm delivery of received
+// direct invites (the Run driver slice).
+namespace concord.client
+
+/// One direct invite this account sent (Go: SentDirectInvite).
+pub struct SentDirectInvite {
+    pub community: [u8; 32],
+    pub recipient: nostr.PubKey,
+    pub label: str,
+    pub channels: Vec<[u8; 32]>,
+    pub at: concord.wire.Millis,
+}
+
+/// Blob key for the sent-direct-invites record (Go:
+/// sentDirectInvitesKey).
+pub fn sent_direct_invites_key(account: nostr.PubKey) -> str {
+    let k = "concord/sent-direct-invites/".clone()
+    k.push(account.hex())
+    k
+}
+
+priv fn split_object_segments(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = json
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 123u8 {
+            let start = i
+            let depth = 0i64
+            while i < b.len() {
+                if b[i] == 34u8 {
+                    let (_s, after) = parse_json_string(b, i)
+                    i = after
+                    continue
+                }
+                if b[i] == 123u8 {
+                    depth += 1i64
+                } else if b[i] == 125u8 {
+                    depth -= 1i64
+                    i += 1u64
+                    if depth == 0i64 {
+                        break
+                    }
+                    continue
+                }
+                i += 1u64
+            }
+            out.push(json[start..i].clone())
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn object_channels(segment: str) -> Vec<str> {
+    let b: [u8] = segment
+    let needle: [u8] = "\"channels\""
+    let mut_at: Option<u64> = .None
+    let i = 0u64
+    while i + needle.len() <= b.len() && mut_at is .None {
+        let hit = true
+        let j = 0u64
+        while j < needle.len() {
+            if b[i + j] != needle[j] {
+                hit = false
+            }
+            j += 1u64
+        }
+        if hit {
+            mut_at = .Some(i)
+        }
+        i += 1u64
+    }
+    match mut_at {
+        .Some(at) => {
+            let k = at + needle.len()
+            while k < b.len() && b[k] != 91u8 {
+                k += 1u64
+            }
+            if k >= b.len() {
+                return []
+            }
+            let start = k
+            let in_str = false
+            while k < b.len() {
+                if b[k] == 34u8 {
+                    in_str = !in_str
+                } else if b[k] == 92u8 && in_str && k + 1u64 < b.len() {
+                    k += 1u64
+                } else if b[k] == 93u8 && !in_str {
+                    break
+                }
+                k += 1u64
+            }
+            parse_string_array(segment[start..k + 1u64].clone())
+        }
+        .None => [],
+    }
+}
+
+priv fn encode_sent_invites(records: Vec<SentDirectInvite>) -> Vec<u8> {
+    let json = "[".clone()
+    let first = true
+    for r in records.clone() {
+        if !first {
+            json.push(",".clone())
+        }
+        first = false
+        json.push("{\"community\":\"${persist_hex32(r.community)}\",\"recipient\":\"${r.recipient.hex()}\"".clone())
+        if r.label.len() != 0u64 {
+            json.push(",\"label\":\"${json_escape(r.label.clone())}\"".clone())
+        }
+        if r.channels.len() != 0u64 {
+            json.push(",\"channels\":[".clone())
+            let cfirst = true
+            for ch in r.channels.clone() {
+                if !cfirst {
+                    json.push(",".clone())
+                }
+                cfirst = false
+                json.push("\"${persist_hex32(ch)}\"".clone())
+            }
+            json.push("]".clone())
+        }
+        json.push(",\"at\":${r.at.v}}".clone())
+    }
+    json.push("]".clone())
+    str_to_bytes(json)
+}
+
+priv fn decode_sent_invites(data: Vec<u8>) -> Vec<SentDirectInvite> {
+    let out: Vec<SentDirectInvite> = []
+    for segment in split_object_segments(bytes_to_str(data)) {
+        let fields = parse_flat_object(segment.clone())
+        let community_opt = parse_hex32(jstr(fields.clone(), "community".clone()))
+        let recipient_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(jstr(fields.clone(), "recipient".clone()))?) } catch {
+            _ => .None
+        }
+        match community_opt {
+            .Some(community) => {
+                match recipient_opt {
+                    .Some(recipient) => {
+                        let channels: Vec<[u8; 32]> = []
+                        for h in object_channels(segment.clone()) {
+                            match parse_hex32(h.clone()) {
+                                .Some(id) => channels.push(id),
+                                .None => {}
+                            }
+                        }
+                        out.push(SentDirectInvite {
+                            community: community,
+                            recipient: recipient,
+                            label: jstr(fields.clone(), "label".clone()),
+                            channels: channels,
+                            at: concord.wire.Millis { v: jnum(fields.clone(), "at".clone()) },
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The direct invites this account sent, newest first, one
+/// row per (community, recipient) (Go: SentDirectInvites).
+pub fn Client.sent_direct_invites(c: Client, account: nostr.PubKey) -> Vec<SentDirectInvite> needs { concord.store.Store } fails { concord.store.Error } {
+    let raw: Option<Vec<u8>> = concord.store.Store.blob(sent_direct_invites_key(account))?
+    let records: Vec<SentDirectInvite> = match raw {
+        .Some(bytes) => decode_sent_invites(bytes),
+        .None => [],
+    }
+    sort_sent_invites(records)
+}
+
+priv fn sort_sent_invites(items_in: Vec<SentDirectInvite>) -> Vec<SentDirectInvite> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && sent_invite_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn sent_invite_before(a: SentDirectInvite, b: SentDirectInvite) -> bool {
+    if a.at.v != b.at.v {
+        return a.at.v > b.at.v
+    }
+    a.recipient.hex() < b.recipient.hex()
+}
+
+priv fn record_sent_direct_invite(account: nostr.PubKey, sent: SentDirectInvite) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let existing: Vec<SentDirectInvite> = {
+        let raw: Option<Vec<u8>> = concord.store.Store.blob(sent_direct_invites_key(account))?
+        match raw {
+            .Some(bytes) => decode_sent_invites(bytes),
+            .None => [],
+        }
+    }
+    let updated = false
+    let i = 0u64
+    while i < existing.len() {
+        if existing[i].community == sent.community && existing[i].recipient == sent.recipient {
+            existing[i] = sent.clone()
+            updated = true
+        }
+        i += 1u64
+    }
+    if !updated {
+        existing.push(sent.clone())
+    }
+    concord.store.Store.put_blob(sent_direct_invites_key(account), encode_sent_invites(existing))?
+}
+
+// ---- bundle construction and direct send ----
+
+/// Tunes a created invite (Go: InviteOptions).
+pub struct InviteOptions {
+    pub label: str,
+    pub expires_at: i64,
+    pub channels: Vec<[u8; 32]>,
+    pub relay_hints: Vec<str>,
+}
+
+/// An empty InviteOptions (Go: InviteOptions{}).
+pub fn default_invite_options() -> InviteOptions {
+    InviteOptions {
+        label: "".clone(),
+        expires_at: 0i64,
+        channels: [],
+        relay_hints: [],
+    }
+}
+
+/// Builds the invite bundle for this session (Go:
+/// inviteBundle): identity/roots, metadata portrait, creator,
+/// and the selected held private channels with their keys.
+pub fn Session.invite_bundle(s: Session, opts: InviteOptions) -> concord.invite.Bundle fails { Error } {
+    let (name, description, icon, banner): (str, str, Option<concord.community.MediaPointer>, Option<concord.community.MediaPointer>) = match s.state.meta.clone() {
+        .Some(m) => (m.name.clone(), m.description.clone(), m.icon.clone(), m.banner.clone()),
+        .None => ("".clone(), "".clone(), .None, .None),
+    }
+    let channels: Vec<concord.invite.Channel> = []
+    let seen: Vec<[u8; 32]> = []
+    for id in opts.channels.clone() {
+        let dup = false
+        for prior in seen.clone() {
+            if prior == id {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(id)
+        let held: Option<concord.community.Channel> = match find_known_channel(s.clone(), id) {
+            .Some(ch) => {
+                if ch.private {
+                    match ch.key.clone() {
+                        .Some(_) => .Some(ch),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        match held {
+            .Some(ch) => {
+                let key_bytes: [u8; 32] = match ch.key.clone() {
+                    .Some(k) => k,
+                    .None => [0u8; 32],
+                }
+                channels.push(concord.invite.Channel {
+                    id: ch.id,
+                    key: key_bytes,
+                    epoch: ch.epoch,
+                    name: s.channel_name(ch.id),
+                })
+            }
+            .None => fail .UnknownChannel,
+        }
+    }
+    concord.invite.Bundle {
+        community_id: s.access.identity.id,
+        owner: s.access.identity.owner,
+        owner_salt: s.access.identity.owner_salt,
+        community_root: s.access.community_root,
+        root_epoch: s.access.root_epoch,
+        control_pk: if s.access.legacy { .None } else { .Some(s.access.control_pk) },
+        channels: channels,
+        relays: s.relays.clone(),
+        name: name,
+        icon: icon,
+        banner: banner,
+        description: description,
+        expires_at: opts.expires_at,
+        creator: .Some(s.account),
+        label: opts.label.clone(),
+        hints: [],
+    }
+}
+
+priv fn relay_list_from(mut pool: nostr.transport.Pool, relays: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> (Vec<str>, Vec<str>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([nostr.KindRelayListMetadata])
+    filter.authors = .Some([account])
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let newest: Option<nostr.Event> = .None
+    for evt in events.clone() {
+        if evt.kind != nostr.KindRelayListMetadata || evt.pubkey != account {
+            continue
+        }
+        if !evt.verify_id_and_signature() {
+            continue
+        }
+        let newer: bool = match newest.clone() {
+            .Some(cur) => evt.created_at.secs > cur.created_at.secs,
+            .None => true,
+        }
+        if newer {
+            newest = .Some(evt.clone())
+        }
+    }
+    match newest {
+        .Some(evt) => {
+            let (read, write) = nostr.nip65.parse_relay_list(evt)
+            (merge_relays([read]), merge_relays([write]))
+        }
+        .None => ([], []),
+    }
+}
+
+/// Resolves direct-invite delivery relays: the recipient's
+/// kind-10050 DM relays, then their NIP-65 read relays, with
+/// the sender's community relays as fallback (Go:
+/// directInviteRelays). Hints widen discovery only.
+pub fn Client.direct_invite_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, recipient: nostr.PubKey, hints: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> (Vec<str>, Vec<str>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let communities = session_relays_of(c.clone(), account)
+    let via = merge_relays([c.config.relays.clone(), c.config.read_relays.clone(), c.config.dm_relays.clone(), communities.clone(), metadata_relays(hints.clone())])
+    let dm_list = dm_relay_list_from(mut pool, via.clone(), recipient, config.clone(), timeout_ms)
+    if dm_list.len() != 0u64 {
+        return (dm_list, communities)
+    }
+    let (read, _write) = relay_list_from(mut pool, via, recipient, config.clone(), timeout_ms)
+    if read.len() != 0u64 {
+        return (read, communities)
+    }
+    (communities, [])
+}
+
+/// Giftwraps the community's bundle straight to recipient as
+/// a CORD-05 §6 Direct Invite and records the send (Go:
+/// SendDirectInvite). Delivery prefers the recipient's DM
+/// relays, then NIP-65 read relays, then community relays.
+/// Returns any emitted events (a store bookkeeping failure
+/// surfaces as an ErrorEvent, never failing the send).
+pub fn Client.send_direct_invite(mut c: Client, mut s: Session, mut pool: nostr.transport.Pool, config: http.WsDialConfig, recipient: nostr.PubKey, opts: InviteOptions, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let emitted: Vec<ClientEvent> = []
+    if recipient == nostr.ZeroPK || recipient == s.account {
+        fail .BadBundle
+    }
+    if s.state.bans.banned(recipient) {
+        fail .JoinRequestBanned
+    }
+    if !c.has_account(s.account) {
+        fail .NoAccount
+    }
+    let bundle = s.invite_bundle(opts.clone())?
+    let created_at = if at.v > 0i64 {
+        nostr.Timestamp { secs: at.v / 1000i64 }
+    } else {
+        nostr.Timestamp { secs: 0i64 }
+    }
+    let wrap = concord.invite.direct_invite_signer(bundle.clone(), signer, recipient, created_at)?
+    let (primary, fallback) = c.direct_invite_relays(mut pool, s.account, recipient, opts.relay_hints.clone(), config.clone(), timeout_ms)
+    if primary.len() == 0u64 {
+        fail .PeerNoDmRelays
+    }
+    let accepted = publish_to_relays(mut pool, primary.clone(), wrap.clone(), timeout_ms, config.clone())
+    if !accepted {
+        if fallback.len() == 0u64 {
+            fail .PublishFailed
+        }
+        if !publish_to_relays(mut pool, fallback.clone(), wrap.clone(), timeout_ms, config.clone()) {
+            fail .PublishFailed
+        }
+    }
+    let sent = SentDirectInvite {
+        community: s.community_id,
+        recipient: recipient,
+        label: opts.label.clone(),
+        channels: opts.channels.clone(),
+        at: at,
+    }
+    let recorded: bool = try { record_sent_direct_invite(s.account, sent)?; true } catch {
+        _ => false
+    }
+    if !recorded {
+        emitted.push(error_event(s.community_id, "sent-invites".clone(), "record sent direct invite failed".clone()))
+    }
+    emitted
+}

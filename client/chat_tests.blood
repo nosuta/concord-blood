@@ -1,0 +1,182 @@
+// Chat fold tests: message emission with tag extraction,
+// backfill suppression with latest caching, the future-dated
+// hold/release path, and timer-notice permission gating.
+namespace concord.client
+
+priv fn chat_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn chat_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn chat_opened(rumor: nostr.Event) -> concord.stream.Opened {
+    concord.stream.Opened { wrap: rumor.clone(), seal: rumor.clone(), rumor: rumor.clone() }
+}
+
+priv fn chat_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let tags = extra_tags.clone()
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+test "chat message emits with tag extraction and dedupes" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = chat_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let author = chat_key(3u8)
+        let author_pub = author.public_key()
+        let quote_target: [u8; 32] = [0xABu8; 32]
+
+        let rumor = chat_rumor(author, nostr.KindSimpleGroupChatMessage, "hello".clone(), 1000i64, [
+            nostr.Tag { items: ["expiration".clone(), "2000".clone()] },
+            nostr.Tag { items: ["q".clone(), chat_hex32(quote_target), "".clone(), author_pub.hex()] },
+            nostr.Tag { items: ["subject".clone(), "Hello".clone()] },
+            nostr.Tag { items: ["emoji".clone(), "wave".clone(), "https://example.com/wave.png".clone()] },
+            nostr.Tag { items: ["emoji".clone(), "wave".clone(), "https://example.com/other.png".clone()] },
+            nostr.Tag { items: ["emoji".clone(), "bad code".clone(), "https://example.com/x.png".clone()] },
+            nostr.Tag { items: ["emoji".clone(), "evil".clone(), "ftp://example.com/x.png".clone()] },
+            nostr.Tag { items: ["imeta".clone(), "url https://example.com/a.bin".clone(), "m application/octet-stream".clone(), "size 42".clone(), "fallback https://example.com/b.bin".clone()] },
+        ])
+        let emitted = s.apply_opened(concord.community.PlaneChat, cid, chat_opened(rumor.clone()), concord.wire.Millis { v: 1000000i64 })?
+        // Membership (author newly present) then the Message.
+        assert emitted.len() == 2u64
+        match emitted[1u64].clone() {
+            .Message(m) => {
+                assert m.channel == cid
+                assert m.author == author_pub
+                assert m.content == "hello"
+                assert m.subject == "Hello"
+                assert m.expires_at.secs == 2000i64
+                assert m.quote_id.hex() == chat_hex32(quote_target)
+                assert m.quote_author == author_pub
+                assert m.emojis.len() == 1u64
+                assert m.emojis[0u64].shortcode == "wave"
+                assert m.media.len() == 1u64
+                assert m.media[0u64].url == "https://example.com/a.bin"
+                assert m.media[0u64].size == 42u64
+                assert m.media[0u64].fallbacks.len() == 1u64
+                assert !m.mentions_everyone
+            }
+            _ => { assert false },
+        }
+        match s.latest_message(cid) {
+            .Some(l) => {
+                assert l.at.v == 1000000i64
+                assert l.expires_at.secs == 2000i64
+            }
+            .None => { assert false },
+        }
+        // The same wrap again folds nothing and emits nothing.
+        let again = s.apply_opened(concord.community.PlaneChat, cid, chat_opened(rumor), concord.wire.Millis { v: 1000000i64 })?
+        assert again.len() == 0u64
+    }
+}
+
+test "chat backfill suppresses emission but notes latest" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = chat_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let author = chat_key(3u8)
+        // 100s predates the live window (1000s - 600s slack).
+        let rumor = chat_rumor(author, nostr.KindSimpleGroupChatMessage, "old".clone(), 100i64, [])
+        let emitted = s.apply_opened(concord.community.PlaneChat, cid, chat_opened(rumor), concord.wire.Millis { v: 1000000i64 })?
+        assert emitted.len() == 0u64
+        match s.latest_message(cid) {
+            .Some(l) => assert l.at.v == 100000i64,
+            .None => { assert false },
+        }
+    }
+}
+
+test "chat future hold releases at due time" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = chat_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let author = chat_key(3u8)
+        let author_pub = author.public_key()
+
+        // 6s ahead of now: held, nothing emitted yet.
+        let future = chat_rumor(author, nostr.KindSimpleGroupChatMessage, "soon".clone(), 1006i64, [])
+        let held_emitted = s.apply_chat(cid, future.clone(), author_pub, concord.wire.Millis { v: 1000000i64 })
+        assert held_emitted.len() == 0u64
+        assert s.held.len() == 1u64
+        // Not yet due.
+        let early = s.release_due_holds(concord.wire.Millis { v: 1000000i64 })
+        assert early.len() == 0u64
+        assert s.held.len() == 1u64
+        // Due: Membership + Message land.
+        let released = s.release_due_holds(concord.wire.Millis { v: 1006000i64 })
+        assert s.held.len() == 0u64
+        assert released.len() == 2u64
+        match released[1u64].clone() {
+            .Message(m) => assert m.content == "soon",
+            _ => { assert false },
+        }
+
+        // Over an hour ahead: left on the relay, never held.
+        let far = chat_rumor(author, nostr.KindSimpleGroupChatMessage, "far".clone(), 4601i64, [])
+        let far_emitted = s.apply_chat(cid, far, author_pub, concord.wire.Millis { v: 1000000i64 })
+        assert far_emitted.len() == 0u64
+        assert s.held.len() == 0u64
+    }
+}
+
+test "chat timer notice requires manage-metadata permission" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = chat_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        let now = concord.wire.Millis { v: 1000000i64 }
+
+        let owner_notice = concord.community.timer_notice_rumor(owner_pub, cid, 0u64, 60u64, now)?
+        let owner_emitted = s.apply_chat(cid, owner_notice, owner_pub, now)
+        let owner_timers = 0u64
+        for ev in owner_emitted.clone() {
+            match ev.clone() {
+                .Timer(t) => {
+                    assert t.timer_seconds == 60u64
+                    assert t.channel == cid
+                    owner_timers += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert owner_timers == 1u64
+
+        let member = chat_key(3u8)
+        let member_pub = member.public_key()
+        let member_notice = concord.community.timer_notice_rumor(member_pub, cid, 0u64, 30u64, now)?
+        let member_emitted = s.apply_chat(cid, member_notice, member_pub, now)
+        let member_timers = 0u64
+        for ev in member_emitted.clone() {
+            match ev.clone() {
+                .Timer(_) => member_timers += 1u64,
+                _ => {}
+            }
+        }
+        assert member_timers == 0u64
+    }
+}

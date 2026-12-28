@@ -237,12 +237,68 @@ are this repo's gate (see AGENTS.md).
       Config normalization, local keyring, session registration and
       lookup), as did the event bus (`client/events.blood`: the closed
       ClientEvent payload set and the value Bus with poll/drop/close
-      semantics, wired into Client). Remaining: store
-      persistence/warm-open caches, Run loops, external signers,
-      Session event emission, and chat-plane fold.
+      semantics, wired into Client). Session Control/Guestbook
+      emission landed too (the apply paths return their
+      ClientEvents to the caller). Chat fold core landed too
+      (`client/chat.blood`: future-hold/release, latest cache,
+      observe/dedupe ingest, timer notices, MessageEvent with
+      quote/subject/emoji/media/mention extraction).
+      Presence/typing/directive folds landed
+      (`client/ephemeral_chat.blood`), as did reactions and
+      kind-5 deletes (`client/reactions.blood`) and the thread
+      fold (`client/threads.blood`). Chat send core landed
+      (`client/send.blood`: buildChatRumor binding tags, timer
+      expiration, seal+publish+local fold), as did send options
+      (quote/subject/imeta/emoji-content builders, role-mention
+      cap), as did invite links (`client/invite_links.blood`:
+      local list plain/sealed, remember/forget/retire, registry
+      updates, CreateInvite, RevokeInvite), pins
+      (`client/pins_admin.blood`), media upload
+      (`client/media.blood`: BlossomUpload service injection,
+      encrypted/plain pointers) and direct invites
+      (`client/direct_invites.blood`: sent records, invite bundle
+      construction, relay resolution, giftwrapped send).
+      Chat send
+      variants landed (thread replies with NIP-22 comment tags,
+      ephemeral presence/typing/directive sends, reactions,
+      retractions, authorized deletes), as did community
+      creation and bundle join (`client/create_join.blood`), as did
+      manage slice A (`client/manage.blood`: control publish,
+      metadata+timer notices, guestbook moderation, banlist,
+      roles/grants), as did manage slice B1
+      (`client/manage_channels.blood`: plain channels,
+      categories, overwrites, syncs), as did sealed channels
+      (`client/manage_sealed.blood`: sealed content, v2 genesis
+      rotation delivery, public-to-private conversion, sealed
+      updates), as did Roles v2 activation
+      (`client/activate.blood`: legacy carry-over, @everyone
+      publication, reduction tenures wired into Grant). Leave tombstones landed
+      (`client/leave.blood`: local records, open gate, join
+      clear, LeaveCommunity/ForgetAccount local halves).
+      Remaining: the Run loop driver (frontend task), key
+      backfills, held-post rejudgement, and chatPast scopes. Run core landed (`client/run.blood`: plane scopes, subscribe/
+      poll/persist/apply pump, publish helper; differential
+      sync, cursors, and key backfills ride later). External
+      signers landed (`client/signers.blood`: KeySigner accounts,
+      raw-key gating via ExternalSigner, sign_event). Persistence
+      codecs landed (`client/persistence.blood`:
+      access/channel/relay/name/order blob formats plus the
+      session index), as did warm-open Restore
+      (`client/warmopen.blood`: refs walk with skip rules,
+      hint/prior-root patching, ReadyEvent; chatPast scopes and
+      the leave tombstone ride later slices).
+      History core landed (`client/history.blood`:
+      store-backed History/HistoryBefore/MessageByID/
+      LatestMessageAt with expiration and delete filtering;
+      widening windows and retained epoch scopes ride later).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
-      are the spec, prioritized by wire-visible behavior.
+      are the spec, prioritized by wire-visible behavior. Landed so
+      far: chat send family, manage (plain+sealed channels,
+      categories, overwrites, syncs, metadata, moderation, roles,
+      grants, banlist, pins), Roles v2 activation, DM core
+      (`client/dm.blood`: records store, conversations/messages,
+      read markers, mute/block, send with relay resolution).
 
 ## Phase 6 — Frontends (dissolved, decided 2026-12-28)
 

@@ -9,7 +9,7 @@ priv fn reg_key(first: u8) -> nostr.SecretKey {
 }
 
 test "client config defaults and blob key validation" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let c = new_client(default_config())?
         assert c.chat_kind() == DefaultChatKind
         assert c.config().bus_buffer == 64u64
@@ -33,7 +33,7 @@ test "client config defaults and blob key validation" {
 }
 
 test "client keyring accounts" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = reg_key(1u8)
         let owner_pub = owner.public_key()
         let c = new_client(default_config())?
@@ -64,7 +64,7 @@ test "client keyring accounts" {
 }
 
 test "client registry sessions" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = reg_key(1u8)
         let owner_pub = owner.public_key()
         let other_pub = reg_key(9u8).public_key()

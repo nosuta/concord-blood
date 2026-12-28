@@ -1,0 +1,196 @@
+// Chat send tests: rumor binding tags, seal/open round-trip
+// with the channel read key, timer expiration, publish
+// failure with no relays, and an env-gated live send.
+namespace concord.client
+
+priv fn snd_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn snd_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn snd_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn snd_session(access: concord.community.Access, owner_pub: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+test "build chat rumor binds channel epoch and ms" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = snd_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = snd_session(access.clone(), owner_pub, cid)?
+        let at = concord.wire.Millis { v: 1000000i64 }
+        let (set, rumor) = s.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "hello".clone(), at, nostr.Timestamp { secs: 0i64 }, [])?
+        assert rumor.kind == nostr.KindSimpleGroupChatMessage
+        assert rumor.pubkey == owner_pub
+        assert rumor.content == "hello"
+        assert rumor.created_at.secs == 1000i64
+        // channel / epoch / ms binding tags lead the tag list.
+        assert rumor.tags.items.len() == 3u64
+        assert rumor.tags.items[0u64].items[0u64] == "channel"
+        assert rumor.tags.items[0u64].items[1u64] == snd_hex32(cid)
+        assert rumor.tags.items[1u64].items[0u64] == "epoch"
+        assert rumor.tags.items[1u64].items[1u64] == "0"
+        assert rumor.tags.items[2u64].items[0u64] == "ms"
+
+        // Seal with the write set, open with the read view.
+        let signer = nostr.KeySigner.new(move owner)
+        let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+        let wrap = concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+        assert wrap.kind == nostr.KindGiftWrap
+        let read_keys = concord.community.chat_keys(access.clone(), concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+        let opened = concord.stream.open_event(wrap, read_keys.read_view(), concord.stream.Counters.new())?
+        assert opened.rumor.id == rumor.id
+        assert opened.rumor.content == "hello"
+
+        // Unknown channel refuses.
+        let rejected: bool = try { s.build_chat_rumor([9u8; 32], nostr.KindSimpleGroupChatMessage, "x".clone(), at, nostr.Timestamp { secs: 0i64 }, [])?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "send message with no relays fails publish" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let owner = snd_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = snd_session(access.clone(), owner_pub, cid)?
+        let signer = nostr.KeySigner.new(move owner)
+        let pool = nostr.transport.Pool.new()
+        let outcome: Option<(nostr.Event, nostr.Event, Vec<ClientEvent>)> = try { .Some(s.send_message_rumor(mut pool, [], snd_config(), cid, "hello".clone(), concord.wire.Millis { v: 1000000i64 }, signer, 100u64)?) } catch {
+            _ => .None
+        }
+        match outcome {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        pool.close("test")
+    }
+}
+
+test "live send opt-in" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let url = std.sys.Env.var("NOSTR_BLOOD_LOCAL_RELAY") ?? ""
+        if url == "" {
+            return
+        }
+        let owner = snd_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = snd_session(access.clone(), owner_pub, cid)?
+        let signer = nostr.KeySigner.new(move owner)
+        let pool = nostr.transport.Pool.new()
+        let outcome: Option<(nostr.Event, nostr.Event, Vec<ClientEvent>)> = try { .Some(s.send_message_rumor(mut pool, [url], snd_config(), cid, "live hello".clone(), concord.wire.Millis { v: 1000000i64 }, signer, 7000u64)?) } catch {
+            _ => .None
+        }
+        match outcome {
+            .Some((wrap, rumor, emitted)) => {
+                assert wrap.kind == nostr.KindGiftWrap
+                assert rumor.content == "live hello"
+                let messages = 0u64
+                for ev in emitted.clone() {
+                    match ev.clone() {
+                        .Message(_) => messages += 1u64,
+                        _ => {}
+                    }
+                }
+                assert messages == 1u64
+            }
+            .None => { assert false },
+        }
+        pool.close("test")
+    }
+}
+
+test "send option tag builders" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = snd_key(1u8)
+        let owner_pub = owner.public_key()
+        let target: [u8; 32] = [0xABu8; 32]
+        let qtag = quote_tag(QuoteRef { id: nostr.ID.from_slice(target) ?? nostr.ID.zero(), author: owner_pub })
+        assert qtag.items.len() == 4u64
+        assert qtag.items[0u64] == "q"
+        assert qtag.items[1u64] == snd_hex32(target)
+        assert qtag.items[2u64] == ""
+        assert qtag.items[3u64] == owner_pub.hex()
+
+        let stag = subject_tag("Hello".clone())?
+        assert stag.items[0u64] == "subject"
+        assert stag.items[1u64] == "Hello"
+        let long_subject = "x".repeat(257u64)
+        let rejected: bool = try { subject_tag(long_subject)?; false } catch { Error.SubjectTooLong => true, _ => ? }
+        assert rejected
+
+        let media = imeta_tags_of([MediaAttachment {
+            url: "https://example.com/a.bin".clone(),
+            mime: "image/png".clone(),
+            name: "".clone(),
+            size: 42u64,
+            dim: "".clone(),
+            blurhash: "".clone(),
+            algorithm: "".clone(),
+            key: "".clone(),
+            nonce: "".clone(),
+            hash: "".clone(),
+            fallbacks: ["https://example.com/b.bin".clone()],
+        }])
+        assert media.len() == 1u64
+        assert media[0u64].items.len() == 5u64
+        assert media[0u64].items[1u64] == "url https://example.com/a.bin"
+        assert media[0u64].items[2u64] == "m image/png"
+        assert media[0u64].items[3u64] == "size 42"
+        assert media[0u64].items[4u64] == "fallback https://example.com/b.bin"
+
+        // Only emojis the content uses are tagged, once.
+        let emojis: Vec<CustomEmoji> = [
+            CustomEmoji { shortcode: "wave".clone(), url: "https://example.com/wave.png".clone() },
+            CustomEmoji { shortcode: "wave".clone(), url: "https://example.com/other.png".clone() },
+            CustomEmoji { shortcode: "unused".clone(), url: "https://example.com/u.png".clone() },
+            CustomEmoji { shortcode: "bad".clone(), url: "ftp://example.com/b.png".clone() },
+        ]
+        let etags = emoji_tags_for_content("say :wave: and :bad:".clone(), emojis)
+        assert etags.len() == 1u64
+        assert etags[0u64].items[1u64] == "wave"
+    }
+}
+
+test "send with options validates subject before publish" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let owner = snd_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = snd_session(access.clone(), owner_pub, cid)?
+        let signer = nostr.KeySigner.new(move owner)
+        let pool = nostr.transport.Pool.new()
+        let mut_opts = default_send_options()
+        mut_opts.subject = "x".repeat(300u64)
+        let outcome: Option<(nostr.Event, nostr.Event, Vec<ClientEvent>)> = try { .Some(s.send_message_with_options(mut pool, [], snd_config(), cid, "hi".clone(), concord.wire.Millis { v: 1000000i64 }, signer, 100u64, mut_opts)?) } catch {
+            _ => .None
+        }
+        match outcome {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        pool.close("test")
+    }
+}

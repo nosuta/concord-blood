@@ -1,0 +1,165 @@
+// Differential sync and the Run pump step. Ported from
+// ../concord-go/client/session.go (Sync, SyncChannel, Run's
+// pump loop).
+//
+// Blood adaptation: the long-running Run loop itself is a
+// frontend scoped task repeatedly calling run_once (subscribe
+// if needed, poll once, release due holds); sync is one
+// fetch+store+fold pass per scope with the store cursor as
+// the since bound. The store Syncer paging (short-page stops,
+// widening windows) and expired/trim maintenance ride later
+// slices.
+namespace concord.client
+
+/// The outcome of one sync pass (Go: SyncResult).
+pub struct SyncResult {
+    pub stored: u64,
+    pub cursor: nostr.Timestamp,
+}
+
+priv fn fold_scope_wraps(mut s: Session, scope: PlaneScope, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
+    let nested: Vec<Vec<concord.store.OpenedEvent>> = try { concord.store.Store.query_scopes([concord.store.ScopeQuery { scope: store_scope, query: concord.store.Query.new() }])? } catch {
+        _ => []
+    }
+    let rows: Vec<concord.store.OpenedEvent> = if nested.len() == 0u64 {
+        []
+    } else {
+        nested[0u64].clone()
+    }
+    let counters = concord.stream.Counters.new()
+    for row in rows.clone() {
+        let opened_opt: Option<concord.stream.Opened> = if row.has_rumor {
+            .Some(concord.stream.Opened { wrap: row.event.clone(), seal: row.event.clone(), rumor: row.rumor.clone() })
+        } else {
+            try_open_scope(scope.clone(), row.event.clone(), counters)
+        }
+        match opened_opt {
+            .Some(opened) => {
+                let folded: Vec<ClientEvent> = try { s.apply_opened(scope.plane, scope.channel_id, opened.clone(), now)? } catch {
+                    _ => [error_event(s.community_id, "sync-fold".clone(), "fold stored wrap failed".clone())]
+                }
+                for ev in folded.clone() {
+                    emitted.push(ev.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    emitted
+}
+
+priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, scopes: Vec<PlaneScope>, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let total_stored = 0u64
+    let max_cursor = nostr.Timestamp { secs: 0i64 }
+    for scope in scopes.clone() {
+        let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
+        let cursor: nostr.Timestamp = try { concord.store.Store.cursor(store_scope.clone())? } catch {
+            _ => nostr.Timestamp { secs: 0i64 }
+        }
+        let filter = wrap_filter(scope.address, cursor)
+        let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+            _ => []
+        }
+        let events: Vec<concord.store.Event> = []
+        let newest = cursor
+        for w in wraps.clone() {
+            if w.pubkey == scope.address {
+                events.push(concord.store.Event { scope: store_scope.clone(), event: w.clone() })
+                if w.created_at.secs > newest.secs {
+                    newest = w.created_at
+                }
+            }
+        }
+        if events.len() != 0u64 {
+            let stored: u64 = try { concord.store.Store.put_new(events)? } catch {
+                _ => 0u64
+            }
+            total_stored += stored
+        }
+        if newest.secs > cursor.secs {
+            let advanced: bool = try { concord.store.Store.set_cursor(store_scope.clone(), newest)?; true } catch {
+                _ => false
+            }
+            if !advanced {
+                emitted.push(error_event(s.community_id, "sync".clone(), "advance cursor failed".clone()))
+            }
+        }
+        if newest.secs > max_cursor.secs {
+            max_cursor = newest
+        }
+        // Fold everything stored for this plane (idempotent:
+        // already-folded wraps are skipped by apply_opened).
+        let folded = fold_scope_wraps(mut s, scope.clone(), now)
+        for ev in folded.clone() {
+            emitted.push(ev.clone())
+        }
+    }
+    s.adopt_public_channels()
+    let sync_event = ClientEvent.Sync(SyncEvent {
+        community: s.community_id,
+        channel: [0u8; 32],
+        stored: total_stored,
+        cursor: max_cursor,
+    })
+    emitted.push(sync_event)
+    (SyncResult { stored: total_stored, cursor: max_cursor }, emitted)
+}
+
+/// One differential sync pass over every plane (Go: Sync).
+pub fn Session.sync(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let scopes = s.scopes()?
+    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now)
+}
+
+/// A sync pass over the state planes only, skipping chat
+/// (Go: SyncState).
+pub fn Session.sync_state(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let all = s.scopes()?
+    let scopes: Vec<PlaneScope> = []
+    for sc in all.clone() {
+        if sc.plane != concord.community.PlaneChat {
+            scopes.push(sc.clone())
+        }
+    }
+    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now)
+}
+
+/// One differential sync for a single channel's chat plane
+/// (Go: SyncChannel).
+pub fn Session.sync_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let primary: PlaneScope = match session_chat_scope(s.clone(), channel_id) {
+        .Some(sc) => sc,
+        .None => fail .UnknownChannel,
+    }
+    let scopes: Vec<PlaneScope> = [primary.clone()]
+    for w in writer_scopes(s.clone(), channel_id, primary) {
+        scopes.push(w.clone())
+    }
+    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now)
+}
+
+/// One Run pump step: subscribe if not yet subscribed, poll
+/// every live subscription once, then release held messages
+/// whose time has arrived (Go: Run's loop body). Frontends
+/// drive this from a scoped task.
+pub fn Session.run_once(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    if s.subscriptions.len() == 0u64 {
+        let subscribed: Vec<i64> = try { s.run_subscribe(mut pool, relays.clone(), config.clone())? } catch {
+            _ => []
+        }
+        let _ = subscribed
+    }
+    let polled = s.run_poll(mut pool, timeout_ms, now)
+    for ev in polled.clone() {
+        emitted.push(ev.clone())
+    }
+    let released = s.release_due_holds(now)
+    for ev in released.clone() {
+        emitted.push(ev.clone())
+    }
+    emitted
+}

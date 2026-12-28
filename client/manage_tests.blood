@@ -1,0 +1,202 @@
+// Manage slice A tests: staff gating and vac citation,
+// metadata publish (best-effort) with timer-notice surfacing,
+// and offline publish failures for kick/banlist/role/grant.
+namespace concord.client
+
+priv fn mg_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn mg_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn mg_session(access: concord.community.Access, account: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(account, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn mg_meta(name: str) -> concord.community.Metadata {
+    concord.community.Metadata {
+        name: name.clone(),
+        description: "".clone(),
+        relays: [],
+        icon: .None,
+        banner: .None,
+        message_expiration: 0u64,
+        custom: Map.new(),
+    }
+}
+
+test "staff gating and grant vac citation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = mg_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid = access.identity.id
+        let stranger = mg_key(3u8)
+        let stranger_pub = stranger.public_key()
+
+        let s_owner = mg_session(access.clone(), owner_pub, cid)?
+        let owner_ok: bool = try { let v = s_owner.require_staff()?; v is .None } catch {
+            _ => false
+        }
+        assert owner_ok
+        let s_stranger = mg_session(access.clone(), stranger_pub, cid)?
+        let rejected: bool = try { s_stranger.require_staff()?; false } catch { Error.NotStaff => true, _ => false }
+        assert rejected
+
+        // Fold an owner grant for the stranger into their
+        // session: their vac now cites that grant edition.
+        let role_id: [u8; 32] = [0xA1u8; 32]
+        let role_applied: bool = try {
+            let rr = concord.community.role_rumor(owner_pub, concord.community.Role {
+                role_id: role_id,
+                name: "mods".clone(),
+                position: 1u32,
+                permissions: 0u64,
+                scope_server: true,
+                scope_chan: [0u8; 32],
+                color: 0u32,
+                rank_key: "".clone(),
+                display: false,
+                mentionable: false,
+                deleted: false,
+            }, 1u64, .None, .None, nostr.Timestamp { secs: 999i64 })?
+            s_stranger.apply_edition_buffered(rr, true)?
+            true
+        } catch {
+            _ => false
+        }
+        assert role_applied
+        let grant_applied: bool = try {
+            let grant = concord.community.Grant { member: stranger_pub, role_ids: [role_id], control_wrap: [] }
+            let gr = concord.community.grant_rumor(owner_pub, cid, grant, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+            s_stranger.apply_edition_buffered(gr, true)?
+            true
+        } catch {
+            _ => false
+        }
+        assert grant_applied
+        // Go's actorGrantVac filters on the edition signer, so
+        // the owner's grant naming the stranger does not cite:
+        // require_staff still reports NotStaff (mirrored).
+        let still_rejected: bool = try { s_stranger.require_staff()?; false } catch { Error.NotStaff => true, _ => false }
+        assert still_rejected
+    }
+}
+
+test "set metadata best effort folds and surfaces timer failures" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = mg_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = mg_session(access.clone(), owner_pub, cid)?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.set_metadata(mut pool, [], mg_config(), mg_meta("Vector".clone()), concord.wire.Millis { v: 1000000i64 }, signer.clone(), 100u64, true)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some(emitted) => {
+                    match s.metadata() {
+                        .Some(m) => assert m.name == "Vector",
+                        .None => { assert false },
+                    }
+                    // The timer notice to the held channel fails
+                    // with no relays and surfaces as an ErrorEvent.
+                    let timer_errors = 0u64
+                    let editions = 0u64
+                    for ev in emitted.clone() {
+                        match ev.clone() {
+                            .Error(e) => {
+                                if e.op == "timer-notice" {
+                                    timer_errors += 1u64
+                                }
+                            }
+                            .Edition(_) => editions += 1u64,
+                            _ => {}
+                        }
+                    }
+                    assert editions == 1u64
+                    assert timer_errors == 1u64
+                }
+                .None => { assert false },
+            }
+            pool.close("test")
+        }
+    }
+}
+
+test "manage writes fail publish without relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = mg_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = mg_session(access.clone(), owner_pub, cid)?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let at = concord.wire.Millis { v: 1000000i64 }
+            let target = mg_key(3u8).public_key()
+
+            let kick: Option<(nostr.Event, Vec<ClientEvent>)> = try { .Some(s.kick(mut pool, [], mg_config(), target, at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match kick {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            let ban: Option<Vec<ClientEvent>> = try { .Some(s.set_banlist(mut pool, [], mg_config(), [target], at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match ban {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            assert s.banlist().len() == 0u64
+
+            let role = concord.community.Role {
+                role_id: [0u8; 32],
+                name: "mods".clone(),
+                position: 1u32,
+                permissions: 0u64,
+                scope_server: true,
+                scope_chan: [0u8; 32],
+                color: 0u32,
+                rank_key: "".clone(),
+                display: false,
+                mentionable: false,
+                deleted: false,
+            }
+            let created: Option<(concord.community.Role, Vec<ClientEvent>)> = try { .Some(s.create_role(mut pool, [], mg_config(), role, at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match created {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            let granted: Option<Vec<ClientEvent>> = try { .Some(s.grant(mut pool, [], mg_config(), target, [], [], at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match granted {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            let updated: bool = try { s.update_role(mut pool, [], mg_config(), role, at, signer.clone(), 100u64)?; false } catch { Error.NoEditionHead => true, _ => false }
+            assert updated
+            pool.close("test")
+        }
+    }
+}

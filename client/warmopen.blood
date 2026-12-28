@@ -1,0 +1,159 @@
+// Warm-open restore. Ported from ../concord-go/client/client.go
+// (Restore, RestoreSession, restoreRef, and the store-loading
+// half of OpenSession).
+//
+// Blood adaptation: opening goes through the registry's
+// open_session over the persisted access/channels/relays, then
+// the name/order hints and prior root are patched onto the
+// registered session and the session is re-persisted and
+// announced with a ReadyEvent. Retained superseded chat scopes
+// (chatPast) ride the rekey slice; the local leave tombstone
+// rides the leave slice.
+namespace concord.client
+
+priv fn warmopen_patch(mut c: Client, account: nostr.PubKey, id: [u8; 32], name: str, order: str, order_at: i64, prior: Option<concord.community.Access>) -> () {
+    let idx_found: Option<u64> = .None
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].account == account && c.sessions[i].community_id == id {
+            idx_found = .Some(i)
+        }
+        i += 1u64
+    }
+    match idx_found {
+        .Some(idx) => {
+            let sess = c.sessions[idx].clone()
+            if name.len() != 0u64 {
+                sess.seed_metadata(name.clone(), [])
+            }
+            if order.len() != 0u64 {
+                sess.set_order(order.clone(), order_at)
+            }
+            match prior.clone() {
+                .Some(p) => sess.prior_access = .Some(p),
+                .None => {}
+            }
+            c.sessions[idx] = sess
+        }
+        .None => {}
+    }
+}
+
+priv fn restore_ref(mut c: Client, r: SessionRef, now: concord.wire.Millis) -> bool needs { nostr.Shim, concord.store.Store } {
+    let id: [u8; 32] = match parse_hex32(r.community.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let account: nostr.PubKey = {
+        let parsed: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(r.account.clone())?) } catch {
+            _ => .None,
+        }
+        match parsed {
+            .Some(pk) => pk,
+            .None => return false,
+        }
+    }
+    match c.session_for(account, id) {
+        .Some(_) => return false,
+        .None => {}
+    }
+    if !c.has_account(account) {
+        return false
+    }
+    let access: concord.community.Access = match load_access(id, account) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let (channels, names) = load_channels(id, account)
+    let relays = load_relays(id, account)
+    let opened: bool = try { c.open_session(account, access.clone(), relays, channels, names, now)?; true } catch {
+        _ => false,
+    }
+    if !opened {
+        return false
+    }
+    // Name/order hints from the Community List, and the prior
+    // root when it immediately precedes the current epoch.
+    let name = load_community_name(id, account)
+    let (order, order_at) = load_community_order(id, account)
+    let prior_raw: Option<Vec<u8>> = try { concord.store.Store.blob(prior_access_key(id, account))? } catch {
+        _ => .None,
+    }
+    let prior: Option<concord.community.Access> = match prior_raw {
+        .Some(bytes) => decode_access(bytes),
+        .None => .None,
+    }
+    let prior_ok: Option<concord.community.Access> = match prior.clone() {
+        .Some(p) => {
+            if p.root_epoch + 1u64 == access.root_epoch {
+                .Some(p)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    warmopen_patch(mut c, account, id, name.clone(), order, order_at, prior_ok)
+    // Re-persist outside any registry lock equivalent: on
+    // failure the registration is dropped, as in Go.
+    let sess: Session = match c.session_for(account, id) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let persisted: bool = try { persist_session(sess.clone())?; true } catch {
+        _ => false,
+    }
+    if !persisted {
+        let _removed = c.remove_session(account, id)
+        return false
+    }
+    let ready = ReadyEvent {
+        community: id,
+        account: account,
+        members: sess.members(),
+        channels: sess.active_channels(),
+    }
+    let _dropped = c.publish_event(.Ready(ready))
+    true
+}
+
+/// Reopens every session recorded in the store, skipping ones
+/// already open and unusable records. Returns how many were
+/// restored (Go: Client.Restore; accounts must be registered
+/// first).
+pub fn Client.restore(mut c: Client, now: concord.wire.Millis) -> u64 needs { nostr.Shim, concord.store.Store } fails { concord.store.Error } {
+    let refs = load_refs()?
+    let restored = 0u64
+    for r in refs.clone() {
+        if restore_ref(mut c, r.clone(), now) {
+            restored += 1u64
+        }
+    }
+    restored
+}
+
+/// Reopens the one persisted session for (account, community)
+/// when it is not already open, reporting whether a session for
+/// the pair is open on return (Go: Client.RestoreSession).
+pub fn Client.restore_session(mut c: Client, account: nostr.PubKey, community_id: [u8; 32], now: concord.wire.Millis) -> bool needs { nostr.Shim, concord.store.Store } fails { concord.store.Error } {
+    match c.session_for(account, community_id) {
+        .Some(_) => return true,
+        .None => {}
+    }
+    let refs = load_refs()?
+    let want_community = persist_hex32(community_id)
+    let want_account = account.hex()
+    for r in refs.clone() {
+        if r.community != want_community || r.account != want_account {
+            continue
+        }
+        if restore_ref(mut c, r.clone(), now) {
+            return true
+        }
+        break
+    }
+    match c.session_for(account, community_id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}

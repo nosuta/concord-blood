@@ -1,0 +1,294 @@
+// Run loop core: plane scopes, relay subscriptions, and the
+// poll/open/persist/apply pump. Ported from
+// ../concord-go/client/session.go (scopes, Run's subscription
+// and pump halves) over nostr-blood's transport Pool.
+//
+// This slice covers scope derivation (control, guestbook, chat,
+ // writer scopes), subscribe/unsubscribe, one poll pass that
+// opens wraps (trying alt keys), persists them, and folds them
+// through apply_opened, plus the publish helper send paths
+// will use. Deferred: differential sync and cursors, key
+// backfills, dissolution/rekey/access adoption scopes,
+// presence expiry sweeps, and the long-running Run driver
+// (frontends pump run_poll from a scoped task).
+namespace concord.client
+
+/// One stream plane address and its read keys (Go: planeScope,
+/// live subset).
+pub struct PlaneScope {
+    pub plane: u64,
+    pub channel_id: [u8; 32],
+    pub has_channel: bool,
+    pub address: nostr.PubKey,
+    pub keys: concord.stream.KeySet,
+    pub alt_keys: Vec<concord.stream.KeySet>,
+}
+
+/// A live pool subscription bound to its scope (Go: Run's
+/// per-scope subscription).
+pub struct RunSubscription {
+    pub scope: PlaneScope,
+    pub serial: i64,
+}
+
+priv fn session_chat_scope(s: Session, channel_id: [u8; 32]) -> Option<PlaneScope> needs { nostr.Shim } {
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            let parsed: Option<concord.community.PlaneKeys> = try { .Some(concord.community.chat_keys(s.access.clone(), ch.clone())?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(keys) => {
+                    return .Some(PlaneScope {
+                        plane: concord.community.PlaneChat,
+                        channel_id: channel_id,
+                        has_channel: true,
+                        address: keys.address,
+                        keys: keys.read_view(),
+                        alt_keys: [],
+                    })
+                }
+                .None => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn writer_addresses(s: Session, channel_id: [u8; 32]) -> Vec<nostr.PubKey> {
+    let out: Vec<nostr.PubKey> = []
+    for entry in s.state.writers.clone() {
+        if entry.channel != channel_id {
+            continue
+        }
+        for le in entry.ledger.ledger.clone() {
+            if le.kind == "writer" && le.writer != [0u8; 32] {
+                let pk = nostr.PubKey { bytes: le.writer }
+                let dup = false
+                for prior in out.clone() {
+                    if prior == pk {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    out.push(pk)
+                }
+            }
+        }
+        for retired in entry.ledger.retired.clone() {
+            if retired.writer != [0u8; 32] {
+                let pk = nostr.PubKey { bytes: retired.writer }
+                let dup = false
+                for prior in out.clone() {
+                    if prior == pk {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    out.push(pk)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn writer_scopes(s: Session, channel_id: [u8; 32], primary: PlaneScope) -> Vec<PlaneScope> {
+    let out: Vec<PlaneScope> = []
+    for addr in writer_addresses(s.clone(), channel_id) {
+        out.push(PlaneScope {
+            plane: concord.community.PlaneChat,
+            channel_id: channel_id,
+            has_channel: true,
+            address: addr,
+            keys: concord.stream.KeySet {
+                public_key: addr,
+                secret_key: nostr.SecretKey.zero(),
+                conv_key: primary.keys.conv_key,
+            },
+            alt_keys: [],
+        })
+    }
+    out
+}
+
+/// Every plane scope this session reads live: control (when
+/// the address is non-zero), guestbook, and per known channel
+/// its chat scope plus writer scopes (Go: Session.scopes,
+/// minus access/dissolved/rekey adoption scopes).
+pub fn Session.scopes(s: Session) -> Vec<PlaneScope> needs { nostr.Shim } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let out: Vec<PlaneScope> = []
+    let ctrl = concord.community.control_keys(s.access.clone())?
+    if ctrl.address != nostr.ZeroPK {
+        out.push(PlaneScope {
+            plane: concord.community.PlaneControl,
+            channel_id: [0u8; 32],
+            has_channel: false,
+            address: ctrl.address,
+            keys: ctrl.read_view(),
+            alt_keys: [],
+        })
+    }
+    let guest = concord.community.guestbook_keys(s.access.clone())?
+    out.push(PlaneScope {
+        plane: concord.community.PlaneGuestbook,
+        channel_id: [0u8; 32],
+        has_channel: false,
+        address: guest.address,
+        keys: guest.read_view(),
+        alt_keys: [],
+    })
+    for ch in s.channels() {
+        match session_chat_scope(s.clone(), ch.id) {
+            .Some(sc) => {
+                out.push(sc.clone())
+                for w in writer_scopes(s.clone(), ch.id, sc) {
+                    out.push(w.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn wrap_filter(address: nostr.PubKey, since: nostr.Timestamp) -> nostr.Filter {
+    let f = nostr.Filter.new()
+    f.authors = .Some([address])
+    f.kinds = .Some([nostr.KindGiftWrap])
+    f.since = since
+    f
+}
+
+/// Subscribes every plane scope on the given relays and
+/// records the pool serials (Go: Run's subscription setup).
+/// Each scope resumes from its stored sync cursor. Returns
+/// the serials in scope order.
+pub fn Session.run_subscribe(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig) -> Vec<i64> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let scopes = s.scopes()?
+    let serials: Vec<i64> = []
+    for scope in scopes.clone() {
+        let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
+        let since: nostr.Timestamp = try { concord.store.Store.cursor(store_scope)? } catch {
+            _ => nostr.Timestamp { secs: 0i64 }
+        }
+        let filter = wrap_filter(scope.address, since)
+        let serial = pool.subscribe(relays.clone(), filter, "concord".clone(), config.clone())
+        serials.push(serial)
+        s.subscriptions.push(RunSubscription { scope: scope.clone(), serial: serial })
+    }
+    serials
+}
+
+/// Tears down every live subscription (Go: Run's unsubscribe
+/// on exit).
+pub fn Session.run_unsubscribe(mut s: Session, mut pool: nostr.transport.Pool) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for sub in s.subscriptions.clone() {
+        pool.unsubscribe(sub.serial)
+    }
+    s.subscriptions = []
+}
+
+priv fn try_open_scope(scope: PlaneScope, wrap: nostr.Event, counters: concord.stream.Counters) -> Option<concord.stream.Opened> needs { nostr.Shim } {
+    let first: Option<concord.stream.Opened> = try { .Some(concord.stream.open_event(wrap.clone(), scope.keys.clone(), counters)?) } catch {
+        _ => .None,
+    }
+    match first {
+        .Some(opened) => .Some(opened),
+        .None => {
+            for alt in scope.alt_keys.clone() {
+                let tried: Option<concord.stream.Opened> = try { .Some(concord.stream.open_event(wrap.clone(), alt.clone(), counters)?) } catch {
+                    _ => .None,
+                }
+                match tried {
+                    .Some(opened) => return .Some(opened),
+                    .None => {}
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn persist_opened(s: Session, scope: PlaneScope, opened: concord.stream.Opened) -> bool needs { concord.store.Store } {
+    let store_scope = concord.store.Scope { community: s.community_id, address: opened.wrap.pubkey }
+    let stored: bool = try {
+        concord.store.Store.put([concord.store.Event { scope: store_scope.clone(), event: opened.wrap.clone() }])?
+        true
+    } catch {
+        _ => false,
+    }
+    if !stored {
+        return false
+    }
+    if scope.plane == concord.community.PlaneChat {
+        let rumored: bool = try {
+            concord.store.Store.put_rumors([concord.store.Rumor { scope: store_scope, id: opened.wrap.id, event: opened.rumor.clone() }])?
+            true
+        } catch {
+            _ => false,
+        }
+        return rumored
+    }
+    true
+}
+
+/// One pump pass over every live subscription: polls the
+/// pool, opens wraps with the scope keys (alt keys on
+/// failure), persists wrap (and chat rumors), folds through
+/// apply_opened, and returns the events to publish. Pool
+/// failures fold to empty polls; unopenable wraps drop
+/// silently, matching the live path's tolerance (Go: Run's
+/// pump loop).
+pub fn Session.run_poll(mut s: Session, mut pool: nostr.transport.Pool, timeout_ms: u64, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    let counters = concord.stream.Counters.new()
+    for sub in s.subscriptions.clone() {
+        let outs: Vec<nostr.transport.PoolOut> = try { pool.poll(sub.serial, timeout_ms)? } catch {
+            _ => []
+        }
+        for out in outs.clone() {
+            match out {
+                .Event { pool_serial, relay_url, event } => {
+                    let _ = pool_serial
+                    let _ = relay_url
+                    match try_open_scope(sub.scope.clone(), event.clone(), counters) {
+                        .Some(opened) => {
+                            if !persist_opened(s.clone(), sub.scope.clone(), opened.clone()) {
+                                emitted.push(error_event(s.community_id, "store".clone(), "persist opened wrap failed".clone()))
+                            }
+                            let folded: Vec<ClientEvent> = try { s.apply_opened(sub.scope.plane, sub.scope.channel_id, opened.clone(), now)? } catch {
+                                _ => [error_event(s.community_id, "apply".clone(), "apply opened failed".clone())]
+                            }
+                            for ev in folded.clone() {
+                                emitted.push(ev.clone())
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    emitted
+}
+
+/// Publishes one event, succeeding when at least one relay
+/// accepts (Go: publishEventToAll's acceptance rule, with
+/// transport failures folded to false).
+pub fn publish_to_relays(mut pool: nostr.transport.Pool, relays: Vec<str>, ev: nostr.Event, timeout_ms: u64, config: http.WsDialConfig) -> bool needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let accepted: bool = try {
+        let results = pool.publish(relays.clone(), ev.clone(), timeout_ms, config.clone())?
+        let any = false
+        for r in results.clone() {
+            if r.ok {
+                any = true
+            }
+        }
+        any
+    } catch {
+        _ => false
+    }
+    accepted
+}

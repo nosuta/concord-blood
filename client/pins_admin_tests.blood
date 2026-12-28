@@ -1,0 +1,117 @@
+// Pin administration tests: empty list reads, publish
+// failure leaving state unchanged, unknown message, the
+// entry ceiling, and unpin no-op.
+namespace concord.client
+
+priv fn pin_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn pin_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn pin_session(access: concord.community.Access, owner_pub: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+test "pin publishes fail closed without relays and state stays empty" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = pin_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = pin_session(access.clone(), owner_pub, cid)?
+            let at = concord.wire.Millis { v: 1000000i64 }
+            assert s.pins(cid)?.len() == 0u64
+
+            // Seed a real sealed message wrap in the store.
+            let signer = nostr.KeySigner.new(move owner)
+            let (set, rumor) = s.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "pin me".clone(), at, nostr.Timestamp { secs: 0i64 }, [])?
+            let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+            let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer.clone(), nostr.Tags { items: [] })?
+            let scope = s.chat_scope(cid)?
+            concord.store.Store.put([concord.store.Event { scope: scope, event: wrap }])?
+
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.pin_message(mut pool, [], pin_config(), cid, rumor.id, at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            let still_empty: bool = try { s.pins(cid)?.len() == 0u64 } catch {
+                _ => false
+            }
+            assert still_empty
+
+            // Unknown message refuses before publishing.
+            let not_found: bool = try { s.pin_message(mut pool, [], pin_config(), cid, nostr.ID.zero(), at, signer.clone(), 100u64)?; false } catch { Error.MessageNotFound => true, _ => false }
+            assert not_found
+
+            // Unpinning what is not pinned is a no-op success.
+            let unpinned: Option<Vec<ClientEvent>> = try { .Some(s.unpin_message(mut pool, [], pin_config(), cid, rumor.id, at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match unpinned {
+                .Some(events) => assert events.len() == 0u64,
+                .None => { assert false },
+            }
+            pool.close("test")
+        }
+    }
+}
+
+test "pin list ceiling refuses new pins" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = pin_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = pin_session(access.clone(), owner_pub, cid)?
+            let at = concord.wire.Millis { v: 1000000i64 }
+
+            // Fold a full pin list edition (dummy seals).
+            let entries: Vec<concord.pins.Entry> = []
+            let i = 0u64
+            while i < concord.pins.MaxEntries {
+                let seal = nostr.Event.new()
+                seal.kind = concord.pins.KindSealEncrypted
+                seal.pubkey = owner_pub
+                seal.created_at = nostr.Timestamp { secs: 1000i64 + i.to_i64() }
+                seal.content = "seal".clone()
+                seal.id = seal.get_id()
+                let dummy_keys: Vec<u8> = []
+                let ki = 0u64
+                while ki < concord.pins.KeysLen {
+                    dummy_keys.push(0u8)
+                    ki += 1u64
+                }
+                entries.push(concord.pins.Entry { seal: seal, keys: dummy_keys, wrap: "".clone(), edit: .None })
+                i += 1u64
+            }
+            let list = concord.pins.List { entries: entries }
+            let content = list.entries_plaintext()?
+            let rumor = concord.pins.rumor(owner_pub, access.identity.id, cid, 1u64, .None, str_to_bytes(content), .None, nostr.Timestamp { secs: 1000i64 })?
+            let _folded = s.apply_edition_buffered(rumor, true)?
+
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let full: bool = try { s.pin_message(mut pool, [], pin_config(), cid, nostr.ID.from_slice([9u8; 32]) ?? nostr.ID.zero(), at, signer.clone(), 100u64)?; false } catch { Error.PinsFull => true, _ => false }
+            assert full
+            pool.close("test")
+        }
+    }
+}

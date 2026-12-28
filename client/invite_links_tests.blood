@@ -1,0 +1,133 @@
+// Invite link tests: local list load/save (plain and sealed),
+// locked reads, remember/forget bookkeeping, and offline
+// create/revoke publish failures.
+namespace concord.client
+
+priv fn il_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn il_entry(token_first: u8, signer_first: u8, cid: [u8; 32], label: str) -> concord.invite.InviteEntry {
+    concord.invite.InviteEntry {
+        token: [token_first; 16],
+        signer_sk: il_key(signer_first),
+        community_id: cid,
+        url: "naddr1x#frag".clone(),
+        label: label.clone(),
+        created_at: 1000i64,
+        expires_at: 0i64,
+        epoch: 0u64,
+        extra: Map.new(),
+    }
+}
+
+priv fn il_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+test "invite list local plain and sealed round-trips" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let me = il_key(1u8)
+            let me_pub = me.public_key()
+            let cid: [u8; 32] = [7u8; 32]
+            let entry = il_entry(9u8, 3u8, cid, "hello".clone())
+            let list = concord.invite.InviteList { entries: [entry], tombstones: [], extra: Map.new() }
+
+            // Plaintext form (no blob key configured).
+            let c = new_client(default_config())?
+            c.save_invite_list_local(me_pub, list.clone())?
+            let loaded = c.load_invite_list(me_pub)?
+            assert loaded.entries.len() == 1u64
+            assert loaded.entries[0u64].label == "hello"
+            assert loaded.entries[0u64].signer_sk.public_key() == il_key(3u8).public_key()
+
+            // Sealed form: a keyed client reads it back; a
+            // keyless client is refused rather than misreading.
+            let cfg = default_config()
+            let bk: Vec<u8> = []
+            let i = 0u64
+            while i < 32u64 {
+                bk.push(7u8)
+                i += 1u64
+            }
+            cfg.blob_key = bk
+            let keyed = new_client(cfg)?
+            keyed.save_invite_list_local(me_pub, list.clone())?
+            let sealed_loaded = keyed.load_invite_list(me_pub)?
+            assert sealed_loaded.entries.len() == 1u64
+            assert sealed_loaded.entries[0u64].label == "hello"
+            let locked: bool = try { c.load_invite_list(me_pub)?; false } catch { Error.InviteListLocked => true, _ => false }
+            assert locked
+        }
+    }
+}
+
+test "remember and forget invite entries" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let me = il_key(1u8)
+            let me_pub = me.public_key()
+            let cid: [u8; 32] = [7u8; 32]
+            let c = new_client(default_config())?
+            let signer = nostr.KeySigner.new(move me)
+            let pool = nostr.transport.Pool.new()
+            let at = concord.wire.Millis { v: 1000000i64 }
+            let entry = il_entry(9u8, 3u8, cid, "link".clone())
+            let remembered: bool = try { remember_invite(mut c, mut pool, il_config(), me_pub, entry, signer.clone(), at, 100u64)?; true } catch {
+                _ => false
+            }
+            assert remembered
+            let remembered_one: bool = try { c.load_invite_list(me_pub)?.entries.len() == 1u64 } catch {
+                _ => false
+            }
+            assert remembered_one
+
+            let forgotten: bool = try { forget_invite(mut c, mut pool, il_config(), me_pub, [9u8; 16], signer.clone(), at, 100u64)?; true } catch {
+                _ => false
+            }
+            assert forgotten
+            let forgot_all: bool = try { c.load_invite_list(me_pub)?.entries.len() == 0u64 } catch {
+                _ => false
+            }
+            assert forgot_all
+            pool.close("test")
+        }
+    }
+}
+
+test "create invite rolls back entry when publish fails" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = il_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let c = new_client(default_config())?
+            let _added = c.add_account(move owner)?
+            let signer = nostr.KeySigner.new(move il_key(1u8))
+            let pool = nostr.transport.Pool.new()
+            let outcome: Option<(Invite, Vec<ClientEvent>)> = try { .Some(s.create_invite(mut c, mut pool, il_config(), default_invite_options(), concord.wire.Millis { v: 1000000i64 }, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match outcome {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            // The mint was forgotten again after publish failed.
+            let rolled_back: bool = try { c.load_invite_list(owner_pub)?.entries.len() == 0u64 } catch {
+                _ => false
+            }
+            assert rolled_back
+            pool.close("test")
+        }
+    }
+}

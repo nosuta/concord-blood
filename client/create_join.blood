@@ -1,0 +1,347 @@
+// Community creation and bundle join. Ported from
+// ../concord-go/client/client.go (CreateCommunity,
+// AccessFromBundle, Join), anchor.go (sameBundleBase,
+// verifyBundleAnchor, mergeVendedChannels), and session.go's
+// SendJoin guestbook path.
+//
+// Blood adaptation: opening registers the session and returns
+// whether it is open (sessions are fetched via session_for);
+// the local leave tombstone check rides the leave slice. The
+// guestbook join publishes best-effort: with no relays it
+// counts as sent (Go publishBestEffort), matching Go.
+namespace concord.client
+
+/// Tunes a freshly created community's first session (Go:
+/// CommunityOptions).
+pub struct CommunityOptions {
+    pub relays: Vec<str>,
+    pub channels: Vec<concord.community.Channel>,
+}
+
+/// An empty CommunityOptions (Go: CommunityOptions{}).
+pub fn default_community_options() -> CommunityOptions {
+    CommunityOptions { relays: [], channels: [] }
+}
+
+/// Persists a just-opened session and announces it (the shared
+/// tail of Go's openSession). Returns the store failure when
+/// persistence failed (registration already dropped), else
+/// None.
+priv fn finish_open(mut c: Client, account: nostr.PubKey, id: [u8; 32]) -> Option<concord.store.Error> needs { concord.store.Store } {
+    match c.session_for(account, id) {
+        .Some(sess) => {
+            let persisted: Option<concord.store.Error> = try { persist_session(sess.clone())?; .None } catch {
+                err => .Some(err),
+            }
+            match persisted {
+                .Some(err) => {
+                    let _removed = c.remove_session(account, id)
+                    return .Some(err)
+                }
+                .None => {}
+            }
+            let ready = ReadyEvent {
+                community: id,
+                account: account,
+                members: sess.members(),
+                channels: sess.active_channels(),
+            }
+            let _dropped = c.publish_event(.Ready(ready))
+            .None
+        }
+        .None => .Some(concord.store.Error.Io),
+    }
+}
+
+/// Mints a fresh community owned by account, opens it as a
+/// session, persists it, and announces Ready (Go:
+/// Client.CreateCommunity). Reports whether the session is
+/// open.
+pub fn Client.create_community(mut c: Client, account: nostr.PubKey, opts: CommunityOptions, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    let access = concord.community.new_access(account)?
+    c.open_session(account, access.clone(), opts.relays.clone(), opts.channels.clone(), [], now)?
+    match finish_open(mut c, account, access.identity.id) {
+        .Some(err) => fail err,
+        .None => {}
+    }
+    true
+}
+
+/// Converts a validated invite bundle into member-side access
+/// material (Go: AccessFromBundle). None when the bundle or
+/// the derived access is invalid.
+pub fn access_from_bundle(b: concord.invite.Bundle) -> Option<concord.community.Access> needs { nostr.Shim } {
+    let valid: bool = try { b.validate()?; true } catch {
+        _ => false,
+    }
+    if !valid {
+        return .None
+    }
+    let (control_pk, legacy): (nostr.PubKey, bool) = match b.control_pk.clone() {
+        .Some(pk) => (pk, false),
+        .None => (nostr.ZeroPK, true),
+    }
+    let access = concord.community.Access {
+        identity: concord.community.Identity { id: b.community_id, owner: b.owner, owner_salt: b.owner_salt },
+        community_root: b.community_root,
+        root_epoch: b.root_epoch,
+        control_pk: control_pk,
+        control_root: .None,
+        legacy: legacy,
+    }
+    let ok: bool = try { access.validate()?; true } catch {
+        _ => false,
+    }
+    if ok {
+        .Some(access)
+    } else {
+        .None
+    }
+}
+
+/// Whether a bundle's base material is the held one (Go:
+/// sameBundleBase).
+pub fn same_bundle_base(held: concord.community.Access, from_bundle: concord.community.Access) -> bool {
+    held.community_root == from_bundle.community_root && held.root_epoch == from_bundle.root_epoch && held.control_pk == from_bundle.control_pk && held.legacy == from_bundle.legacy
+}
+
+/// Fills channel-key gaps from a bundle for a held community:
+/// a newer private epoch replaces, older entries never do
+/// (Go: mergeVendedChannels).
+pub fn merge_vended_channels(held: Vec<concord.community.Channel>, held_names: Vec<ChannelName>, vended: Vec<concord.community.Channel>, vended_names: Vec<ChannelName>) -> (Vec<concord.community.Channel>, Vec<ChannelName>) {
+    let out = held.clone()
+    for ch in vended.clone() {
+        let existing: Option<u64> = .None
+        let i = 0u64
+        while i < out.len() {
+            if out[i].id == ch.id {
+                existing = .Some(i)
+            }
+            i += 1u64
+        }
+        match existing {
+            .Some(idx) => {
+                let has_key: bool = match ch.key.clone() {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                if has_key && ch.epoch > out[idx].epoch {
+                    out[idx] = ch.clone()
+                }
+            }
+            .None => out.push(ch.clone()),
+        }
+    }
+    let names = held_names.clone()
+    for n in vended_names.clone() {
+        let existing: Option<u64> = .None
+        let i = 0u64
+        while i < names.len() {
+            if names[i].channel_id == n.channel_id {
+                existing = .Some(i)
+            }
+            i += 1u64
+        }
+        match existing {
+            .Some(idx) => {
+                if names[idx].name.len() == 0u64 {
+                    names[idx] = n.clone()
+                }
+            }
+            .None => names.push(n.clone()),
+        }
+    }
+    (out, names)
+}
+
+priv fn verify_bundle_anchor(mut pool: nostr.transport.Pool, relays: Vec<str>, access: concord.community.Access, config: http.WsDialConfig, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    if relays.len() == 0u64 {
+        return false
+    }
+    let keys_opt: Option<concord.community.PlaneKeys> = if access.legacy {
+        try { .Some(concord.community.legacy_control_keys(access.clone())?) } catch {
+            _ => .None
+        }
+    } else {
+        try { .Some(concord.community.control_keys(access.clone())?) } catch {
+            _ => .None
+        }
+    }
+    let keys: concord.community.PlaneKeys = match keys_opt {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([nostr.KindGiftWrap])
+    filter.authors = .Some([keys.address])
+    filter.limit = 2048i64
+    let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let read = keys.read_view()
+    let counters = concord.stream.Counters.new()
+    let metadata = false
+    let owner_signed = false
+    let genesis = false
+    let seen = 0u64
+    for wrap in wraps.clone() {
+        seen += 1u64
+        if seen > 2048u64 {
+            break
+        }
+        if wrap.kind != nostr.KindGiftWrap || wrap.pubkey != keys.address {
+            continue
+        }
+        if !wrap.verify_id_and_signature() {
+            continue
+        }
+        let opened_opt: Option<concord.stream.Opened> = try { .Some(concord.stream.open_event(wrap.clone(), read.clone(), counters)?) } catch {
+            _ => .None
+        }
+        match opened_opt {
+            .Some(opened) => {
+                if opened.rumor.check_id() {
+                    let edition_opt: Option<concord.community.Edition> = try { let (e, _h) = concord.community.verify_edition(opened.rumor.clone())?; .Some(e) } catch {
+                        _ => .None
+                    }
+                    match edition_opt {
+                        .Some(edition) => {
+                            if edition.vsk == concord.community.VskMetadata && edition.eid == access.identity.id {
+                                metadata = true
+                                let no_prev: bool = match edition.prev.clone() {
+                                    .Some(_) => false,
+                                    .None => true,
+                                }
+                                if access.root_epoch == 0u64 && edition.version == 1u64 && no_prev && opened.rumor.pubkey == access.identity.owner {
+                                    genesis = true
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    if opened.rumor.pubkey == access.identity.owner {
+                        owner_signed = true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if access.root_epoch == 0u64 {
+        return genesis
+    }
+    metadata && owner_signed
+}
+
+/// Builds the Guestbook Join/Leave rumor and its key set
+/// (Go: sendJoinLeave's build half).
+priv fn build_join_leave_rumor(access: concord.community.Access, account: nostr.PubKey, content: str, bundle: Option<concord.invite.Bundle>, at: concord.wire.Millis) -> (concord.stream.KeySet, nostr.Event) needs { nostr.Shim } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let keys = concord.community.guestbook_keys(access.clone())?
+    let set = keys.key_set()?
+    let tags: Vec<nostr.Tag> = [concord.wire.ms(at)]
+    match bundle.clone() {
+        .Some(b) => {
+            match b.attribution() {
+                .Some(attr) => tags.push(attr),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let rumor = nostr.Event.new()
+    rumor.kind = concord.community.KindJoinLeave
+    rumor.pubkey = account
+    rumor.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    rumor.content = content.clone()
+    rumor.tags = nostr.Tags { items: tags }
+    rumor.id = rumor.get_id()
+    (set, rumor)
+}
+
+priv fn send_join_guestbook(mut c: Client, account: nostr.PubKey, access: concord.community.Access, bundle: concord.invite.Bundle, at: concord.wire.Millis, signer: nostr.KeySigner, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let (set, rumor) = build_join_leave_rumor(access.clone(), account, "join".clone(), .Some(bundle.clone()), at)?
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneGuestbook)?
+    let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+    // Best-effort: no relays configured counts as sent.
+    let accepted: bool = relays.len() == 0u64 || publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone())
+    if !accepted {
+        fail .PublishFailed
+    }
+    let idx_found: Option<u64> = .None
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].account == account && c.sessions[i].community_id == access.identity.id {
+            idx_found = .Some(i)
+        }
+        i += 1u64
+    }
+    match idx_found {
+        .Some(idx) => {
+            let sess = c.sessions[idx].clone()
+            let emitted = sess.apply_guestbook_rumor(rumor.clone())
+            c.sessions[idx] = sess
+            for ev in emitted.clone() {
+                let _dropped = c.publish_event(ev.clone())
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Accepts an invite bundle: validates it, anchors a fresh
+/// join against the owner's genesis (or gap-fills a held
+/// community), opens and persists the session, and publishes
+/// the Guestbook Join (Go: Client.Join). Reports whether the
+/// session is open.
+pub fn Client.join(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, bundle: concord.invite.Bundle, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let can: bool = try { bundle.can_join(at.v)?; true } catch {
+        _ => false,
+    }
+    if !can {
+        fail .BadBundle
+    }
+    let access: concord.community.Access = match access_from_bundle(bundle.clone()) {
+        .Some(a) => a,
+        .None => fail .BadBundle,
+    }
+    let cid = access.identity.id
+    let vended_channels: Vec<concord.community.Channel> = []
+    let vended_names: Vec<ChannelName> = []
+    for ch in bundle.channels.clone() {
+        vended_channels.push(concord.community.Channel { id: ch.id, private: true, key: .Some(ch.key), epoch: ch.epoch })
+        if ch.name.len() != 0u64 {
+            vended_names.push(ChannelName { channel_id: ch.id, name: ch.name.clone() })
+        }
+    }
+    let (channels, names): (Vec<concord.community.Channel>, Vec<ChannelName>) = match load_access(cid, account) {
+        .Some(held) => {
+            if !same_bundle_base(held, access.clone()) {
+                fail .BundleBase
+            }
+            let (held_channels, held_names) = load_channels(cid, account)
+            merge_vended_channels(held_channels, held_names, vended_channels, vended_names)
+        }
+        .None => {
+            let relays = merge_relays([bundle.relays.clone(), bundle.hints.clone(), c.config.relays.clone()])
+            if !verify_bundle_anchor(mut pool, relays, access.clone(), config.clone(), timeout_ms) {
+                fail .BundleAnchor
+            }
+            (vended_channels, vended_names)
+        }
+    }
+    // An explicit rejoin clears a previous local leave
+    // tombstone before opening (Go: Join's clearLocalTombstone).
+    let _cleared: bool = try { c.clear_local_tombstone(account, cid)?; true } catch {
+        _ => false
+    }
+    c.open_session(account, access.clone(), bundle.relays.clone(), channels, names, at)?
+    match finish_open(mut c, account, cid) {
+        .Some(err) => fail err,
+        .None => {}
+    }
+    send_join_guestbook(mut c, account, access.clone(), bundle.clone(), at, signer, mut pool, bundle.relays.clone(), config.clone(), timeout_ms)?
+    true
+}

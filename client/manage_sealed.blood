@@ -1,0 +1,282 @@
+// Sealed channel administration. Ported from
+// ../concord-go/client/manage.go (sealedChannelContent,
+// convertChannelPrivate, updateSealedChannel, and the sealed
+// genesis branch of createChannel).
+//
+// Blood adaptation: channel rotations need the raw rotator
+// secret (nostr-blood's ChannelRotation), so the sealed entry
+// points take the author's local key explicitly and synthesize
+// the signer for control publishing; external-signer rotations
+// ride a nostr-blood rekey generalization.
+namespace concord.client
+
+priv fn secret_copy_of(sk: nostr.SecretKey) -> nostr.SecretKey {
+    let b: [u8] = sk.bytes()
+    nostr.SecretKey.from_slice(b) ?? nostr.SecretKey.zero()
+}
+
+priv fn signer_copy_of(sk: nostr.SecretKey) -> nostr.KeySigner {
+    let b: [u8] = sk.bytes()
+    match nostr.SecretKey.from_slice(b) {
+        .Some(copy) => nostr.KeySigner.new(move copy),
+        .None => nostr.KeySigner.new(move nostr.SecretKey.zero()),
+    }
+}
+
+/// Renders a channel definition as sealed edition content
+/// under key at epoch (Go: sealedChannelContent). None when
+/// the name is out of range or derivation fails.
+pub fn sealed_channel_content(def: concord.community.ChannelDefinition, channel_id: [u8; 32], key: [u8; 32], epoch: u64, prev: Option<[u8; 32]>, creator: Option<[u8; 32]>, public_until: i64) -> Option<Vec<u8>> needs { nostr.Shim, std.sys.Random } {
+    if def.name.len() == 0u64 || def.name.len() > concord.community.MaxMetadataName {
+        return .None
+    }
+    let kb: [u8] = key
+    let ib: [u8] = channel_id
+    let derived: Option<concord.ckdf.GroupKey> = try { .Some(concord.ckdf.new_group_key(concord.community.LabelChannel, kb, ib, .Some(epoch))?) } catch {
+        _ => .None
+    }
+    let derived: concord.ckdf.GroupKey = match derived {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let meta = concord.community.ChannelMetadata {
+        channel_id: channel_id,
+        name: def.name.clone(),
+        private: def.private,
+        deleted: def.deleted,
+        custom: def.custom.clone(),
+        extra: def.extra.clone(),
+        sealed: "".clone(),
+        sealed_epoch: 0u64,
+        sealed_prev: .None,
+        creator: .None,
+        public_until: 0i64,
+    }
+    let plain = concord.community.sealed_plain_from_metadata(meta)
+    plain.creator = creator
+    plain.public_until = public_until
+    plain.prev = prev
+    let encoded: Option<str> = try { .Some(concord.community.encode_sealed_channel(plain, derived.conv_key, epoch, false)?) } catch {
+        _ => .None
+    }
+    match encoded {
+        .Some(text) => .Some(str_to_bytes(text)),
+        .None => .None,
+    }
+}
+
+priv fn open_sealed_locally(mut s: Session, channel_id: [u8; 32], key: [u8; 32]) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let emitted: Vec<ClientEvent> = []
+    let st = s.state.clone()
+    let opened: bool = try { st.open_sealed_channel(channel_id, key)?; true } catch {
+        _ => false
+    }
+    if opened {
+        s.state = st
+    } else {
+        emitted.push(error_event(s.community_id, "channel-seal".clone(), "open sealed channel failed".clone()))
+    }
+    emitted
+}
+
+priv fn publish_rotation_wraps(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, wraps: Vec<nostr.Event>, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    for wrap in wraps.clone() {
+        if !publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Sealed genesis for a private channel on a Roles v2 roster:
+/// mint the key, deliver it by rotation wraps, publish the
+/// sealed edition, open it locally, and register the channel
+/// (Go: createChannel's sealed branch).
+priv fn create_sealed_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, id: [u8; 32], def: concord.community.ChannelDefinition, ts: nostr.Timestamp, vac: Option<concord.community.Vac>, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let key = concord.community.new_channel_key()?
+    let rotation = concord.community.ChannelRotation {
+        prior_root: s.access.community_root,
+        channel_id: id,
+        prev_epoch: 0u64,
+        new_epoch: 1u64,
+        new_key: key,
+        rotator: secret_copy_of(author_key),
+        members: [s.account],
+        vac: vac.clone(),
+        at: ts,
+    }
+    if s.access.identity.owner != s.account {
+        rotation.members.push(s.access.identity.owner)
+    }
+    let wraps = rotation.build()?
+    if !publish_rotation_wraps(mut pool, relays.clone(), config.clone(), wraps, timeout_ms) {
+        fail .PublishFailed
+    }
+    let content: Vec<u8> = match sealed_channel_content(def.clone(), id, key, 1u64, .None, .Some(s.account.bytes), 0i64) {
+        .Some(c) => c,
+        .None => fail .PublishFailed,
+    }
+    let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskChannel, id, 1u64, .None, content, vac, concord.community.edition_binding(s.community_id), ts)?
+    let signer = signer_copy_of(author_key)
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, best_effort)?
+    let seal_events = open_sealed_locally(mut s, id, key)
+    for ev in seal_events.clone() {
+        emitted.push(ev.clone())
+    }
+    let ch = concord.community.Channel { id: id, private: true, key: .Some(key), epoch: 1u64 }
+    s.add_channel(ch.clone())?
+    (ch, emitted)
+}
+
+priv fn private_epoch_highwater(s: Session, ch_id: [u8; 32]) -> u64 {
+    let hi = 0u64
+    for entry in s.state.private_epochs.clone() {
+        if entry.channel_id == ch_id && entry.epoch > hi {
+            hi = entry.epoch
+        }
+    }
+    hi
+}
+
+/// Converts a public channel to private: mints the next epoch
+/// key, delivers it to viewers by rotation wraps, and
+/// publishes the first private edition (sealed on Roles v2,
+/// plain on legacy rosters) (Go: convertChannelPrivate).
+pub fn Session.convert_channel_private(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let current: concord.community.Channel = match find_known_channel(s.clone(), ch_id) {
+        .Some(ch) => ch,
+        .None => concord.community.Channel { id: ch_id, private: false, key: .None, epoch: 0u64 },
+    }
+    let _meta: concord.community.ChannelMetadata = match find_channel_meta(s.clone(), ch_id) {
+        .Some(m) => m,
+        .None => fail .UnknownChannel,
+    }
+    if _meta.deleted {
+        fail concord.client.Error.ChannelDeleted
+    }
+    if current.private {
+        return (current, [])
+    }
+    let vac = s.require_staff()?
+    if !s.state.can_in_channel(s.account, ch_id, concord.community.PermManageChannels) {
+        fail .NotStaff
+    }
+    let mut_epoch = private_epoch_highwater(s.clone(), ch_id)
+    let next_epoch: u64 = (if current.epoch > mut_epoch { current.epoch } else { mut_epoch }) + 1u64
+    let recipients: Vec<nostr.PubKey> = [s.account]
+    if s.access.identity.owner != s.account {
+        recipients.push(s.access.identity.owner)
+    }
+    for member in s.state.guest.memberlist() {
+        if s.state.would_view_private(member, ch_id) {
+            let dup = false
+            for prior in recipients.clone() {
+                if prior == member {
+                    dup = true
+                }
+            }
+            if !dup {
+                recipients.push(member)
+            }
+        }
+    }
+    let new_key = concord.community.new_channel_key()?
+    let rotation = concord.community.ChannelRotation {
+        prior_root: s.access.community_root,
+        channel_id: ch_id,
+        prev_epoch: next_epoch - 1u64,
+        new_epoch: next_epoch,
+        new_key: new_key,
+        rotator: secret_copy_of(author_key),
+        members: recipients.clone(),
+        vac: vac.clone(),
+        at: ts,
+    }
+    let wraps = rotation.build()?
+    if !publish_rotation_wraps(mut pool, relays.clone(), config.clone(), wraps, timeout_ms) {
+        fail .PublishFailed
+    }
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(ch_id)
+    let (version, prev): (u64, Option<[u8; 32]>) = match head_opt.clone() {
+        .Some((e, h)) => (e.version + 1u64, .Some(h)),
+        .None => (1u64, .None),
+    }
+    let def = def.clone()
+    def.private = true
+    let v2_active = s.state.roster.roles_v2_active()
+    let content: Vec<u8> = if v2_active {
+        match sealed_channel_content(def.clone(), ch_id, new_key, next_epoch, prev, .Some(s.account.bytes), at.v) {
+            .Some(c) => c,
+            .None => fail .PublishFailed,
+        }
+    } else {
+        str_to_bytes(def.encode()?)
+    }
+    let rumor: nostr.Event = if v2_active {
+        concord.community.edition_rumor_marked(s.account, concord.community.VskChannel, ch_id, version, prev, content, vac, concord.community.edition_binding(s.community_id), ts)?
+    } else {
+        concord.community.edition_rumor(s.account, concord.community.VskChannel, ch_id, version, prev, content, vac, ts)?
+    }
+    let signer = signer_copy_of(author_key)
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let seal_events = open_sealed_locally(mut s, ch_id, new_key)
+    for ev in seal_events.clone() {
+        emitted.push(ev.clone())
+    }
+    let updated = current.clone()
+    updated.private = true
+    updated.key = .Some(new_key)
+    updated.epoch = next_epoch
+    s.add_channel(updated.clone())?
+    (updated, emitted)
+}
+
+/// Republishes a private channel's metadata sealed under its
+/// held key (Go: updateSealedChannel).
+pub fn Session.update_sealed_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], def: concord.community.ChannelDefinition, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let meta: concord.community.ChannelMetadata = match find_channel_meta(s.clone(), ch_id) {
+        .Some(m) => m,
+        .None => fail .UnknownChannel,
+    }
+    if meta.deleted {
+        fail concord.client.Error.ChannelDeleted
+    }
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(ch_id)
+    let (head, hash): (concord.community.Edition, [u8; 32]) = match head_opt {
+        .Some(pair) => pair,
+        .None => fail .NoEditionHead,
+    }
+    let current: concord.community.Channel = match find_known_channel(s.clone(), ch_id) {
+        .Some(ch) => ch,
+        .None => fail .NoChannelKey,
+    }
+    let key: [u8; 32] = match current.key.clone() {
+        .Some(k) => {
+            if current.private {
+                k
+            } else {
+                fail .NoChannelKey
+            }
+        }
+        .None => fail .NoChannelKey,
+    }
+    let vac = s.require_staff()?
+    let content: Vec<u8> = match sealed_channel_content(def.clone(), ch_id, key, current.epoch, .Some(hash), meta.creator.clone(), meta.public_until) {
+        .Some(c) => c,
+        .None => fail .PublishFailed,
+    }
+    let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskChannel, ch_id, head.version + 1u64, .Some(hash), content, vac, concord.community.edition_binding(s.community_id), ts)?
+    let signer = signer_copy_of(author_key)
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let seal_events = open_sealed_locally(mut s, ch_id, key)
+    for ev in seal_events.clone() {
+        emitted.push(ev.clone())
+    }
+    let updated = current.clone()
+    updated.id = ch_id
+    updated.private = true
+    s.add_channel(updated.clone())?
+    (updated, emitted)
+}

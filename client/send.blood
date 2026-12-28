@@ -1,0 +1,452 @@
+// Chat send path, first slice. Ported from
+// ../concord-go/client/session.go (buildChatRumor,
+// sendChatRumor, SendMessageRumor).
+//
+// Blood adaptation: the pool and signer are explicit parameters
+// (Go reaches them through the Client back-reference); the
+// caller obtains the signer from Client.account_signer. The
+// restricted-channel writer-secret path rides the writers-send
+// slice (no writer secret store yet); quote/subject/media/
+// emoji/role-mention options ride the next send slice.
+namespace concord.client
+
+/// Assembles a chat rumor and resolves its channel key set:
+/// channel/epoch/ms binding tags, an optional CORD-08
+/// expiration tag, and caller-supplied extra tags (Go:
+/// buildChatRumor). The rumor is unsigned; publish seals it.
+pub fn Session.build_chat_rumor(s: Session, channel_id: [u8; 32], kind: nostr.Kind, content: str, at: concord.wire.Millis, expires_at: nostr.Timestamp, extra_tags: Vec<nostr.Tag>) -> (concord.stream.KeySet, nostr.Event) needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let ch: concord.community.Channel = {
+        let found: Option<concord.community.Channel> = .None
+        for cand in s.channels.clone() {
+            if cand.id == channel_id {
+                found = .Some(cand.clone())
+            }
+        }
+        match found {
+            .Some(c) => c,
+            .None => fail .UnknownChannel,
+        }
+    }
+    let epoch: u64 = if ch.private { ch.epoch } else { s.access.root_epoch }
+    let keys = concord.community.chat_keys(s.access.clone(), ch.clone())?
+    let set = keys.key_set()?
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["channel".clone(), persist_hex32(channel_id)] },
+        nostr.Tag { items: ["epoch".clone(), concord.wire.tag_number(epoch)] },
+        concord.wire.ms(at),
+    ]
+    if expires_at.secs != 0i64 {
+        tags.push(concord.ephemeral.tag(expires_at))
+    }
+    for tag in extra_tags.clone() {
+        tags.push(tag.clone())
+    }
+    let rumor = nostr.Event.new()
+    rumor.kind = kind
+    rumor.pubkey = s.account
+    rumor.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    rumor.content = content.clone()
+    rumor.tags = nostr.Tags { items: tags }
+    rumor.id = rumor.get_id()
+    (set, rumor)
+}
+
+/// Seals and publishes one chat message of the session's chat
+/// kind with caller-supplied rumor tags, applying the CORD-08
+/// timer (rumor and wrap both carry the expiration) and
+/// folding the result locally. Returns (wrap, rumor, emitted
+/// events) (Go: sendChatRumor). Fails PublishFailed when no
+/// relay accepts.
+pub fn Session.send_chat_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], kind: nostr.Kind, content: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64, extra_tags: Vec<nostr.Tag>, apply_timer: bool) -> (nostr.Event, nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let timer = s.message_expiration()
+    let expires_at = nostr.Timestamp { secs: 0i64 }
+    let wrap_tags: Vec<nostr.Tag> = []
+    if apply_timer && timer > 0u64 {
+        let ttl_ns: i64 = timer.to_i64() * 1000000000i64
+        expires_at = concord.ephemeral.expiry(nostr.Timestamp { secs: at.v / 1000i64 }, ttl_ns)?
+        wrap_tags.push(concord.ephemeral.tag(expires_at))
+    }
+    let (set, rumor) = s.build_chat_rumor(channel_id, kind, content.clone(), at, expires_at, extra_tags.clone())?
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+    let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer, nostr.Tags { items: wrap_tags })?
+    let accepted = publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone())
+    if !accepted {
+        fail .PublishFailed
+    }
+    let emitted = s.apply_chat(channel_id, rumor.clone(), wrap.pubkey, at)
+    (wrap, rumor, emitted)
+}
+
+/// Seals and publishes a durable chat message with no extra
+/// rumor tags (Go: SendMessageRumor).
+pub fn Session.send_message_rumor_with_tags(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], content: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64, extra_tags: Vec<nostr.Tag>) -> (nostr.Event, nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    s.send_chat_rumor(mut pool, relays, config, channel_id, s.chat_kind, content, at, signer, timeout_ms, extra_tags, true)?
+}
+
+/// Seals and publishes a durable chat message with no extra
+/// rumor tags (Go: SendMessageRumor).
+pub fn Session.send_message_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], content: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    s.send_message_rumor_with_tags(mut pool, relays, config, channel_id, content, at, signer, timeout_ms, [])?
+}
+
+// ---- send options (quote/subject/media/emoji/role mentions) ----
+
+/// The message an inline quote replies to (Go: QuoteRef).
+pub struct QuoteRef {
+    pub id: nostr.ID,
+    pub author: nostr.PubKey,
+}
+
+/// Builds the NIP-C7 q tag for an inline quote (Go: quoteTag).
+pub fn quote_tag(r: QuoteRef) -> nostr.Tag {
+    nostr.Tag { items: ["q".clone(), r.id.hex(), "".clone(), r.author.hex()] }
+}
+
+/// Builds the NIP-14 subject tag, enforcing the 256-byte cap
+/// (Go: subjectTag).
+pub fn subject_tag(subject: str) -> nostr.Tag fails { Error } {
+    if subject.len() > MaxSubjectBytes {
+        fail .SubjectTooLong
+    }
+    nostr.Tag { items: ["subject".clone(), subject.clone()] }
+}
+
+/// Encodes attachments as NIP-92 imeta tags (Go: imetaTagsOf).
+/// Empty fields are omitted so a plain blob stays compact.
+pub fn imeta_tags_of(media: Vec<MediaAttachment>) -> Vec<nostr.Tag> {
+    let out: Vec<nostr.Tag> = []
+    for m in media.clone() {
+        let items: Vec<str> = ["imeta".clone()]
+        if m.url.len() != 0u64 {
+            items.push("url ${m.url}".clone())
+        }
+        if m.mime.len() != 0u64 {
+            items.push("m ${m.mime}".clone())
+        }
+        if m.name.len() != 0u64 {
+            items.push("name ${m.name}".clone())
+        }
+        if m.size != 0u64 {
+            items.push("size ${m.size}".clone())
+        }
+        if m.dim.len() != 0u64 {
+            items.push("dim ${m.dim}".clone())
+        }
+        if m.blurhash.len() != 0u64 {
+            items.push("blurhash ${m.blurhash}".clone())
+        }
+        if m.algorithm.len() != 0u64 {
+            items.push("encryption-algorithm ${m.algorithm}".clone())
+        }
+        if m.key.len() != 0u64 {
+            items.push("decryption-key ${m.key}".clone())
+        }
+        if m.nonce.len() != 0u64 {
+            items.push("decryption-nonce ${m.nonce}".clone())
+        }
+        if m.hash.len() != 0u64 {
+            items.push("ox ${m.hash}".clone())
+        }
+        for fallback in m.fallbacks.clone() {
+            if fallback.len() != 0u64 {
+                items.push("fallback ${fallback}".clone())
+            }
+        }
+        out.push(nostr.Tag { items: items })
+    }
+    out
+}
+
+/// The emoji tags a message must carry for the emojis its
+/// content uses (Go: emojiTagsForContent): only definitions
+/// whose `:shortcode:` appears in the content, each at most
+/// once, validated like emojiTagsOf.
+pub fn emoji_tags_for_content(content: str, emojis: Vec<CustomEmoji>) -> Vec<nostr.Tag> {
+    let out: Vec<nostr.Tag> = []
+    let seen: Vec<str> = []
+    for emoji in emojis.clone() {
+        let dup = false
+        for prior in seen.clone() {
+            if prior == emoji.shortcode {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        let needle = ":${emoji.shortcode}:".clone()
+        if !content.contains(needle.clone()) {
+            continue
+        }
+        if !valid_shortcode(emoji.shortcode.clone()) || !valid_emoji_url(emoji.url.clone()) {
+            continue
+        }
+        seen.push(emoji.shortcode.clone())
+        out.push(nostr.Tag { items: ["emoji".clone(), emoji.shortcode.clone(), emoji.url.clone()] })
+    }
+    out
+}
+
+/// The optional parts of one chat message (Go:
+/// SendMessageOptions).
+pub struct SendOptions {
+    pub quote: Option<QuoteRef>,
+    pub media: Vec<MediaAttachment>,
+    pub subject: str,
+    pub role_mentions: Vec<[u8; 32]>,
+    pub emojis: Vec<CustomEmoji>,
+}
+
+/// An empty SendOptions (Go: SendMessageOptions{}).
+pub fn default_send_options() -> SendOptions {
+    SendOptions {
+        quote: .None,
+        media: [],
+        subject: "".clone(),
+        role_mentions: [],
+        emojis: [],
+    }
+}
+
+/// Sends a chat message with quote, media, subject, role
+/// mentions (at most MaxRoleMentions tags), and content-matched
+/// emoji definitions (Go: SendMessageWithOptions).
+pub fn Session.send_message_with_options(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], content: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64, opts: SendOptions) -> (nostr.Event, nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let tags: Vec<nostr.Tag> = []
+    match opts.quote.clone() {
+        .Some(q) => tags.push(quote_tag(q)),
+        .None => {}
+    }
+    if opts.media.len() != 0u64 {
+        for tag in imeta_tags_of(opts.media.clone()) {
+            tags.push(tag.clone())
+        }
+    }
+    let ri = 0u64
+    while ri < opts.role_mentions.len() && ri < concord.community.MaxRoleMentions {
+        tags.push(nostr.Tag { items: ["role".clone(), persist_hex32(opts.role_mentions[ri])] })
+        ri += 1u64
+    }
+    if opts.subject.len() != 0u64 {
+        tags.push(subject_tag(opts.subject.clone())?)
+    }
+    for tag in emoji_tags_for_content(content.clone(), opts.emojis.clone()) {
+        tags.push(tag.clone())
+    }
+    s.send_message_rumor_with_tags(mut pool, relays, config, channel_id, content, at, signer, timeout_ms, tags)?
+}
+
+// ---- thread replies ----
+
+/// One message a reply points at, as both root and parent
+/// (Go: ThreadRef).
+pub struct ThreadRef {
+    pub id: nostr.ID,
+    pub author: nostr.PubKey,
+    pub kind: nostr.Kind,
+    pub tags: Vec<nostr.Tag>,
+}
+
+/// Builds the NIP-22 comment tags (Go: buildCommentTags): a
+/// reply to a reply inherits the parent's K/E/P root pointer
+/// verbatim; otherwise the root pointer is predicated from the
+/// explicit root. Lowercase k/e/p always name the parent.
+pub fn build_comment_tags(root: ThreadRef, parent: ThreadRef) -> Vec<nostr.Tag> {
+    let tags: Vec<nostr.Tag> = []
+    let inherited = false
+    for tag in parent.tags.clone() {
+        if tag.items.len() >= 1u64 && (tag.items[0u64] == "K" || tag.items[0u64] == "E" || tag.items[0u64] == "P") {
+            tags.push(tag.clone())
+            inherited = true
+        }
+    }
+    if !inherited {
+        tags.push(nostr.Tag { items: ["K".clone(), concord.wire.tag_number(root.kind.v.to_u64())] })
+        tags.push(nostr.Tag { items: ["E".clone(), root.id.hex(), "".clone(), root.author.hex()] })
+        tags.push(nostr.Tag { items: ["P".clone(), root.author.hex()] })
+    }
+    tags.push(nostr.Tag { items: ["k".clone(), concord.wire.tag_number(parent.kind.v.to_u64())] })
+    tags.push(nostr.Tag { items: ["e".clone(), parent.id.hex(), "".clone(), parent.author.hex()] })
+    tags.push(nostr.Tag { items: ["p".clone(), parent.author.hex()] })
+    tags
+}
+
+/// The optional parts of one threaded reply (Go:
+/// ThreadReplyOptions).
+pub struct ThreadReplyOptions {
+    pub quote: Option<QuoteRef>,
+    pub media: Vec<MediaAttachment>,
+    pub emojis: Vec<CustomEmoji>,
+}
+
+/// An empty ThreadReplyOptions (Go: ThreadReplyOptions{}).
+pub fn default_thread_reply_options() -> ThreadReplyOptions {
+    ThreadReplyOptions { quote: .None, media: [], emojis: [] }
+}
+
+/// Seals and publishes one kind-1111 threaded reply with
+/// options (Go: SendThreadReplyWithOptions).
+pub fn Session.send_thread_reply_with_options(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], root: ThreadRef, parent: ThreadRef, content: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64, opts: ThreadReplyOptions) -> (nostr.Event, nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let tags = build_comment_tags(root.clone(), parent.clone())
+    match opts.quote.clone() {
+        .Some(q) => tags.push(quote_tag(q)),
+        .None => {}
+    }
+    if opts.media.len() != 0u64 {
+        for tag in imeta_tags_of(opts.media.clone()) {
+            tags.push(tag.clone())
+        }
+    }
+    for tag in emoji_tags_for_content(content.clone(), opts.emojis.clone()) {
+        tags.push(tag.clone())
+    }
+    s.send_chat_rumor(mut pool, relays, config, channel_id, KindThread, content, at, signer, timeout_ms, tags, true)?
+}
+
+/// Seals and publishes one kind-1111 threaded reply
+/// (Go: SendThreadReply).
+pub fn Session.send_thread_reply(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], root: ThreadRef, parent: ThreadRef, content: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    s.send_thread_reply_with_options(mut pool, relays, config, channel_id, root, parent, content, at, signer, timeout_ms, default_thread_reply_options())?
+}
+
+// ---- ephemeral sends (presence/typing/directive) ----
+
+priv fn publish_ephemeral(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, move set: concord.stream.KeySet, signer: nostr.KeySigner, rumor: nostr.Event, expires_at: nostr.Timestamp, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+    let seal = concord.giftwrap.build_seal_signer(seal_kind, rumor.clone(), signer, set.conv_key)?
+    let conv = set.conv_key
+    let group = concord.giftwrap.group_adapter(set.public_key, move set.secret_key, conv)
+    let wrap = concord.giftwrap.wrap_ephemeral(seal, group, expires_at)?
+    let accepted = publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone())
+    if !accepted {
+        fail .PublishFailed
+    }
+    wrap
+}
+
+priv fn send_channel_set(s: Session, channel_id: [u8; 32]) -> (concord.stream.KeySet, u64) needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let epoch: u64 = match s.channel_epoch(channel_id) {
+        .Some(e) => e,
+        .None => fail .UnknownChannel,
+    }
+    let ch: concord.community.Channel = {
+        let found: Option<concord.community.Channel> = .None
+        for cand in s.channels.clone() {
+            if cand.id == channel_id {
+                found = .Some(cand.clone())
+            }
+        }
+        match found {
+            .Some(c) => c,
+            .None => fail .UnknownChannel,
+        }
+    }
+    let keys = concord.community.chat_keys(s.access.clone(), ch)?
+    let set = keys.key_set()?
+    (set, epoch)
+}
+
+/// Publishes one presence announcement as an ephemeral wrap
+/// and folds it locally (Go: SendPresence).
+pub fn Session.send_presence(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], verb: str, identity: str, broker: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let (set, epoch) = send_channel_set(s.clone(), channel_id)?
+    let rumor = concord.voice.presence_rumor(s.account, channel_id, epoch, verb.clone(), identity.clone(), broker.clone(), at)?
+    let expires_at = nostr.Timestamp { secs: at.v / 1000i64 + concord.voice.StaleAfter / 1000000000i64 }
+    let wrap = publish_ephemeral(mut pool, relays, config, move set, signer, rumor.clone(), expires_at, timeout_ms)?
+    let emitted = s.apply_chat(channel_id, rumor.clone(), wrap.pubkey, at)
+    (wrap, emitted)
+}
+
+/// Publishes one typing indicator as an ephemeral wrap and
+/// folds it locally (Go: SendTyping).
+pub fn Session.send_typing(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.typing.Error, concord.ephemeral.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let (set, epoch) = send_channel_set(s.clone(), channel_id)?
+    let cb: [u8] = channel_id
+    let cid_id: nostr.ID = match nostr.ID.from_slice(cb) {
+        .Some(id) => id,
+        .None => fail .UnknownChannel,
+    }
+    let rumor = concord.typing.rumor(s.account, cid_id, epoch, at)?
+    let expires_at = concord.typing.expiry_for(at)?
+    let wrap = publish_ephemeral(mut pool, relays, config, move set, signer, rumor.clone(), expires_at, timeout_ms)?
+    let emitted = s.apply_chat(channel_id, rumor.clone(), wrap.pubkey, at)
+    (wrap, emitted)
+}
+
+/// Publishes one voice directive as an ephemeral wrap and
+/// folds it locally (Go: SendDirective).
+pub fn Session.send_directive(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], target: nostr.PubKey, verb: str, to: Option<[u8; 32]>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let (set, epoch) = send_channel_set(s.clone(), channel_id)?
+    let rumor = concord.voice.directive_rumor(s.account, channel_id, epoch, target, verb.clone(), to, at)
+    let expires_at = nostr.Timestamp { secs: at.v / 1000i64 + concord.voice.StaleAfter / 1000000000i64 }
+    let wrap = publish_ephemeral(mut pool, relays, config, move set, signer, rumor.clone(), expires_at, timeout_ms)?
+    let emitted = s.apply_chat(channel_id, rumor.clone(), wrap.pubkey, at)
+    (wrap, emitted)
+}
+
+// ---- reactions and deletes ----
+
+/// Seals and publishes a NIP-25 reaction (Go: SendReaction).
+/// Blank content means a like; a `:shortcode:` content with an
+/// image URL attaches the NIP-30 emoji definition.
+pub fn Session.send_reaction(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], target: nostr.ID, target_author: nostr.PubKey, content: str, emoji_url: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if target == nostr.ID.zero() {
+        fail .ReactionTarget
+    }
+    let trimmed = trim_space_str(content.clone())
+    let body: str = if trimmed.len() == 0u64 { "+".clone() } else { content.clone() }
+    let tags: Vec<nostr.Tag> = [nostr.Tag { items: ["e".clone(), target.hex()] }]
+    if target_author != nostr.ZeroPK {
+        tags.push(nostr.Tag { items: ["p".clone(), target_author.hex()] })
+    }
+    if emoji_url.len() != 0u64 && body.len() >= 3u64 && has_prefix(body.clone(), ":".clone()) {
+        let bb: [u8] = body
+        if bb[bb.len() - 1u64] == 58u8 {
+            tags.push(nostr.Tag { items: ["emoji".clone(), body[1u64..body.len() - 1u64].clone(), emoji_url.clone()] })
+        }
+    }
+    s.send_chat_rumor(mut pool, relays, config, channel_id, KindReaction, body, at, signer, timeout_ms, tags, true)?
+}
+
+/// Retracts a reaction with a kind-5 delete (no expiration)
+/// (Go: RetractReaction).
+pub fn Session.retract_reaction(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], reaction_id: nostr.ID, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if reaction_id == nostr.ID.zero() {
+        fail .ReactionTarget
+    }
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["e".clone(), reaction_id.hex()] },
+        nostr.Tag { items: ["k".clone(), concord.wire.tag_number(7u64)] },
+    ]
+    let (wrap, _rumor, emitted) = s.send_chat_rumor(mut pool, relays, config, channel_id, KindDelete, "".clone(), at, signer, timeout_ms, tags, false)?
+    (wrap, emitted)
+}
+
+/// Deletes a chat message by publishing a kind-5 delete
+/// (Go: DeleteMessage). When the target is found in the store
+/// scan, the account must be its author or an authorized
+/// moderator; otherwise the delete publishes unchecked and
+/// receivers judge it.
+pub fn Session.delete_message(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], message_id: nostr.ID, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64, now: concord.wire.Millis) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if message_id == nostr.ID.zero() {
+        fail .MessageTarget
+    }
+    let kind = s.chat_kind
+    let rows = history_rows(s.clone(), channel_id, zero_cursor())?
+    for row in rows.clone() {
+        if row.has_rumor && row.rumor.id == message_id {
+            if !delete_authorized(s.clone(), s.account, row.rumor.pubkey) {
+                fail .MessageAuthor
+            }
+            if row.rumor.kind == KindThread {
+                kind = KindThread
+            }
+        }
+    }
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["e".clone(), message_id.hex()] },
+        nostr.Tag { items: ["k".clone(), concord.wire.tag_number(kind.v.to_u64())] },
+    ]
+    let (wrap, _rumor, emitted) = s.send_chat_rumor(mut pool, relays, config, channel_id, KindDelete, "".clone(), at, signer, timeout_ms, tags, false)?
+    (wrap, emitted)
+}

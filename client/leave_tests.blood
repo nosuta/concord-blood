@@ -1,0 +1,193 @@
+// Leave tombstone tests: local records, the open gate,
+// leave/forget cleanup, and the Guestbook Leave fold.
+namespace concord.client
+
+priv fn lv_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn lv_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn lv_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: [concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 })] }
+    e.id = e.get_id()
+    e
+}
+
+test "local tombstones record merge and clear" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let me = lv_key(1u8).public_key()
+            let cid: [u8; 32] = [7u8; 32]
+            let other: [u8; 32] = [8u8; 32]
+            let c = new_client(default_config())?
+            assert !c.is_left(me, cid)
+            assert local_tombstones_key(me) == "concord/left/${me.hex()}"
+
+            add_local_tombstones(me, [concord.communitylist.Tombstone { community_id: cid, removed_at: 100i64, custom: Map.new() }])?
+            assert c.is_left(me, cid)
+            assert !c.is_left(me, other)
+            // Older removal does not move the marker backward.
+            add_local_tombstones(me, [concord.communitylist.Tombstone { community_id: cid, removed_at: 50i64, custom: Map.new() }])?
+            let stored = load_local_tombstones(me)
+            assert stored.len() == 1u64
+            assert stored[0u64].removed_at == 100i64
+
+            c.clear_local_tombstone(me, cid)?
+            assert !c.is_left(me, cid)
+            assert load_local_tombstones(me).len() == 0u64
+        }
+    }
+}
+
+test "open session is blocked by a local leave tombstone" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = lv_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let held = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            persist_session(held)?
+
+            let c = new_client(default_config())?
+            let _added = c.add_account(move owner)?
+            add_local_tombstones(owner_pub, [concord.communitylist.Tombstone { community_id: cid, removed_at: 1000i64, custom: Map.new() }])?
+            let blocked: bool = try { c.open_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?; false } catch { Error.CommunityLeft => true, _ => false }
+            assert blocked
+            match c.session_for(owner_pub, cid) {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+
+            // Clearing the tombstone (explicit rejoin) opens.
+            c.clear_local_tombstone(owner_pub, cid)?
+            c.open_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            match c.session_for(owner_pub, cid) {
+                .Some(_) => {},
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "leave community forgets records and records tombstone" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = lv_key(1u8)
+            let owner_pub = owner.public_key()
+            let c = new_client(default_config())?
+            let _added = c.add_account(move owner)?
+            let signer = nostr.KeySigner.new(move lv_key(1u8))
+            let at = concord.wire.Millis { v: 1000000i64 }
+            assert c.create_community(owner_pub, default_community_options(), at)?
+            let cid = c.sessions()[0u64].community_id()
+            assert load_access(cid, owner_pub) is .Some(_)
+
+            let pool = nostr.transport.Pool.new()
+            let left: bool = try { c.leave_community(mut pool, lv_config(), owner_pub, cid, at, signer.clone(), 100u64)?; true } catch {
+                _ => false
+            }
+            assert left
+            match c.session_for(owner_pub, cid) {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            match load_access(cid, owner_pub) {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            let refs_empty: bool = try { load_refs()?.len() == 0u64 } catch {
+                _ => false
+            }
+            assert refs_empty
+            assert c.is_left(owner_pub, cid)
+            pool.close("test")
+        }
+    }
+}
+
+test "forget account drops every membership" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = lv_key(1u8)
+            let owner_pub = owner.public_key()
+            let c = new_client(default_config())?
+            let _added = c.add_account(move owner)?
+            let at = concord.wire.Millis { v: 1000000i64 }
+            assert c.create_community(owner_pub, default_community_options(), at)?
+            assert c.create_community(owner_pub, default_community_options(), at)?
+            let ids: Vec<[u8; 32]> = []
+            for sess in c.sessions() {
+                ids.push(sess.community_id())
+            }
+            assert ids.len() == 2u64
+
+            c.forget_account(owner_pub, at)?
+            assert c.sessions().len() == 0u64
+            for id in ids.clone() {
+                assert c.is_left(owner_pub, id)
+                match load_access(id, owner_pub) {
+                    .Some(_) => { assert false },
+                    .None => {},
+                }
+            }
+        }
+    }
+}
+
+test "send leave folds the departure" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let owner = lv_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let join = lv_rumor(owner, concord.community.KindJoinLeave, "join".clone(), 1000i64)
+        let _joined = s.apply_guestbook_rumor(join)
+        match s.member_state(owner_pub) {
+            .Some(st) => assert st.present,
+            .None => { assert false },
+        }
+        let signer = nostr.KeySigner.new(move owner)
+        let pool = nostr.transport.Pool.new()
+        let emitted: Option<Vec<ClientEvent>> = try { .Some(s.send_leave(mut pool, [], lv_config(), concord.wire.Millis { v: 1001000i64 }, signer, 100u64)?) } catch {
+            _ => .None
+        }
+        match emitted {
+            .Some(events) => {
+                let departures = 0u64
+                for ev in events.clone() {
+                    match ev.clone() {
+                        .Membership(m) => {
+                            if m.member == owner_pub && !m.present {
+                                departures += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert departures == 1u64
+            }
+            .None => { assert false },
+        }
+        match s.member_state(owner_pub) {
+            .Some(st) => assert !st.present,
+            .None => { assert false },
+        }
+        pool.close("test")
+    }
+}

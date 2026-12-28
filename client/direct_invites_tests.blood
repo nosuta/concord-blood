@@ -1,0 +1,145 @@
+// Direct invite tests: sent-record store round-trip and
+// upsert, bundle construction (held private selection), and
+// send gates (self, banned, no relays).
+namespace concord.client
+
+priv fn di_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn di_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn di_session(access: concord.community.Access, account: nostr.PubKey) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(account, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: [8u8; 32], private: false, key: .None, epoch: 0u64 })?
+    s.add_channel(concord.community.Channel { id: [9u8; 32], private: true, key: .Some([3u8; 32]), epoch: 2u64 })?
+    s
+}
+
+test "sent direct invite records upsert and sort" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let me = di_key(1u8)
+            let me_pub = me.public_key()
+            let peer = di_key(3u8).public_key()
+            let other = di_key(4u8).public_key()
+            let c = new_client(default_config())?
+            let cid: [u8; 32] = [7u8; 32]
+
+            record_sent_direct_invite(me_pub, SentDirectInvite {
+                community: cid,
+                recipient: peer,
+                label: "old".clone(),
+                channels: [[9u8; 32]],
+                at: concord.wire.Millis { v: 1000i64 },
+            })?
+            record_sent_direct_invite(me_pub, SentDirectInvite {
+                community: cid,
+                recipient: other,
+                label: "".clone(),
+                channels: [],
+                at: concord.wire.Millis { v: 2000i64 },
+            })?
+            let sent = c.sent_direct_invites(me_pub)?
+            assert sent.len() == 2u64
+            assert sent[0u64].recipient == other
+            assert sent[1u64].recipient == peer
+            assert sent[1u64].channels.len() == 1u64
+            assert sent[1u64].channels[0u64] == [9u8; 32]
+            assert sent[1u64].label == "old"
+
+            // Re-send refreshes the row instead of duplicating.
+            record_sent_direct_invite(me_pub, SentDirectInvite {
+                community: cid,
+                recipient: peer,
+                label: "new".clone(),
+                channels: [],
+                at: concord.wire.Millis { v: 3000i64 },
+            })?
+            let sent2 = c.sent_direct_invites(me_pub)?
+            assert sent2.len() == 2u64
+            assert sent2[0u64].recipient == peer
+            assert sent2[0u64].label == "new"
+            assert sent2[0u64].at.v == 3000i64
+        }
+    }
+}
+
+test "invite bundle vends held private channels only" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = di_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = di_session(access.clone(), owner_pub)?
+        let mut_opts = default_invite_options()
+        mut_opts.label = "come".clone()
+        mut_opts.channels = [[9u8; 32], [9u8; 32]]
+        let bundle = s.invite_bundle(mut_opts)?
+        assert bundle.community_id == access.identity.id
+        assert bundle.label == "come"
+        assert bundle.channels.len() == 1u64
+        assert bundle.channels[0u64].id == [9u8; 32]
+        assert bundle.channels[0u64].key == [3u8; 32]
+        assert bundle.channels[0u64].epoch == 2u64
+        match bundle.creator.clone() {
+            .Some(cr) => assert cr == owner_pub,
+            .None => { assert false },
+        }
+        match bundle.control_pk.clone() {
+            .Some(pk) => assert pk == access.control_pk,
+            .None => { assert false },
+        }
+
+        // Public or unknown channel ids refuse.
+        let bad_opts = default_invite_options()
+        bad_opts.channels = [[8u8; 32]]
+        let rejected: bool = try { s.invite_bundle(bad_opts)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "send direct invite gates" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = di_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = di_session(access.clone(), owner_pub)?
+            let c = new_client(default_config())?
+            let _added = c.add_account(move owner)?
+            let signer = nostr.KeySigner.new(move di_key(1u8))
+            let pool = nostr.transport.Pool.new()
+            let at = concord.wire.Millis { v: 1000000i64 }
+            let peer = di_key(3u8).public_key()
+
+            // Self-invite refuses.
+            let self_refused: bool = try { c.send_direct_invite(mut s.clone(), mut pool, di_config(), owner_pub, default_invite_options(), at, signer.clone(), 100u64)?; false } catch { _ => true }
+            assert self_refused
+
+            // Banned recipient refuses.
+            s.state.bans = concord.community.Banlist { members: [peer] }
+            let banned: bool = try { c.send_direct_invite(mut s.clone(), mut pool, di_config(), peer, default_invite_options(), at, signer.clone(), 100u64)?; false } catch { Error.JoinRequestBanned => true, _ => false }
+            assert banned
+
+            // No delivery relays anywhere refuses.
+            s.state.bans = concord.community.Banlist { members: [] }
+            let no_relays: Option<Vec<ClientEvent>> = try { .Some(c.send_direct_invite(mut s.clone(), mut pool, di_config(), peer, default_invite_options(), at, signer.clone(), 100u64)?) } catch {
+                _ => .None
+            }
+            match no_relays {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+            pool.close("test")
+        }
+    }
+}
