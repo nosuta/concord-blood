@@ -66,6 +66,7 @@ pub enum Error {
     RefoundingBusy,
     Refounding,
     RefoundingProgress,
+    Dissolution,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

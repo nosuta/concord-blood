@@ -1,0 +1,98 @@
+// Dissolution. Ported from
+// ../concord-go/pkg/community/dissolve.go (PinsLocator itself
+// lives in locators.blood).
+namespace concord.community
+
+/// The frozen label for a Community's dissolution address
+/// (Go: LabelDissolved).
+pub const LabelDissolved: str = "concord/dissolved"
+
+/// Derives the dissolution tombstone address from the
+/// community_id alone: the group-key pubkey of
+/// group_key("concord/dissolved", community_id, 0…0). No secret
+/// and no epoch are involved, so everyone derives the same stream
+/// address (CORD-02 §9) (Go: DissolvedAddress).
+pub fn dissolved_address(community_id: [u8; 32]) -> nostr.PubKey needs { nostr.Shim } {
+    let derived: Option<concord.ckdf.GroupKey> = try {
+        .Some(concord.ckdf.new_group_key(LabelDissolved, community_id, [0u8; 32], .None)?)
+    } catch {
+        _ => .None,
+    }
+    match derived {
+        .Some(k) => k.public_key,
+        .None => nostr.ZeroPK,
+    }
+}
+
+/// Returns the dissolution plane's key set. Because no secret
+/// feeds the derivation, anyone holding the community_id derives
+/// it: reading is public, and writing is gated only by the
+/// owner's signature on the tombstone itself, never by the
+/// address (CORD-02 §9) (Go: DissolvedKeys).
+pub fn dissolved_keys(community_id: [u8; 32]) -> concord.stream.KeySet needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let key = concord.ckdf.new_group_key(LabelDissolved, community_id, [0u8; 32], .None)?
+    concord.stream.KeySet { public_key: key.public_key, secret_key: key.secret_key, conv_key: key.conv_key }
+}
+
+/// Builds the chainless, owner-signed dissolution tombstone: a
+/// kind 3308 edition carrying only vsk 10 and the community_id
+/// eid, with no version and no chain (CORD-02 §9). Presence is
+/// the state (Go: DissolvedRumor).
+pub fn dissolved_rumor(owner: nostr.PubKey, community_id: [u8; 32], created_at: nostr.Timestamp) -> nostr.Event {
+    let rumor = nostr.Event.new()
+    rumor.kind = EditionKind
+    rumor.pubkey = owner
+    rumor.created_at = created_at
+    rumor.content = "".clone()
+    rumor.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["vsk".clone(), concord.wire.tag_number(VskDissolved)] },
+        nostr.Tag { items: ["eid".clone(), hex32(community_id)] },
+    ] }
+    rumor.id = rumor.get_id()
+    rumor
+}
+
+/// Checks a tombstone against the Community it must kill: it must
+/// be a kind 3308 rumor, signed by the owner the community_id
+/// commits to (checked by the caller holding the owner), and name
+/// exactly this Community via eid. The all-zero eid earlier
+/// revisions used is refused (CORD-02 §9) (Go: VerifyDissolved).
+pub fn verify_dissolved(rumor: nostr.Event, owner: nostr.PubKey, community_id: [u8; 32]) -> () fails { Error } {
+    if rumor.kind != EditionKind || !rumor.check_id() {
+        fail .NotEdition
+    }
+    if rumor.pubkey != owner {
+        fail .Dissolution
+    }
+    let vsk_found: Option<u64> = .None
+    let eid: [u8; 32] = [0u8; 32]
+    let eid_found = false
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() < 2u64 {
+            fail .Dissolution
+        }
+        if tag.items[0u64] == "vsk" {
+            let parsed: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => vsk_found = .Some(n),
+                .None => fail .Dissolution,
+            }
+        } else if tag.items[0u64] == "eid" {
+            let .Some(id) = parse_hex32(tag.items[1u64].clone()) else { fail .Dissolution }
+            eid = id
+            eid_found = true
+        } else if tag.items[0u64] == "ev" || tag.items[0u64] == "ep" || tag.items[0u64] == "vac" {
+            fail .Dissolution // chainless
+        }
+    }
+    match vsk_found {
+        .Some(vsk) => {
+            if vsk != VskDissolved || !eid_found || eid != community_id {
+                fail .Dissolution
+            }
+        }
+        .None => fail .Dissolution,
+    }
+}

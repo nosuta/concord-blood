@@ -1,0 +1,37 @@
+// Ported from ../concord-go/pkg/community/dissolve_test.go
+// (the locators half is covered by locators_tests.blood).
+namespace concord.community
+
+test "locators and dissolution" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = new_access(owner_pub)?
+        let id = access.identity.id
+
+        let address = dissolved_address(id)
+        assert address != nostr.ZeroPK
+        assert address != dissolved_address(fold_id(2u8))
+        let keys = dissolved_keys(id)?
+        assert keys.public_key == address
+
+        let tombstone = dissolved_rumor(owner_pub, id, nostr.Timestamp { secs: 100i64 })
+        verify_dissolved(tombstone.clone(), owner_pub, id)?
+        let rejected_wrong_owner: bool = try { verify_dissolved(tombstone.clone(), fold_key(2u8).public_key(), id)?; false } catch { _ => true }
+        assert rejected_wrong_owner
+        let rejected_wrong_community: bool = try { verify_dissolved(tombstone.clone(), owner_pub, fold_id(9u8))?; false } catch { _ => true }
+        assert rejected_wrong_community
+        // The all-zero eid earlier revisions used must be refused.
+        let zero = dissolved_rumor(owner_pub, [0u8; 32], nostr.Timestamp { secs: 100i64 })
+        let rejected_zero: bool = try { verify_dissolved(zero, owner_pub, id)?; false } catch { _ => true }
+        assert rejected_zero
+
+        assert grant_locator(id, owner_pub) != [0u8; 32]
+        assert banlist_locator(id) != [0u8; 32]
+        let pins = pins_locator(id, fold_id(7u8))
+        assert pins != [0u8; 32]
+        assert pins == pins_locator(id, fold_id(7u8))
+        assert pins != pins_locator(id, fold_id(8u8))
+        assert pins != pins_locator(fold_id(9u8), fold_id(7u8))
+    }
+}

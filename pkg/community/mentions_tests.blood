@@ -1,0 +1,171 @@
+// Ported from ../concord-go/pkg/community/mentions_test.go.
+// Helpers live in fold_tests/guestbook_tests.blood (same package).
+namespace concord.community
+
+priv fn mention_fixture() -> (State, Access, nostr.SecretKey, [u8; 32], [u8; 32], nostr.PubKey) needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let (st, access, owner) = v2_test_state()?
+    let cid = access.identity.id
+    let every_content = Everyone { permissions: EveryoneDefaultPerms, legacy: [] }.encode()
+    let (every_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_locator(cid), 1u64, .None, every_content, .None)?
+    st.apply_edition(every_ed.rumor.clone())?
+    let mod_role = fold_id(0xa1u8)
+    let staff_role = fold_id(0xb2u8)
+    let mod_content = v2_role(mod_role, "Mods", "M", PermManageMessages, true).encode()
+    let mod_role_lit = RoleV2 {
+        role_id: mod_role,
+        name: "Mods".clone(),
+        rank: "M".clone(),
+        permissions: PermManageMessages,
+        color: 7u32,
+        display: false,
+        mentionable: true,
+        deleted: false,
+        extra: Map.new(),
+    }
+    let _ = mod_content
+    let mod_content2 = mod_role_lit.encode()
+    let (mod_ed, _mh) = v2_test_edition(access.clone(), owner, VskRoleV2, mod_role, 1u64, .None, mod_content2, .None)?
+    st.apply_edition(mod_ed.rumor.clone())?
+    let staff_content = v2_role(staff_role, "Staff", "N", PermBan, false).encode()
+    let (staff_ed, _sh) = v2_test_edition(access.clone(), owner, VskRoleV2, staff_role, 1u64, .None, staff_content, .None)?
+    st.apply_edition(staff_ed.rumor.clone())?
+    (st, access, owner, mod_role, staff_role, fold_key(7u8).public_key())
+}
+
+priv fn mention_rumor(author: nostr.PubKey, content: str, ids: Vec<[u8; 32]>) -> nostr.Event {
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["channel".clone(), "00".clone()] },
+        nostr.Tag { items: ["epoch".clone(), "0".clone()] },
+        nostr.Tag { items: ["ms".clone(), "0".clone()] },
+    ]
+    for id in ids.clone() {
+        tags.push(nostr.Tag { items: ["role".clone(), hex32(id)] })
+    }
+    let ev = nostr.Event.new()
+    ev.kind = nostr.KindSimpleGroupChatMessage
+    ev.pubkey = author
+    ev.created_at = nostr.Timestamp { secs: 1700000000i64 }
+    ev.content = content.clone()
+    ev.tags = nostr.Tags { items: tags }
+    ev.id = ev.get_id()
+    ev
+}
+
+test "role mentions" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner, mod_role, staff_role, reader) = mention_fixture()?
+        let cid = access.identity.id
+        // The reader holds both Roles; the message author holds neither.
+        let members: Vec<nostr.PubKey> = [reader, fold_key(9u8).public_key()]
+        for member in members.clone() {
+            let g = Grant { member: member, role_ids: [mod_role, staff_role], control_wrap: [] }.encode()?
+            let (ed, _h) = v2_test_edition(access.clone(), owner, VskGrant, grant_locator(cid, member), 1u64, .None, g, .None)?
+            st.apply_edition(ed.rumor.clone())?
+        }
+        let author = fold_key(6u8).public_key()
+        let rumor = mention_rumor(author, "hello @Mods and @Staff", [mod_role, staff_role])
+        let got = st.role_mentions(rumor.clone(), reader)
+        assert got.len() == 1u64
+        assert got[0u64].role_id == mod_role
+        assert got[0u64].color == 7u32
+
+        // Text binding: the tag alone is not a ping. Lowercase @staff
+        // does not name the Role byte for byte (§8).
+        let got2 = st.role_mentions(mention_rumor(author, "hello @Mods @staff", [mod_role, staff_role]), reader)
+        assert got2.len() == 1u64
+        let got3 = st.role_mentions(mention_rumor(author, "hello role tags only", [mod_role]), reader)
+        assert got3.len() == 0u64
+
+        // MENTION_EVERYONE from the author makes the non-mentionable
+        // Role ping.
+        let (_pos, perms) = st.roster.rank(author)
+        assert perms & PermMentionEveryone == 0u64
+        let everyone_role_id = fold_id(0xc3u8)
+        let everyone_content = v2_role(everyone_role_id, "Ping", "L", PermMentionEveryone, false).encode()
+        let (everyone_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_role_id, 1u64, .None, everyone_content, .None)?
+        st.apply_edition(everyone_ed.rumor.clone())?
+        let grant_content = Grant { member: author, role_ids: [everyone_role_id], control_wrap: [] }.encode()?
+        let (grant_ed, _gh) = v2_test_edition(access.clone(), owner, VskGrant, grant_locator(cid, author), 1u64, .None, grant_content, .None)?
+        st.apply_edition(grant_ed.rumor.clone())?
+        let got4 = st.role_mentions(mention_rumor(author, "hey @Staff", [staff_role]), reader)
+        assert got4.len() == 1u64
+
+        // A reader who does not hold the Role is never pinged.
+        let stranger = fold_key(11u8).public_key()
+        assert st.role_mentions(rumor.clone(), stranger).len() == 0u64
+        // An Edit pings nobody; a banned author pings nobody.
+        let edit = rumor.clone()
+        edit.kind = KindEdit
+        edit.id = edit.get_id()
+        assert st.role_mentions(edit, reader).len() == 0u64
+        let ban_content = Banlist { members: [author] }.encode()?
+        let (ban_ed, _bh) = v2_test_edition(access.clone(), owner, VskBanlist, banlist_locator(cid), 1u64, .None, ban_content, .None)?
+        st.apply_edition(ban_ed.rumor.clone())?
+        assert st.role_mentions(mention_rumor(author, "hello @Mods", [mod_role]), reader).len() == 0u64
+    }
+}
+
+test "mentions everyone" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner, _mod_role, _staff_role, _reader) = mention_fixture()?
+        let cid = access.identity.id
+        let owner_pub = owner.public_key()
+        let author = fold_key(6u8).public_key()
+        // The owner always holds MENTION_EVERYONE.
+        assert st.mentions_everyone(mention_rumor(owner_pub, "hi @everyone", []))
+        // A plain member's @everyone is inactive.
+        assert !st.mentions_everyone(mention_rumor(author, "hi @everyone", []))
+        let negatives: Vec<str> = ["mail@everyone.com".clone(), "@everyone_team".clone(), "@everyone2".clone(), "@Everyone".clone(), "hello".clone()]
+        for content in negatives.clone() {
+            assert !st.mentions_everyone(mention_rumor(owner_pub, content.clone(), []))
+        }
+        let positives: Vec<str> = ["@everyone".clone(), "hey @everyone!".clone(), "(@everyone)".clone()]
+        for content in positives.clone() {
+            assert st.mentions_everyone(mention_rumor(owner_pub, content.clone(), []))
+        }
+        // A Role carrying MENTION_EVERYONE activates the ping for its holder.
+        let ping_role_id = fold_id(0xc3u8)
+        let ping_content = v2_role(ping_role_id, "Ping", "L", PermMentionEveryone, false).encode()
+        let (ping_ed, _ph) = v2_test_edition(access.clone(), owner, VskRoleV2, ping_role_id, 1u64, .None, ping_content, .None)?
+        st.apply_edition(ping_ed.rumor.clone())?
+        let grant_content = Grant { member: author, role_ids: [ping_role_id], control_wrap: [] }.encode()?
+        let (grant_ed, _gh) = v2_test_edition(access.clone(), owner, VskGrant, grant_locator(cid, author), 1u64, .None, grant_content, .None)?
+        st.apply_edition(grant_ed.rumor.clone())?
+        assert st.mentions_everyone(mention_rumor(author, "hey @everyone", []))
+        // An Edit never pings anew, and a banned author never pings.
+        let edit = mention_rumor(author, "hey @everyone", [])
+        edit.kind = KindEdit
+        edit.id = edit.get_id()
+        assert !st.mentions_everyone(edit)
+        let ban_content = Banlist { members: [author] }.encode()?
+        let (ban_ed, _bh) = v2_test_edition(access.clone(), owner, VskBanlist, banlist_locator(cid), 1u64, .None, ban_content, .None)?
+        st.apply_edition(ban_ed.rumor.clone())?
+        assert !st.mentions_everyone(mention_rumor(author, "hey @everyone", []))
+    }
+}
+
+test "parse role mentions cap and validation" {
+    provide { nostr.Shim } {
+    let ids: Vec<[u8; 32]> = []
+    let i = 0u64
+    while i < MaxRoleMentions + 5u64 {
+        ids.push(fold_id((i + 1u64).to_u8()))
+        i += 1u64
+    }
+    let rumor = mention_rumor(fold_key(6u8).public_key(), "text", ids.clone())
+    assert parse_role_mentions(rumor).len() == MaxRoleMentions
+    let bad = nostr.Event.new()
+    bad.kind = nostr.KindSimpleGroupChatMessage
+    let g_tag = "".clone()
+    let gi = 0u64
+    while gi < 64u64 {
+        g_tag.push("g")
+        gi += 1u64
+    }
+    bad.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["role".clone(), "ABC".clone()] },
+        nostr.Tag { items: ["role".clone(), g_tag] },
+    ] }
+    assert parse_role_mentions(bad).len() == 0u64
+    }
+}

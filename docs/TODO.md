@@ -217,8 +217,12 @@ are this repo's gate (see AGENTS.md).
       compaction, channel rekeys, and the guestbook snapshot as a
       resumable staged publication with durable progress
       checkpoints).
+      Dissolution and mentions landed too (`dissolve.blood`,
+      `mentions.blood`).
       Remaining:
-      dissolution, mentions, disappearing messages. Port fold vectors
+      disappearing-message enforcement (the timer codec and
+      metadata field landed with the foundation; expiry
+      enforcement rides the client chat plane). Port fold vectors
       before the fold itself. `invite` direct/list layers and
       `join` ride on this (`pins`, voice KeysFor/Room, rekey
       RollAccess/Vac, and discover + the invite link/bundle

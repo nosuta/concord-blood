@@ -1,0 +1,163 @@
+// Mentions. Ported from
+// ../concord-go/pkg/community/mentions.go.
+namespace concord.community
+
+/// CORD-03 §3's cap on role tags in one message
+/// (Go: MaxRoleMentions).
+pub const MaxRoleMentions: u64 = 16u64
+
+/// The Chat-plane Edit rumor (CORD-02 Appendix B). An Edit never
+/// pings anew, even if a caller copies role tags into it (§8)
+/// (Go: KindEdit).
+pub const KindEdit: nostr.Kind = nostr.Kind { v: 3302u16 }
+
+/// A Role a message named and the details a notifier needs to
+/// render the ping (CORD-04 §8) (Go: RoleMention).
+@derive(Eq)
+pub struct RoleMention {
+    pub role_id: [u8; 32],
+    pub name: str,
+    pub color: u32,
+}
+
+/// Reads the first MaxRoleMentions distinct, well-formed role
+/// tags. A tag must be 64 lowercase hex characters; anything else
+/// is skipped (§8). The order is tag order, which is what a
+/// reader uses for the cap (Go: ParseRoleMentions).
+pub fn parse_role_mentions(rumor: nostr.Event) -> Vec<[u8; 32]> {
+    if rumor.kind == KindEdit {
+        return []
+    }
+    let out: Vec<[u8; 32]> = []
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() < 2u64 || tag.items[0u64] != "role" || out.len() == MaxRoleMentions {
+            continue
+        }
+        let .Some(id) = parse_hex32(tag.items[1u64].clone()) else { continue }
+        let dup = false
+        for seen in out.clone() {
+            if seen == id { dup = true }
+        }
+        if dup {
+            continue
+        }
+        out.push(id)
+    }
+    out
+}
+
+priv fn mention_token_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 47u8 || b == 64u8
+}
+
+/// Whether content names @everyone as a token. The spelling is
+/// byte-exact, like a Role name (CORD-04 §8), and must not be
+/// embedded in an email-like or path token or continue as a
+/// longer identifier (Go: mentionsEveryoneText).
+pub fn mentions_everyone_text(content: str) -> bool {
+    let b = bytes_of(content)
+    let needle = bytes_of("@everyone")
+    let start = 0u64
+    while start + needle.len() <= b.len() {
+        let mut_match = true
+        let k = 0u64
+        while k < needle.len() {
+            if b[start + k] != needle[k] {
+                mut_match = false
+            }
+            k += 1u64
+        }
+        if mut_match {
+            let end = start + needle.len()
+            let before_ok = start == 0u64 || !mention_token_byte(b[start - 1u64])
+            let after_ok = end >= b.len() || !mention_token_byte(b[end])
+            if before_ok && after_ok {
+                return true
+            }
+        }
+        start += 1u64
+    }
+    false
+}
+
+/// Whether rumor carries an effective @everyone ping: the text
+/// names @everyone and the author holds MENTION_EVERYONE
+/// server-wide (the owner always does) — CORD-04 §3. A banned
+/// author's post and an Edit never ping anew (CORD-04 §8)
+/// (Go: State.MentionsEveryone).
+pub fn State.mentions_everyone(s: State, rumor: nostr.Event) -> bool {
+    if rumor.kind == KindEdit || s.bans.banned(rumor.pubkey) {
+        return false
+    }
+    if !mentions_everyone_text(rumor.content.clone()) {
+        return false
+    }
+    if rumor.pubkey == s.access.identity.owner {
+        return true
+    }
+    let (_pos, author_perms) = s.roster.rank(rumor.pubkey)
+    author_perms & PermMentionEveryone != 0u64
+}
+
+/// The mentions that should notify reader. A role tag only counts
+/// when the text beside it names the Role as "@" followed by its
+/// CURRENT name byte for byte (so a stripped or renamed Role never
+/// pings unseen). The Role must stand and the reader must hold
+/// it; the author must not be banned, and either the Role is
+/// mentionable or the author holds MENTION_EVERYONE server-wide
+/// (the owner always does) — CORD-04 §8 (Go: State.RoleMentions).
+pub fn State.role_mentions(s: State, rumor: nostr.Event, reader: nostr.PubKey) -> Vec<RoleMention> {
+    let ids = parse_role_mentions(rumor.clone())
+    if ids.len() == 0u64 || s.bans.banned(rumor.pubkey) {
+        return []
+    }
+    let stands = s.roster.roles()
+    let held: Vec<[u8; 32]> = []
+    if reader == s.access.identity.owner {
+        // The owner outranks and effectively holds every Role
+        // (§3), but MemberRoles returns nothing for them by
+        // definition.
+        for role in stands.clone() {
+            held.push(role.role_id)
+        }
+    }
+    for role in s.roster.member_roles(reader) {
+        held.push(role.role_id)
+    }
+    let (_pos, author_perms) = s.roster.rank(rumor.pubkey)
+    let mention_everyone = rumor.pubkey == s.access.identity.owner || author_perms & PermMentionEveryone != 0u64
+
+    let out: Vec<RoleMention> = []
+    for id in ids.clone() {
+        let role_found: Option<Role> = .None
+        for role in stands.clone() {
+            if role.role_id == id {
+                role_found = .Some(role.clone())
+            }
+        }
+        let role = match role_found {
+            .Some(r) => r,
+            .None => continue,
+        }
+        if role.deleted {
+            continue
+        }
+        let is_held = false
+        for held_id in held.clone() {
+            if held_id == id { is_held = true }
+        }
+        if !is_held {
+            continue
+        }
+        if !role.mentionable && !mention_everyone {
+            continue
+        }
+        let needle = "@".clone()
+        needle.push(role.name.clone())
+        if !rumor.content.contains(needle) {
+            continue
+        }
+        out.push(RoleMention { role_id: id, name: role.name.clone(), color: role.color })
+    }
+    out
+}
