@@ -1,0 +1,236 @@
+// Ported from ../concord-go/pkg/community/v2fold_test.go
+// (activation/rank, marked enforcement, fork tiebreak, role
+// deletion terminal, legacy channel filter). Fork arrival order,
+// ban-voids, step-down, sealed-standing-data, and snapshot-restore
+// tests land in follow-ups. Helpers live in fold_tests.blood.
+namespace concord.community
+
+// Builds a rumor the way a Roles v2 client does: vsk 13..18
+// editions are marked (bound to this Community), older kinds are
+// not (Go: v2TestEdition). Returns the verified edition and hash.
+priv fn v2_test_edition(access: Access, actor: nostr.SecretKey, vsk: u64, eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: str, vac: Option<Vac>) -> (Edition, [u8; 32]) needs { nostr.Shim } fails { Error } {
+    let created = nostr.Timestamp { secs: (1700000000i64 + version.to_i64()) }
+    let content_bytes = bytes_of(content)
+    let rumor = if vsk13plus(vsk) {
+        edition_rumor_marked(actor.public_key(), vsk, eid, version, prev, content_bytes, vac, edition_binding(access.identity.id), created)?
+    } else {
+        edition_rumor(actor.public_key(), vsk, eid, version, prev, content_bytes, vac, created)?
+    }
+    verify_edition(rumor)?
+}
+
+priv fn v2_test_state() -> (State, Access, nostr.SecretKey) needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let owner = fold_key(1u8)
+    let access = new_access(owner.public_key())?
+    let st = new_state(access.clone(), concord.wire.Millis { v: 0i64 })?
+    (st, access, owner)
+}
+
+priv fn v2_role(id: [u8; 32], name: str, rank: str, perms: u64, display: bool) -> RoleV2 {
+    RoleV2 {
+        role_id: id,
+        name: name.clone(),
+        rank: rank.clone(),
+        permissions: perms,
+        color: 0u32,
+        display: display,
+        mentionable: false,
+        deleted: false,
+        extra: Map.new(),
+    }
+}
+
+test "roles v2 activation and rank" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = v2_test_state()?
+        let cid = access.identity.id
+        let mod_key = fold_key(6u8)
+        let mod_role = fold_id(0xa1u8)
+        let other_role = fold_id(0xb2u8)
+        let role_content = v2_role(mod_role, "Mods", "M", PermManageRoles | PermBan, true).encode()
+
+        // Before activation a marked vsk 13 Role by anyone is
+        // refused: the legacy fold knows no bit that can authorize
+        // a vsk 13 edition.
+        let (pre, _ph) = v2_test_edition(access.clone(), mod_key, VskRoleV2, mod_role, 1u64, .None, role_content.clone(), .None)?
+        let rejected_pre: bool = try { st.apply_edition(pre.rumor.clone())?; false } catch { _ => true }
+        assert rejected_pre
+
+        // The owner's @everyone activates Roles v2 and carries the
+        // standing Channel list (CORD-04 §2).
+        let every_content = Everyone { permissions: EveryoneDefaultPerms, legacy: [fold_id(0x5cu8)] }.encode()
+        let (every_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_locator(cid), 1u64, .None, every_content, .None)?
+        st.apply_edition(every_ed.rumor.clone())?
+        assert st.roster.roles_v2_active()
+
+        // Owner publishes the Role, then grants it to the mod.
+        let (role_ed, _rh) = v2_test_edition(access.clone(), owner, VskRoleV2, mod_role, 1u64, .None, role_content.clone(), .None)?
+        st.apply_edition(role_ed.rumor.clone())?
+        let grant_content = Grant { member: mod_key.public_key(), role_ids: [mod_role], control_wrap: [] }.encode()?
+        let (grant_ed, _gh) = v2_test_edition(access.clone(), owner, VskGrant, grant_locator(cid, mod_key.public_key()), 1u64, .None, grant_content, .None)?
+        st.apply_edition(grant_ed.rumor.clone())?
+
+        let (pos, perms) = st.roster.rank(mod_key.public_key())
+        assert pos != 0u32
+        assert pos != std.u32.MAX
+        assert perms & PermManageRoles != 0u64
+        assert perms & EveryoneDefaultPerms == EveryoneDefaultPerms
+        let roles = st.roster.member_roles(mod_key.public_key())
+        assert roles.len() == 1u64
+        assert roles[0u64].rank_key == "M"
+        assert roles[0u64].scope_server
+        assert st.roster.can_act(mod_key.public_key(), fold_key(7u8).public_key(), PermBan)
+        assert !st.roster.can_act(mod_key.public_key(), owner.public_key(), PermBan)
+
+        // Downward support: the mod may create a Role BELOW rank M,
+        // but not one at or above their own rank (§3).
+        let helpers_content = v2_role(other_role, "Helpers", "N", PermManageMessages, false).encode()
+        let (helpers_ed, _hh) = v2_test_edition(access.clone(), mod_key, VskRoleV2, other_role, 1u64, .None, helpers_content, .None)?
+        st.apply_edition(helpers_ed.rumor.clone())?
+        let above_id = fold_id(0xc3u8)
+        let above_content = v2_role(above_id, "Admins", "L", PermManageRoles, false).encode()
+        let (above_ed, _ah) = v2_test_edition(access.clone(), mod_key, VskRoleV2, above_id, 1u64, .None, above_content, .None)?
+        let rejected_above: bool = try { st.apply_edition(above_ed.rumor.clone())?; false } catch { Error.Unauthorized => true, _ => ? }
+        assert rejected_above
+    }
+}
+
+test "roles v2 marked enforcement" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = v2_test_state()?
+        let cid = access.identity.id
+        let role_id = fold_id(0xa1u8)
+        let content = v2_role(role_id, "Mods", "M", PermManageRoles, false).encode()
+        let owner_pub = owner.public_key()
+
+        // An unmarked vsk 13 edition is never valid (CORD-04 §1).
+        let unmarked = edition_rumor(owner_pub, VskRoleV2, role_id, 1u64, .None, bytes_of(content.clone()), .None, nostr.Timestamp { secs: 1700000000i64 })?
+        let rejected_unmarked: bool = try { st.apply_edition(unmarked)?; false } catch { _ => true }
+        assert rejected_unmarked
+
+        // A marked edition bound to another Community is refused,
+        // even by the owner.
+        let foreign_binding = edition_binding(cid)
+        foreign_binding[0u64] = 255u8 - foreign_binding[0u64]
+        let foreign = edition_rumor_marked(owner_pub, VskRoleV2, role_id, 1u64, .None, bytes_of(content), .None, foreign_binding, nostr.Timestamp { secs: 1700000000i64 })?
+        let rejected_foreign: bool = try { st.apply_edition(foreign)?; false } catch { _ => true }
+        assert rejected_foreign
+    }
+}
+
+test "roles v2 fork tiebreak and extended branch" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = new_access(owner_pub)?
+        let v = new_roles_v2(access.identity.id, owner_pub)
+        let role_id = fold_id(0xa1u8)
+        let mod_key = fold_key(6u8)
+        let admin_key = fold_key(7u8)
+        let content = v2_role(role_id, "Mods", "M", PermManageRoles, false).encode()
+
+        // Seed ranks for both signers via a grant at rank M.
+        let signer_seeds: Vec<u8> = [6u8, 7u8]
+        for seed in signer_seeds.clone() {
+            let sk = fold_key(seed)
+            let g = Grant { member: sk.public_key(), role_ids: [role_id], control_wrap: [] }.encode()?
+            let (ge, gh) = v2_test_edition(access.clone(), owner, VskGrant, grant_locator(access.identity.id, sk.public_key()), 1u64, .None, g, .None)?
+            v.apply(ge, gh)?
+        }
+        // Two rival vsk 13 editions at version 1, from signers of
+        // different rank. Both signers tie on rank (same Role), so
+        // the lower rumor id must decide.
+        let (ed_a, hash_a) = v2_test_edition(access.clone(), mod_key, VskRoleV2, role_id, 1u64, .None, content.clone(), .None)?
+        let (ed_b, hash_b) = v2_test_edition(access.clone(), admin_key, VskRoleV2, role_id, 1u64, .None, content.clone(), .None)?
+        assert ed_a.rumor.id != ed_b.rumor.id
+        v.apply(ed_a.clone(), hash_a)?
+        v.apply(ed_b.clone(), hash_b)?
+        let want_id = if id_less(ed_b.rumor.id.bytes, ed_a.rumor.id.bytes) {
+            ed_b.rumor.id
+        } else {
+            ed_a.rumor.id
+        }
+        match v.head(role_id) {
+            .Some(head) => assert head.edition.rumor.id == want_id,
+            .None => { assert false },
+        }
+
+        // A child that extends one branch settles the fork.
+        let (rival, rival_hash) = v2_test_edition(access.clone(), owner, VskRoleV2, role_id, 1u64, .None, content.clone(), .None)?
+        v.apply(rival, rival_hash)?
+        let (extension, ext_hash) = v2_test_edition(access.clone(), mod_key, VskRoleV2, role_id, 2u64, .Some(hash_a), content.clone(), .None)?
+        v.apply(extension, ext_hash)?
+        match v.head(role_id) {
+            .Some(head) => {
+                assert head.edition.version == 2u64
+                assert head.hash == ext_hash
+            }
+            .None => { assert false },
+        }
+    }
+}
+
+test "roles v2 role deletion is terminal" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = v2_test_state()?
+        let cid = access.identity.id
+        let every_content = Everyone { permissions: EveryoneDefaultPerms, legacy: [fold_id(0x5cu8)] }.encode()
+        let (every_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_locator(cid), 1u64, .None, every_content, .None)?
+        st.apply_edition(every_ed.rumor.clone())?
+        let role_id = fold_id(0xa1u8)
+        let live_content = v2_role(role_id, "Mods", "M", PermManageRoles, false).encode()
+        let (live_ed, live_hash) = v2_test_edition(access.clone(), owner, VskRoleV2, role_id, 1u64, .None, live_content, .None)?
+        st.apply_edition(live_ed.rumor.clone())?
+        let deleted_role = RoleV2 {
+            role_id: role_id,
+            name: "".clone(),
+            rank: "".clone(),
+            permissions: 0u64,
+            color: 0u32,
+            display: false,
+            mentionable: false,
+            deleted: true,
+            extra: Map.new(),
+        }
+        let deleted_content = deleted_role.encode()
+        let (del_ed, del_hash) = v2_test_edition(access.clone(), owner, VskRoleV2, role_id, 2u64, .Some(live_hash), deleted_content, .None)?
+        st.apply_edition(del_ed.rumor.clone())?
+        match st.fold.head(role_id) {
+            .Some((_e, current)) => assert current == del_hash,
+            .None => { assert false },
+        }
+        // An authorized later edition cannot revive the id (§2).
+        let revive_content = v2_role(role_id, "Mods again", "M", PermManageRoles, false).encode()
+        let (revive_ed, _rh) = v2_test_edition(access.clone(), owner, VskRoleV2, role_id, 3u64, .Some(del_hash), revive_content, .None)?
+        st.apply_edition(revive_ed.rumor.clone())?
+        for role in st.roster.roles() {
+            assert role.role_id != role_id
+        }
+    }
+}
+
+test "roles v2 legacy channel filter" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = v2_test_state()?
+        let cid = access.identity.id
+        let listed = fold_id(0x5cu8)
+        let foreign = fold_id(0x99u8)
+        let every_content = Everyone { permissions: EveryoneDefaultPerms, legacy: [listed] }.encode()
+        let (every_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_locator(cid), 1u64, .None, every_content, .None)?
+        st.apply_edition(every_ed.rumor.clone())?
+        let content = "{\"name\":\"channel\",\"private\":false}"
+        let owner_pub = owner.public_key()
+
+        // An unmarked edition for an unlisted Channel is refused
+        // even when the owner signs it.
+        let unmarked = edition_rumor(owner_pub, VskChannel, foreign, 1u64, .None, bytes_of(content.clone()), .None, nostr.Timestamp { secs: 1700000000i64 })?
+        let rejected_unmarked: bool = try { st.apply_edition(unmarked)?; false } catch { _ => true }
+        assert rejected_unmarked
+        // The listed Channel still reads as before.
+        let listed_ed = edition_rumor(owner_pub, VskChannel, listed, 1u64, .None, bytes_of(content.clone()), .None, nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(listed_ed)?
+        // A properly marked Channel edition needs no legacy listing.
+        let marked = edition_rumor_marked(owner_pub, VskChannel, foreign, 1u64, .None, bytes_of(content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(marked)?
+    }
+}

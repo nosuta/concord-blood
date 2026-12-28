@@ -190,7 +190,11 @@ are this repo's gate (see AGENTS.md).
       with synced-citation kicks, snapshot seeding, observe,
       attributions, timeouts and nicknames; snapshot Build waits
       for the plane-stream slice).
-      Remaining:
+      Roles v2 landed too (`v2fold.blood`: rank-key authority,
+      downward support, sealed Tenures, DAG fork settlement by
+      extension/authority/rumor-id, v2 authorize, rolesView;
+      Roster.v2 and Fold.v2 are kept in sync by State).
+      Remaining: v2 writer-set resolution (`v2writer.go`),
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and

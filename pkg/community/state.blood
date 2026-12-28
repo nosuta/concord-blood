@@ -72,10 +72,13 @@ pub struct WritersEntry {
 pub fn new_state(a: Access, now: concord.wire.Millis) -> State needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     a.validate()?
     let roster = new_roster(a.identity.id, a.identity.owner)
+    let shared_v2 = new_roles_v2(a.identity.id, a.identity.owner)
+    let roster = roster.with_v2(shared_v2.clone())
+    let fold = new_fold().with_v2(shared_v2)
     State {
         access: a.clone(),
         roster: roster.clone(),
-        fold: new_fold(),
+        fold: fold,
         guest: new_guestbook_fold(now, roster, a.identity.owner),
         bans: Banlist { members: [] },
         meta: .None,
@@ -89,6 +92,18 @@ pub fn new_state(a: Access, now: concord.wire.Millis) -> State needs { nostr.Shi
     }
 }
 
+priv fn Roster.with_v2(r: Roster, v: RolesV2) -> Roster {
+    let out = r.clone()
+    out.v2 = .Some(v.clone())
+    out
+}
+
+priv fn Fold.with_v2(f: Fold, v: RolesV2) -> Fold {
+    let out = f.clone()
+    out.v2 = .Some(v.clone())
+    out
+}
+
 /// Verifies and folds one candidate edition, updating the roster,
 /// banlist, metadata, and channel definitions it carries
 /// (Go: State.ApplyEdition).
@@ -97,6 +112,10 @@ pub fn State.apply_edition(mut s: State, rumor: nostr.Event) -> () needs { nostr
     let fold = s.fold.clone()
     fold.accept(e.clone(), hash, s.roster.clone())?
     s.fold = fold
+    match s.fold.v2.clone() {
+        .Some(v2) => s.roster.v2 = .Some(v2),
+        .None => {}
+    }
     s.absorb(e)?
 }
 
@@ -108,6 +127,10 @@ pub fn State.apply_edition_compacted(mut s: State, rumor: nostr.Event) -> () nee
     let fold = s.fold.clone()
     fold.accept_compacted(e.clone(), hash, s.roster.clone())?
     s.fold = fold
+    match s.fold.v2.clone() {
+        .Some(v2) => s.roster.v2 = .Some(v2),
+        .None => {}
+    }
     s.absorb(e)?
 }
 

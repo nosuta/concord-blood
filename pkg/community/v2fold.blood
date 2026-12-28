@@ -1,0 +1,995 @@
+// Roles v2 fold. Ported from
+// ../concord-go/pkg/community/v2fold.go.
+//
+// rolesV2 holds the derivation of a Community that has switched
+// to Roles v2 (CORD-04 §2). It is fed every Control edition the
+// Fold accepts, and becomes ACTIVE when @everyone stands in a
+// fold of vsk 13 — from then on Roles are read from vsk 13 alone
+// and authority is judged by rank keys, downward support and
+// sealed Tenures (§3, §9). Before activation the legacy
+// position-based Roster remains the authority.
+//
+// Authority is checked against the Roster as it stands, so a
+// just-demoted member's editions are dropped by every reader. The
+// fold itself is arrival-order independent: forks are kept whole
+// and their heads chosen by chain extension, then signer
+// authority, then the lower rumor id (§1).
+namespace concord.community
+
+/// The rank key that sorts after every valid rank key: a roleless
+/// member is effectively last (§3) (Go: maxRankKey).
+pub const MaxRankKey: str = "~~~~"
+
+/// One folded Tenure, keyed by its edition coordinate
+/// (Go: the rolesV2.tenures map value).
+@derive(Eq)
+pub struct TenureEntry {
+    pub eid: [u8; 32],
+    pub tenure: Tenure,
+}
+
+/// The Roles v2 derivation state (Go: rolesV2). Storage is by
+/// role_id / member / eid vectors (small, deterministic).
+pub struct RolesV2 {
+    pub community_id: [u8; 32],
+    pub owner: nostr.PubKey,
+    pub active: bool,
+    pub everyone: Everyone,
+    /// The @everyone legacy Channel list, lowercased ids.
+    pub legacy: Vec<[u8; 32]>,
+    /// The switching edition's list, never replaced later.
+    pub legacy_fixed: bool,
+    /// Live vsk 13 Roles, keyed by role_id.
+    pub roles: Vec<RoleV2>,
+    /// A Role deletion is terminal over the whole chain.
+    pub deleted_roles: Vec<[u8; 32]>,
+    /// vsk 3 Grants, keyed by grant locator (searched by member).
+    pub grants: Vec<Grant>,
+    /// vsk 16 Tenures, keyed by tenure locator.
+    pub tenures: Vec<TenureEntry>,
+    pub banned: Vec<nostr.PubKey>,
+    /// Every edition per entity, including refused ones, so a fork
+    /// that was extended can be followed and a same-version tie
+    /// decided by authority. Heads are computed, not remembered.
+    pub editions: Vec<FoldChain>,
+    /// Sealed hashes kept by a Tenure.
+    pub sealed: Vec<[u8; 32]>,
+}
+
+/// Creates an empty Roles v2 derivation (Go: newRolesV2).
+pub fn new_roles_v2(community_id: [u8; 32], owner: nostr.PubKey) -> RolesV2 {
+    RolesV2 {
+        community_id: community_id,
+        owner: owner,
+        active: false,
+        everyone: Everyone { permissions: 0u64, legacy: [] },
+        legacy: [],
+        legacy_fixed: false,
+        roles: [],
+        deleted_roles: [],
+        grants: [],
+        tenures: [],
+        banned: [],
+        editions: [],
+        sealed: [],
+    }
+}
+
+/// Feeds the folded Banlist to authority resolution. A ban drops
+/// the target's Control editions from head selection except the
+/// ones a Tenure seals (§4, §9) (Go: rolesV2.SetBans).
+pub fn RolesV2.set_bans(mut v: RolesV2, list: Banlist) -> () {
+    v.banned = list.members.clone()
+}
+
+priv fn v2_is_banned(v: RolesV2, pk: nostr.PubKey) -> bool {
+    for m in v.banned.clone() {
+        if m == pk { return true }
+    }
+    false
+}
+
+priv fn v2_is_sealed(v: RolesV2, hash: [u8; 32]) -> bool {
+    for h in v.sealed.clone() {
+        if h == hash { return true }
+    }
+    false
+}
+
+priv fn v2_find_role(v: RolesV2, id: [u8; 32]) -> Option<RoleV2> {
+    for role in v.roles.clone() {
+        if role.role_id == id { return .Some(role.clone()) }
+    }
+    .None
+}
+
+priv fn v2_find_grant(v: RolesV2, member: nostr.PubKey) -> Option<Grant> {
+    let locator = grant_locator(v.community_id, member)
+    for grant in v.grants.clone() {
+        if grant_locator(v.community_id, grant.member) == locator {
+            return .Some(grant.clone())
+        }
+    }
+    .None
+}
+
+/// Whether an edition can still be a head. A ban voids the
+/// member's editions, and a Role/Tenure edition loses its standing
+/// when the author no longer holds MANAGE_ROLES — unless a Tenure
+/// seals that exact hash (CORD-04 §4, §9) (Go: rolesV2.stands).
+pub fn RolesV2.stands(v: RolesV2, entry: FoldEntry) -> bool {
+    if v2_is_banned(v.clone(), entry.actor) && !v2_is_sealed(v.clone(), entry.hash) {
+        return false
+    }
+    if entry.actor == v.owner || v2_is_sealed(v.clone(), entry.hash) {
+        return true
+    }
+    if entry.edition.vsk == VskRoleV2 || entry.edition.vsk == VskTenure {
+        let (_rank, perms, _is_owner, present) = v.rank(entry.actor)
+        return present && perms & PermManageRoles != 0u64
+    }
+    true
+}
+
+/// Records the @everyone edition that moved the Community to Roles
+/// v2. Only an owner-signed @everyone switches; a vsk-1 Role
+/// confers no authority there (§2). Once settled, activation never
+/// reverses (Go: rolesV2.activate).
+pub fn RolesV2.activate(mut v: RolesV2, e: Edition) -> () fails { Error } {
+    if e.vsk != VskRoleV2 || e.eid != everyone_locator(v.community_id) || !e.marked {
+        fail .V2Entity
+    }
+    let every = decode_everyone(content_str(e.content.clone()))?
+    v.active = true
+    v.everyone = every.clone()
+    v.legacy = every.legacy.clone()
+    v.legacy_fixed = true
+}
+
+/// Enforces CORD-04 §2: after the switch an unmarked Channel
+/// edition counts only for a Channel the switching @everyone
+/// listed (Go: rolesV2.admitsUnmarkedChannel).
+pub fn RolesV2.admits_unmarked_channel(v: RolesV2, channel: [u8; 32]) -> bool {
+    if !v.active || !v.legacy_fixed || v.legacy.len() == 0u64 {
+        return true
+    }
+    for id in v.legacy.clone() {
+        if id == channel { return true }
+    }
+    false
+}
+
+/// Records an edition in the fork-aware store, then projects only
+/// the edition that won its entity's head (CORD-04 §1)
+/// (Go: rolesV2.apply).
+pub fn RolesV2.apply(mut v: RolesV2, e: Edition, hash: [u8; 32]) -> () fails { Error } {
+    let entry = FoldEntry { edition: e.clone(), hash: hash, actor: e.rumor.pubkey }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < v.editions.len() {
+        if v.editions[i].eid == e.eid { existing = .Some(i) }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => v.editions[idx].entries.push(entry),
+        .None => v.editions.push(FoldChain { eid: e.eid, entries: [entry] }),
+    }
+    match v.head(e.eid) {
+        .Some(head) => {
+            if head.hash != hash {
+                return ()
+            }
+        }
+        .None => {}
+    }
+    v.project(e)?
+}
+
+/// Applies a winning edition to the derived v2 views
+/// (Go: rolesV2.project).
+pub fn RolesV2.project(mut v: RolesV2, e: Edition) -> () fails { Error } {
+    let text = content_str(e.content.clone())
+    if e.vsk == VskRoleV2 && e.eid == everyone_locator(v.community_id) {
+        // The first admitted @everyone switches the Community to
+        // Roles v2; later editions change the bits, but the legacy
+        // Channel list stays the one the switching edition carried
+        // (§2).
+        v.active = true
+        let every = decode_everyone(text)?
+        v.everyone = every.clone()
+        if !v.legacy_fixed {
+            v.legacy = every.legacy.clone()
+            v.legacy_fixed = true
+        }
+        return ()
+    }
+    if e.vsk == VskRoleV2 {
+        let role = decode_role_v2(text)?
+        if role.role_id != e.eid {
+            fail .V2Entity
+        }
+        if role.deleted {
+            let kept_roles: Vec<RoleV2> = []
+            for existing_role in v.roles.clone() {
+                if existing_role.role_id != e.eid {
+                    kept_roles.push(existing_role.clone())
+                }
+            }
+            v.roles = kept_roles
+            let already = false
+            for id in v.deleted_roles.clone() {
+                if id == e.eid { already = true }
+            }
+            if !already {
+                v.deleted_roles.push(e.eid)
+            }
+            return ()
+        }
+        // A deletion is terminal: judged over the whole authorized
+        // chain, not the head, so no later edition revives the id
+        // (§2).
+        let was_deleted = false
+        for id in v.deleted_roles.clone() {
+            if id == e.eid { was_deleted = true }
+        }
+        if was_deleted {
+            return ()
+        }
+        // At most 100 live Roles: keep the lowest role_ids (§2).
+        let existing_idx: Option<u64> = .None
+        let i = 0u64
+        while i < v.roles.len() {
+            if v.roles[i].role_id == e.eid { existing_idx = .Some(i) }
+            i += 1u64
+        }
+        match existing_idx {
+            .Some(idx) => v.roles[idx] = role,
+            .None => {
+                if v.roles.len() >= MaxRoles {
+                    let max_idx = 0u64
+                    let j = 1u64
+                    while j < v.roles.len() {
+                        if id_less(v.roles[max_idx].role_id, v.roles[j].role_id) {
+                            max_idx = j
+                        }
+                        j += 1u64
+                    }
+                    if !id_less(e.eid, v.roles[max_idx].role_id) {
+                        return ()
+                    }
+                    let kept: Vec<RoleV2> = []
+                    let k = 0u64
+                    while k < v.roles.len() {
+                        if k != max_idx { kept.push(v.roles[k].clone()) }
+                        k += 1u64
+                    }
+                    v.roles = kept
+                }
+                v.roles.push(role)
+            }
+        }
+        return ()
+    }
+    if e.vsk == VskGrant {
+        let grant = decode_grant(text)?
+        if grant_locator(v.community_id, grant.member) != e.eid {
+            fail .V2Entity
+        }
+        // The @everyone coordinate in role_ids names nothing (§2).
+        let everyone_loc = everyone_locator(v.community_id)
+        let kept_ids: Vec<[u8; 32]> = []
+        for id in grant.role_ids.clone() {
+            if id == everyone_loc {
+                continue
+            }
+            kept_ids.push(id)
+            if kept_ids.len() == 64u64 {
+                break
+            }
+        }
+        let cleaned = grant.clone()
+        cleaned.role_ids = kept_ids
+        let existing: Option<u64> = .None
+        let i = 0u64
+        while i < v.grants.len() {
+            if grant_locator(v.community_id, v.grants[i].member) == e.eid { existing = .Some(i) }
+            i += 1u64
+        }
+        match existing {
+            .Some(idx) => v.grants[idx] = cleaned,
+            .None => v.grants.push(cleaned),
+        }
+        return ()
+    }
+    if e.vsk == VskTenure {
+        let tenure = decode_tenure(text)?
+        let member_pk = nostr.PubKey { bytes: tenure.member }
+        if tenure_locator(v.community_id, member_pk, e.rumor.pubkey) != e.eid {
+            fail .V2Entity
+        }
+        let entry = TenureEntry { eid: e.eid, tenure: tenure.clone() }
+        let existing: Option<u64> = .None
+        let i = 0u64
+        while i < v.tenures.len() {
+            if v.tenures[i].eid == e.eid { existing = .Some(i) }
+            i += 1u64
+        }
+        match existing {
+            .Some(idx) => v.tenures[idx] = entry,
+            .None => v.tenures.push(entry),
+        }
+        for standing in tenure.sealed.clone() {
+            for h in standing.heads.clone() {
+                let dup = false
+                for seen in v.sealed.clone() {
+                    if seen == h { dup = true }
+                }
+                if !dup {
+                    v.sealed.push(h)
+                }
+            }
+        }
+        return ()
+    }
+    if e.vsk == VskBanlist {
+        let list = decode_banlist(text)?
+        v.set_bans(list)
+        return ()
+    }
+}
+
+/// The effective standing of a member: the owner outranks
+/// everything, a roleless member is last, everyone else has the
+/// lowest rank key among the Roles their Grant names. Permissions
+/// are @everyone's bits unioned with every held Role's bits (§3)
+/// (Go: rolesV2.rank).
+pub fn RolesV2.rank(v: RolesV2, member: nostr.PubKey) -> (str, u64, bool, bool) {
+    if member == v.owner {
+        return ("".clone(), std.u64.MAX, true, true)
+    }
+    let perms: u64 = v.everyone.permissions
+    let grant = match v2_find_grant(v.clone(), member) {
+        .Some(g) => g,
+        .None => return (MaxRankKey.clone(), perms, false, false),
+    }
+    let best = "".clone()
+    for id in grant.role_ids.clone() {
+        match v2_find_role(v.clone(), id) {
+            .Some(role) => {
+                if role.deleted {
+                    continue
+                }
+                perms |= role.permissions
+                if best.len() == 0u64 || role.rank.clone() < best {
+                    best = role.rank.clone()
+                }
+            }
+            .None => {}
+        }
+    }
+    if best.len() == 0u64 {
+        return (MaxRankKey.clone(), perms, false, true)
+    }
+    (best, perms, false, true)
+}
+
+/// The member's authority just before a reduction: the rank key of
+/// their highest Role and the union of their Roles' bits, with
+/// @everyone excluded (CORD-04 §9) (Go: rolesV2.Standing).
+pub fn RolesV2.standing(v: RolesV2, member: nostr.PubKey) -> (str, u64, bool) {
+    let grant = match v2_find_grant(v.clone(), member) {
+        .Some(g) => g,
+        .None => return ("".clone(), 0u64, false),
+    }
+    let rank = "".clone()
+    let role_bits: u64 = 0u64
+    let present = false
+    for id in grant.role_ids.clone() {
+        match v2_find_role(v.clone(), id) {
+            .Some(role) => {
+                if role.deleted {
+                    continue
+                }
+                present = true
+                role_bits |= role.permissions
+                if rank.len() == 0u64 || role.rank.clone() < rank {
+                    rank = role.rank.clone()
+                }
+            }
+            .None => {}
+        }
+    }
+    (rank, role_bits, present)
+}
+
+/// The list of Control heads the member authored that a reduction
+/// must seal (CORD-04 §9): Roster and Banlist heads first, then
+/// the rest, at most 512 (Go: rolesV2.SealedHeads).
+pub fn RolesV2.sealed_heads(v: RolesV2, member: nostr.PubKey) -> Vec<[u8; 32]> {
+    let ranked: Vec<(u64, [u8; 32])> = []
+    for chain in v.editions.clone() {
+        let head = match v.head(chain.eid) {
+            .Some(h) => h,
+            .None => continue,
+        }
+        if head.actor != member {
+            continue
+        }
+        let priority: u64 = if head.edition.vsk == VskGrant || head.edition.vsk == VskRole || head.edition.vsk == VskRoleV2 || head.edition.vsk == VskBanlist {
+            0u64
+        } else {
+            1u64
+        }
+        ranked.push((priority, head.hash))
+    }
+    // Insertion sort by (priority, hash bytes).
+    let i = 1u64
+    while i < ranked.len() {
+        let key = ranked[i].clone()
+        let j = i
+        while j > 0u64 && (ranked[j - 1u64].0 > key.0 || (ranked[j - 1u64].0 == key.0 && id_less(key.1, ranked[j - 1u64].1))) {
+            ranked[j] = ranked[j - 1u64].clone()
+            j -= 1u64
+        }
+        ranked[j] = key
+        i += 1u64
+    }
+    let out: Vec<[u8; 32]> = []
+    for item in ranked.clone() {
+        out.push(item.1)
+        if out.len() == 512u64 {
+            break
+        }
+    }
+    out
+}
+
+/// Maps a rank key to an ordinal among the current Roles, for the
+/// legacy `(position, permissions)` API. The owner is 0, a
+/// roleless member last; comparison is all callers need
+/// (Go: rolesV2.position).
+pub fn RolesV2.position(v: RolesV2, rank_key: str) -> u32 {
+    if rank_key == MaxRankKey {
+        return std.u32.MAX
+    }
+    let keys: Vec<str> = []
+    for role in v.roles.clone() {
+        keys.push(role.rank.clone())
+    }
+    sort_strings(keys.clone())
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i] == rank_key {
+            return (i + 1u64).to_u32()
+        }
+        i += 1u64
+    }
+    std.u32.MAX
+}
+
+priv fn sort_strings(items_in: Vec<str>) -> Vec<str> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].clone() > key {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+/// The spec's strict hierarchy: equal cannot act on equal, the
+/// owner outranks every Role, and a roleless member outranks
+/// nobody (Go: rolesV2.outranks).
+pub fn RolesV2.outranks(v: RolesV2, actor: nostr.PubKey, target: nostr.PubKey) -> bool {
+    let (a_rank, _ap, a_owner, _apres) = v.rank(actor)
+    let (b_rank, _bp, b_owner, _bpres) = v.rank(target)
+    if a_owner {
+        return !b_owner
+    }
+    if b_owner {
+        return false
+    }
+    a_rank < b_rank
+}
+
+/// Downward support (CORD-04 §3): only the bits the signer holds
+/// through Roles ranked STRICTLY above `rank` count, and the actor
+/// must be strictly above it too. @everyone's bits never lend
+/// support, and the owner is exempt from both rules
+/// (Go: rolesV2.support).
+pub fn RolesV2.support(v: RolesV2, actor: nostr.PubKey, rank: str, required: u64) -> bool {
+    if actor == v.owner {
+        return true
+    }
+    let (a_rank, _p, _o, present) = v.rank(actor)
+    if !present || a_rank.clone() >= rank {
+        return false
+    }
+    let bits: u64 = 0u64
+    match v2_find_grant(v.clone(), actor) {
+        .Some(grant) => {
+            for id in grant.role_ids.clone() {
+                match v2_find_role(v.clone(), id) {
+                    .Some(role) => {
+                        if !role.deleted && (rank.len() == 0u64 || role.rank.clone() < rank) {
+                            // rank "" is @everyone: beneath every
+                            // Role, so any held Role's bits lend
+                            // support there (CORD-04 §8).
+                            bits |= role.permissions
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => return false,
+    }
+    bits & required == required
+}
+
+/// The minimum permission a vsk's edition takes (CORD-02 Appendix
+/// B's "Its bit" column). Unknown vsk numbers are refused
+/// (Go: requiredV2Bit).
+pub fn required_v2_bit(vsk: u64) -> Option<u64> {
+    if vsk == VskMetadata {
+        .Some(PermManageMetadata)
+    } else if vsk == VskRoleV2 {
+        .Some(PermManageRoles)
+    } else if vsk == VskChannel || vsk == VskCategory {
+        .Some(PermManageChannels)
+    } else if vsk == VskGrant || vsk == VskAcl || vsk == VskSync || vsk == VskTenure {
+        .Some(PermManageRoles)
+    } else if vsk == VskBanlist {
+        .Some(PermBan)
+    } else if vsk == VskInviteRegistry {
+        .Some(PermCreateInvite)
+    } else if vsk == VskPinList {
+        .Some(PermPinMessages)
+    } else if vsk == VskWriters {
+        .Some(PermManageChannels)
+    } else {
+        .None
+    }
+}
+
+/// The Control entities gated by a permission bit alone, with no
+/// rank to support or outrank (CORD-04 §3) (Go: bitAlone).
+pub fn bit_alone(vsk: u64) -> bool {
+    vsk == VskMetadata || vsk == VskChannel || vsk == VskCategory || vsk == VskPinList || vsk == VskWriters || vsk == VskInviteRegistry
+}
+
+/// The entity kinds whose editions must name the Grant they act
+/// under (CORD-04 §5). A Grant that names no standing Role is a
+/// strip and must cite too (Go: requiresCitation).
+pub fn requires_citation(e: Edition) -> bool {
+    if e.vsk == VskMetadata || e.vsk == VskChannel || e.vsk == VskCategory || e.vsk == VskPinList || e.vsk == VskWriters || e.vsk == VskBanlist {
+        return true
+    }
+    if e.vsk == VskGrant {
+        let parsed: Option<Grant> = try { .Some(decode_grant(content_str(e.content.clone()))?) } catch {
+            _ => .None,
+        }
+        match parsed {
+            .Some(grant) => grant.role_ids.len() == 0u64,
+            .None => true,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn RolesV2.sealed_for(v: RolesV2, member: nostr.PubKey, hash: [u8; 32]) -> (str, u64, bool) {
+    let rank = MaxRankKey.clone()
+    let perms: u64 = 0u64
+    let found = false
+    for entry in v.tenures.clone() {
+        if entry.tenure.member != member.bytes {
+            continue
+        }
+        for standing in entry.tenure.sealed.clone() {
+            for h in standing.heads.clone() {
+                if h != hash {
+                    continue
+                }
+                found = true
+                if standing.rank.clone() < rank {
+                    rank = standing.rank.clone()
+                    perms = standing.permissions
+                } else if standing.rank.clone() == rank {
+                    perms |= standing.permissions
+                }
+            }
+        }
+    }
+    (rank, perms, found)
+}
+
+/// Enforces CORD-04 §5: the citation names the actor's own Grant,
+/// the cited version must be synced, and a held exact version's
+/// hash must match (Go: rolesV2.checkCitation).
+pub fn RolesV2.check_citation(v: RolesV2, vac: Vac, actor: nostr.PubKey) -> () fails { Error } {
+    if vac.grant_eid != grant_locator(v.community_id, actor) {
+        fail .Unauthorized
+    }
+    let chain: Vec<FoldEntry> = []
+    for c in v.editions.clone() {
+        if c.eid == vac.grant_eid {
+            chain = c.entries.clone()
+        }
+    }
+    let found = false
+    for entry in chain.clone() {
+        if entry.edition.version != vac.version {
+            continue
+        }
+        found = true
+        if entry.hash != vac.hash {
+            fail .Unranked
+        }
+        break
+    }
+    if !found {
+        fail .Unranked
+    }
+    match v2_find_grant(v.clone(), actor) {
+        .Some(g) => {
+            if g.member != actor || grant_locator(v.community_id, g.member) != vac.grant_eid {
+                fail .Unauthorized
+            }
+        }
+        .None => fail .Unauthorized,
+    }
+}
+
+/// Judges one edition against the folded Roster, the Tenures and
+/// the cited Grant. Used by the Fold only after activation. The
+/// owner never cites. A non-owner needs a citation (or a sealed
+/// standing covering this exact edition hash), a current rank,
+/// the required bit and a strict outrank of every target the
+/// entity touches (Go: rolesV2.authorize).
+pub fn RolesV2.authorize(v: RolesV2, e: Edition, hash: [u8; 32]) -> () fails { Error } {
+    if e.rumor.pubkey == v.owner {
+        return ()
+    }
+    let required = match required_v2_bit(e.vsk) {
+        .Some(bit) => bit,
+        .None => fail .Unauthorized,
+    }
+    // A sealed Tenure lists exact edition hashes, so its author's
+    // decision stands even when the cited Grant has since been
+    // stripped (§9).
+    let (_rk, _pp, _oo, present) = v.rank(e.rumor.pubkey)
+    let (sealed_rank, sealed_perms, sealed) = v.sealed_for(e.rumor.pubkey, hash)
+    if !sealed && !present {
+        fail .Unranked
+    }
+    // CORD-04 §5: Metadata, Channel, Category, Pin List, Writers
+    // ledger and Banlist editions MUST cite, as does a Grant that
+    // hands out no standing Role (a strip). Other Role, @everyone,
+    // Grant and Tenure editions MAY omit vac and are judged on
+    // rank alone.
+    if !sealed && requires_citation(e.clone()) {
+        match e.vac.clone() {
+            .Some(vac) => v.check_citation(vac, e.rumor.pubkey)?,
+            .None => fail .Unauthorized,
+        }
+    }
+    // Downward support: the actor must hold the required bit
+    // through Roles above everything the edition touches.
+    let touched = v.touched_rank(e.clone())?
+    let (rank0, perms0, _o2, _pres2) = v.rank(e.rumor.pubkey)
+    let rank = rank0
+    let perms = perms0
+    if sealed {
+        if sealed_rank.clone() < rank {
+            rank = sealed_rank.clone()
+        }
+        perms |= sealed_perms
+    }
+    if rank == MaxRankKey || perms & required != required {
+        fail .Unauthorized
+    }
+    if sealed {
+        return ()
+    }
+    // CORD-04 §3: metadata, Channels, Categories, Pin Lists and
+    // Writers ledgers are judged on the bit alone (with
+    // @everyone's bits counting), not by downward support. Roles,
+    // Grants, ACLs and Tenures use support and a strict outrank of
+    // everything they touch. A Banlist signer must strictly
+    // outrank every member they add (§4).
+    if bit_alone(e.vsk) {
+        return ()
+    }
+    if e.vsk == VskBanlist {
+        let list = decode_banlist(content_str(e.content.clone()))?
+        for member in list.members.clone() {
+            if !v.outranks(e.rumor.pubkey, member) {
+                fail .Unauthorized
+            }
+        }
+        return ()
+    }
+    if !v.support(e.rumor.pubkey, touched.clone(), required) {
+        fail .Unauthorized
+    }
+    v.outranked_by(e.clone(), rank)?
+}
+
+/// The rank an edition acts on: the strictest rank it claims or
+/// replaces (Role), hands out (Grant), or aims at (ACL/Tenure).
+/// @everyone sits beneath every Role, so touching it is touching
+/// rank "" (Go: rolesV2.touchedRank).
+pub fn RolesV2.touched_rank(v: RolesV2, e: Edition) -> str fails { Error } {
+    if e.vsk == VskRoleV2 {
+        if e.eid == everyone_locator(v.community_id) {
+            return "".clone()
+        }
+        let role = decode_role_v2(content_str(e.content.clone()))?
+        if role.rank.len() == 0u64 {
+            fail .V2Entity
+        }
+        // Both the rank it claims and the rank it replaces (§3).
+        match v2_find_role(v.clone(), e.eid) {
+            .Some(prior) => {
+                if prior.rank.clone() > role.rank.clone() {
+                    return prior.rank.clone()
+                }
+            }
+            .None => {}
+        }
+        return role.rank.clone()
+    }
+    if e.vsk == VskGrant {
+        let grant = decode_grant(content_str(e.content.clone()))?
+        let worst = "".clone()
+        for id in grant.role_ids.clone() {
+            match v2_find_role(v.clone(), id) {
+                .Some(role) => {
+                    if role.rank.clone() > worst {
+                        worst = role.rank.clone()
+                    }
+                }
+                .None => {}
+            }
+        }
+        // The member as the previous Grant left them.
+        let (member_rank, _p, _o, _pres) = v.rank(grant.member)
+        if member_rank.clone() > worst {
+            worst = member_rank.clone()
+        }
+        return worst
+    }
+    if e.vsk == VskAcl {
+        let acl = decode_acl(content_str(e.content.clone()))?
+        if acl.kind == AclRole {
+            match v2_find_role(v.clone(), acl.target_id) {
+                .Some(role) => return role.rank.clone(),
+                .None => {}
+            }
+        } else if acl.kind == AclMember {
+            let target_pk = nostr.PubKey { bytes: acl.target_id }
+            let (rank, _p, _o, _pres) = v.rank(target_pk)
+            return rank
+        }
+        return "".clone() // @everyone is beneath every Role
+    }
+    "".clone()
+}
+
+/// Applies §3's strict outrank rule to the entities that name a
+/// target (Go: rolesV2.outrankedBy).
+pub fn RolesV2.outranked_by(v: RolesV2, e: Edition, actor_rank: str) -> () fails { Error } {
+    let touched = v.touched_rank(e)?
+    if touched.len() == 0u64 {
+        return () // @everyone sits beneath every Role
+    }
+    if actor_rank.clone() >= touched {
+        fail .Unauthorized
+    }
+}
+
+/// Picks the standing head of an entity among all editions held
+/// for it. Higher version wins; forks at the top version are
+/// settled by whether a branch was extended, then by signer
+/// authority (owner, lowest Role rank, roleless), then by the
+/// lower rumor id (CORD-04 §1). The result is independent of
+/// arrival order (Go: rolesV2.head).
+pub fn RolesV2.head(v: RolesV2, eid: [u8; 32]) -> Option<FoldEntry> {
+    let chain: Vec<FoldEntry> = []
+    for c in v.editions.clone() {
+        if c.eid == eid {
+            chain = c.entries.clone()
+        }
+    }
+    if chain.len() == 0u64 {
+        return .None
+    }
+    let max: u64 = 0u64
+    for entry in chain.clone() {
+        if v.stands(entry.clone()) && entry.edition.version > max {
+            max = entry.edition.version
+        }
+    }
+    if max == 0u64 {
+        return .None // every edition is void: settled absent (§4)
+    }
+    let top: Vec<FoldEntry> = []
+    for entry in chain.clone() {
+        if entry.edition.version == max && v.stands(entry.clone()) {
+            top.push(entry.clone())
+        }
+    }
+    if top.len() == 1u64 {
+        return .Some(top[0u64].clone())
+    }
+    // A fork somebody extended is settled by its chain, not
+    // stranded behind a sibling that won a tiebreak and went
+    // nowhere.
+    for entry in top.clone() {
+        for other in chain.clone() {
+            match other.edition.prev.clone() {
+                .Some(prev) => {
+                    if v.stands(other.clone()) && prev == entry.hash && other.edition.version > max {
+                        return .Some(entry.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let best = top[0u64].clone()
+    for entry in top.clone() {
+        if authority_less(entry.clone(), best.clone(), v.clone()) {
+            best = entry.clone()
+        }
+    }
+    .Some(best)
+}
+
+/// Orders two rival editions: owner first, then the signer's
+/// lowest Role rank (lower is higher), then the lower rumor id.
+/// It never uses the author-settable timestamp (CORD-04 §1)
+/// (Go: authorityLess).
+pub fn authority_less(a: FoldEntry, b: FoldEntry, v: RolesV2) -> bool {
+    let (a_rank, _ap, a_owner, a_present) = v.rank(a.actor)
+    let (b_rank, _bp, b_owner, b_present) = v.rank(b.actor)
+    if a_owner != b_owner {
+        return a_owner
+    }
+    if a_present != b_present {
+        return a_present
+    }
+    if a_rank != b_rank {
+        return a_rank.clone() < b_rank
+    }
+    id_less(a.edition.rumor.id.bytes, b.edition.rumor.id.bytes)
+}
+
+/// Projects the v2 Roles into the legacy Role view. A None member
+/// lists every Role; otherwise only the ones their Grant names.
+/// Order is rank key, then role_id (CORD-04 §3)
+/// (Go: rolesV2.rolesView).
+pub fn RolesV2.roles_view(v: RolesV2, member: Option<nostr.PubKey>) -> Vec<Role> {
+    match member.clone() {
+        .Some(pk) => {
+            match v2_find_grant(v.clone(), pk) {
+                .Some(_) => {}
+                .None => return [],
+            }
+        }
+        .None => {}
+    }
+    let out: Vec<Role> = []
+    for role in v.roles.clone() {
+        let keep = match member.clone() {
+            .Some(pk) => {
+                match v2_find_grant(v.clone(), pk) {
+                    .Some(grant) => grant.role_ids.contains(role.role_id),
+                    .None => false,
+                }
+            }
+            .None => true,
+        }
+        if !keep {
+            continue
+        }
+        out.push(Role {
+            role_id: role.role_id,
+            name: role.name.clone(),
+            position: v.position(role.rank.clone()),
+            permissions: role.permissions,
+            // A vsk 13 Role is community-wide by definition.
+            scope_server: true,
+            scope_chan: [0u8; 32],
+            color: role.color,
+            rank_key: role.rank.clone(),
+            display: role.display,
+            mentionable: role.mentionable,
+            deleted: role.deleted,
+        })
+    }
+    sort_roles_view(out)
+}
+
+priv fn sort_roles_view(items_in: Vec<Role>) -> Vec<Role> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && role_view_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn role_view_before(a: Role, b: Role) -> bool {
+    if a.rank_key != b.rank_key {
+        return a.rank_key.clone() < b.rank_key
+    }
+    id_less(a.role_id, b.role_id)
+}
+
+/// Replays every folded edition into the v2 view. Used on snapshot
+/// restore, where the serialized State carries the editions (and
+/// their tags) but not the derived v2 indexes (Go:
+/// Fold.rebuildRolesV2).
+pub fn Fold.rebuild_roles_v2(f: Fold, v: RolesV2) -> RolesV2 {
+    let all: Vec<FoldEntry> = []
+    for chain in f.entities.clone() {
+        for entry in chain.entries.clone() {
+            all.push(entry.clone())
+        }
+    }
+    sort_entries_by_version(all.clone())
+    let out = v.clone()
+    for entry in all {
+        let verified: Option<(Edition, [u8; 32])> = try { .Some(verify_edition(entry.edition.rumor.clone())?) } catch {
+            _ => .None,
+        }
+        match verified {
+            .Some((e, hash)) => {
+                let applied: Option<()> = try { out.apply(e, hash)?; .Some(()) } catch {
+                    _ => .None,
+                }
+                let _ = applied
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn sort_entries_by_version(items_in: Vec<FoldEntry>) -> Vec<FoldEntry> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && entry_order_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn entry_order_before(a: FoldEntry, b: FoldEntry) -> bool {
+    if a.edition.version != b.edition.version {
+        return a.edition.version < b.edition.version
+    }
+    id_less(a.edition.rumor.id.bytes, b.edition.rumor.id.bytes)
+}

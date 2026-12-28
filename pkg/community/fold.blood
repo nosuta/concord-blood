@@ -3,10 +3,14 @@
 //
 // Rules (CORD-04 §1): version must climb (no downgrade); the first
 // edition carries no predecessor (a first-seen version above 1 is a
-// compacted head and seeds the chain); later editions must cite the
-// current head; authority is the actor's roster rank, vac-aware.
-// Roles v2 (the DAG branch settlement, v2 authorize/apply) and the
-// guestbook grant-chain sync land in follow-up slices.
+// compacted head and seeds the chain); later editions must cite
+// the current head; authority is the actor's roster rank,
+// vac-aware. Once Roles v2 is active the chain is a DAG: rivals
+// are kept whole and settled by extension, then signer authority,
+// then rumor id (see v2fold.blood). The guestbook grant-chain
+// sync happens in State.absorb (Go syncs inside Accept when
+// bound); both end in the same place by the time ApplyEdition
+// returns.
 namespace concord.community
 
 /// One accepted edition with its computed hash (Go: foldEntry).
@@ -25,15 +29,24 @@ pub struct FoldChain {
     pub entries: Vec<FoldEntry>,
 }
 
-/// The Control Plane fold state: per-entity accepted chains
-/// (Go: Fold).
+/// The Control Plane fold state: per-entity accepted chains, plus
+/// the shared Roles v2 derivation when bound (Go: Fold).
 pub struct Fold {
     pub entities: Vec<FoldChain>,
+    pub v2: Option<RolesV2>,
 }
 
 /// Creates an empty fold state (Go: NewFold).
 pub fn new_fold() -> Fold {
-    Fold { entities: [] }
+    Fold { entities: [], v2: .None }
+}
+
+/// Shares a v2 view with the Fold. NewState binds the same
+/// derivation into both the Roster and the Fold (Go:
+/// Fold.BindRolesV2). Blood values are copies: State re-syncs
+/// Roster.v2 from Fold.v2 after every accepted edition.
+pub fn Fold.bind_roles_v2(mut f: Fold, v: RolesV2) -> () {
+    f.v2 = .Some(v.clone())
 }
 
 priv fn chain_index(f: Fold, eid: [u8; 32]) -> Option<u64> {
@@ -70,6 +83,10 @@ pub fn Fold.accept_compacted(mut f: Fold, e: Edition, hash: [u8; 32], roster: Ro
 
 priv fn Fold.accept_inner(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roster, compacted: bool) -> () fails { Error } {
     if e.version == 0u64 { fail .Version }
+    let fork_aware = match f.v2.clone() {
+        .Some(v) => v.active,
+        .None => false,
+    }
     let chain = chain_of(f.clone(), e.eid)
     if chain.len() == 0u64 {
         // A genesis edition (version 1) carries no predecessor. A
@@ -85,9 +102,35 @@ priv fn Fold.accept_inner(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roste
             }
             .None => {}
         }
+    } else if fork_aware {
+        // On Roles v2 the chain is a DAG: same-version rivals are
+        // kept and settled by authority + rumor id (§1), and an
+        // edition extending one branch only needs to cite a hash
+        // we hold for this entity.
+        let max_version: u64 = 0u64
+        for entry in chain.clone() {
+            if entry.edition.version > max_version {
+                max_version = entry.edition.version
+            }
+        }
+        if e.version < max_version { fail .ChainBroken }
+        match e.prev.clone() {
+            .Some(prev) => {
+                let held = false
+                for entry in chain.clone() {
+                    if entry.hash == prev { held = true }
+                }
+                if e.version > max_version && !held && !compacted {
+                    fail .ChainBroken
+                }
+                if e.version == max_version && !held {
+                    fail .ChainBroken // a rival must branch off a held parent
+                }
+            }
+            .None => {}
+        }
     } else {
-        // Linear chain (the Roles v2 DAG branch lands with the v2
-        // slice): the edition must extend the current head.
+        // Linear chain: the edition must extend the current head.
         let head = chain[chain.len() - 1u64].clone()
         if e.version <= head.edition.version { fail .ChainBroken }
         match e.prev {
@@ -110,9 +153,21 @@ priv fn Fold.accept_inner(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roste
             .None => fail .EditionTag,
         }
     }
-    // Roles v2 authorization replaces this path once v2 is bound;
-    // until then the v1 authorize below is the authority.
-    f.authorize(e.clone(), roster.clone(), compacted)?
+    if fork_aware {
+        let v2 = match f.v2.clone() {
+            .Some(v) => v,
+            .None => fail .Unranked,
+        }
+        // CORD-04 §2: the @everyone legacy list is what keeps a
+        // replayed unmarked Channel edition from another Community
+        // out.
+        if e.vsk == VskChannel && !e.marked && !v2.admits_unmarked_channel(e.eid) {
+            fail .InvalidChannelDefinition
+        }
+        v2.authorize(e.clone(), hash)?
+    } else {
+        f.authorize(e.clone(), roster.clone(), compacted)?
+    }
     if e.vsk == VskInviteRegistry && invite_registry_locator(roster.community_id, e.rumor.pubkey) != e.eid {
         fail .InvalidRegistry
     }
@@ -126,6 +181,14 @@ priv fn Fold.accept_inner(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roste
     match chain_index(f.clone(), e.eid) {
         .Some(idx) => f.entities[idx].entries.push(entry),
         .None => f.entities.push(FoldChain { eid: e.eid, entries: [entry] }),
+    }
+    match f.v2.clone() {
+        .Some(v2) => {
+            let v2 = v2.clone()
+            v2.apply(e.clone(), hash)?
+            f.v2 = .Some(v2)
+        }
+        .None => {}
     }
 }
 
@@ -282,6 +345,20 @@ pub fn required_bit_covered(e: Edition, perms: u64) -> bool {
 /// The standing head of an entity: the last accepted edition of
 /// the linear chain, and its hash (Go: Fold.Head, v1 view).
 pub fn Fold.head(f: Fold, eid: [u8; 32]) -> Option<(Edition, [u8; 32])> {
+    match f.v2.clone() {
+        .Some(v) => {
+            if v.active {
+                // Settled absent (§1): do not fall back to a linear
+                // chain whose last entry may be exactly the
+                // now-void edition.
+                return match v.head(eid) {
+                    .Some(entry) => .Some((entry.edition, entry.hash)),
+                    .None => .None,
+                }
+            }
+        }
+        .None => {}
+    }
     let chain = chain_of(f, eid)
     if chain.len() == 0u64 { return .None }
     let last = chain[chain.len() - 1u64].clone()
