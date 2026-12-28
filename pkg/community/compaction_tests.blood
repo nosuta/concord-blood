@@ -1,0 +1,208 @@
+// Ported from ../concord-go/pkg/community/compaction_test.go.
+// Adaptations: Blood has no context cancellation (structured
+// tasks own it) and no mutex (single-threaded publish), so the
+// cancellation sub-case is dropped and the busy case drives the
+// running flag directly.
+namespace concord.community
+
+priv fn publication_wraps() -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let secret = fold_id(1u8)
+    let gid = fold_id(2u8)
+    let secret_slice: [u8] = secret
+    let id_slice: [u8] = gid
+    let gk = concord.ckdf.new_group_key(LabelGuestbook, secret_slice, id_slice, .Some(0u64))?
+    let key_set = concord.stream.KeySet { public_key: gk.public_key, secret_key: gk.secret_key, conv_key: gk.conv_key }
+    let author = fold_key(3u8)
+    let wraps: Vec<nostr.Event> = []
+    let i = 0u64
+    while i < 5u64 {
+        let rumor = nostr.Event.new()
+        rumor.kind = concord.rekey.KindRekey
+        rumor.pubkey = author.public_key()
+        rumor.created_at = nostr.Timestamp { secs: (i + 1u64).to_i64() }
+        rumor.content = "[]".clone()
+        rumor.id = rumor.get_id()
+        let wrap = concord.stream.publish(key_set.clone(), concord.giftwrap.KindSealEncrypted, rumor, author, nostr.Tags { items: [] })?
+        wraps.push(wrap)
+        i += 1u64
+    }
+    wraps
+}
+
+priv fn publication_of(wraps: Vec<nostr.Event>) -> RefoundingPublication needs { nostr.Shim } fails { Error } {
+    new_refounding_publication(
+        [wraps[0u64].clone(), wraps[1u64].clone()],
+        [wraps[2u64].clone()],
+        [wraps[3u64].clone()],
+        [wraps[4u64].clone()],
+    )?
+}
+
+priv fn pub_ok(_event: nostr.Event) -> Option<Error> {
+    .None
+}
+
+priv fn pub_fail_at_1(event: nostr.Event) -> Option<Error> {
+    if event.created_at.secs == 1i64 { .Some(Error.NotControlEdition) } else { .None }
+}
+
+priv fn pub_fail_at_2(event: nostr.Event) -> Option<Error> {
+    if event.created_at.secs == 2i64 { .Some(Error.NotControlEdition) } else { .None }
+}
+
+priv fn pub_fail_at_3(event: nostr.Event) -> Option<Error> {
+    if event.created_at.secs == 3i64 { .Some(Error.NotControlEdition) } else { .None }
+}
+
+priv fn pub_fail_at_4(event: nostr.Event) -> Option<Error> {
+    if event.created_at.secs == 4i64 { .Some(Error.NotControlEdition) } else { .None }
+}
+
+priv fn pub_fail_at_5(event: nostr.Event) -> Option<Error> {
+    if event.created_at.secs == 5i64 { .Some(Error.NotControlEdition) } else { .None }
+}
+
+test "refounding publication resumes after base failure" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let wraps = publication_wraps()?
+        let publication = publication_of(wraps.clone())?
+        // The second base wrap (created_at 2) fails to confirm.
+        let failed: bool = try { publication.publish(pub_fail_at_2)?; false } catch { Error.NotControlEdition => true, _ => ? }
+        assert failed
+        // Only wraps[0] confirmed; publication stopped at wraps[1].
+        assert publication.confirmed == [1u64, 0u64, 0u64, 0u64]
+
+        let result = publication.publish(pub_ok)?
+        assert result.complete
+        assert publication.confirmed == [2u64, 1u64, 1u64, 1u64]
+
+        // A completed publication sends nothing again.
+        let again = publication.publish(pub_ok)?
+        assert again.complete
+        assert publication.confirmed == [2u64, 1u64, 1u64, 1u64]
+    }
+}
+
+test "refounding publication failure stages" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let wraps = publication_wraps()?
+        let failed_idx = 0u64
+        while failed_idx < 5u64 {
+            let fail_fn: fn(nostr.Event) -> Option<Error> = if failed_idx == 0u64 {
+                pub_fail_at_1
+            } else if failed_idx == 1u64 {
+                pub_fail_at_2
+            } else if failed_idx == 2u64 {
+                pub_fail_at_3
+            } else if failed_idx == 3u64 {
+                pub_fail_at_4
+            } else {
+                pub_fail_at_5
+            }
+            let publication = publication_of(wraps.clone())?
+            let outcome_complete = false
+            let outcome_snapshot_error: Option<Error> = .None
+            let _ = outcome_snapshot_error
+            let failed: bool = try {
+                let result = publication.publish(fail_fn)?
+                outcome_complete = result.complete
+                outcome_snapshot_error = result.snapshot_error.clone()
+                false
+            } catch {
+                _ => true
+            }
+            if failed_idx == 4u64 {
+                assert !failed
+                assert outcome_complete
+                assert outcome_snapshot_error is .Some
+            } else {
+                assert failed
+                assert !outcome_complete
+            }
+            // Everything before the failed wrap confirmed; the
+            // failed wrap itself did not.
+            let confirmed_sum: u64 = publication.confirmed[0u64] + publication.confirmed[1u64] + publication.confirmed[2u64] + publication.confirmed[3u64]
+            assert confirmed_sum == failed_idx
+            let resumed = publication.publish(pub_ok)?
+            assert resumed.complete
+            assert publication.confirmed == [2u64, 1u64, 1u64, 1u64]
+            failed_idx += 1u64
+        }
+    }
+}
+
+test "refounding publication isolation and busy" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let wraps = publication_wraps()?
+        let publication = publication_of(wraps.clone())?
+        let original = wraps[0u64].tags.items[0u64].items[1u64].clone()
+        // Mutating the caller's copy must not change the retained wrap.
+        let caller_copy = wraps.clone()
+        caller_copy[0u64].tags.items[0u64].items[1u64] = "mutated by caller".clone()
+        assert publication.batches[0u64][0u64].tags.items[0u64].items[1u64].clone() == original
+        // The busy flag refuses a concurrent publication.
+        publication.running = true
+        let rejected_busy: bool = try { publication.publish(pub_ok)?; false } catch { Error.RefoundingBusy => true, _ => ? }
+        assert rejected_busy
+        publication.running = false
+        let result = publication.publish(pub_ok)?
+        assert result.complete
+        assert publication.confirmed == [2u64, 1u64, 1u64, 1u64]
+    }
+}
+
+test "refounding publication invalid input" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let wraps = publication_wraps()?
+        let rejected_base: bool = try { new_refounding_publication([], wraps.clone(), [], [])?; false } catch { Error.NotControlEdition => true, _ => ? }
+        assert rejected_base
+        let rejected_compaction: bool = try { new_refounding_publication(wraps.clone(), [], [], [])?; false } catch { Error.NotControlEdition => true, _ => ? }
+        assert rejected_compaction
+        let bad = wraps[0u64].clone()
+        bad.content = "tampered".clone()
+        let rejected_tampered: bool = try { new_refounding_publication(wraps.clone(), [bad], [], [])?; false } catch { Error.NotControlEdition => true, _ => ? }
+        assert rejected_tampered
+        let uninit = RefoundingPublication { batches: [[], [], [], []], confirmed: [0u64, 0u64, 0u64, 0u64], running: false }
+        let rejected_uninit: bool = try { uninit.publish(|_event| .None)?; false } catch { Error.NotControlEdition => true, _ => ? }
+        assert rejected_uninit
+    }
+}
+
+test "compaction preserves signatures" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        // Genesis at epoch 0, refounding to epoch 1.
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = new_access(owner_pub)?
+        let from_view = new_control_plane_view(access.clone(), 0u64)?
+        let to_view = new_control_plane_view(access.clone(), 1u64)?
+        assert from_view.address != to_view.address
+
+        // Publish an edition at epoch 0 through the plane stream.
+        let from_set = concord.stream.KeySet { public_key: from_view.address, secret_key: from_view.write_key, conv_key: from_view.conv_key }
+        let ps = new_plane_stream(from_set.clone(), PlaneControl, [])
+        let meta = access.identity.id
+        let (ed, _hash) = build_edition(owner, VskMetadata, meta, 1u64, .None, .None, "{\"name\":\"Vector\"}")?
+        let wrap = ps.publish(concord.giftwrap.KindSealPlaintext, ed.rumor.clone(), fold_key(1u8), nostr.Tags { items: [] })?
+
+        // A member opens it at the from-epoch (read key only).
+        let counters = concord.stream.Counters.new()
+        let read_set = concord.stream.KeySet { public_key: from_view.address, secret_key: nostr.SecretKey.zero(), conv_key: from_view.conv_key }
+        let opened = concord.stream.open_event(wrap, read_set, counters)?
+
+        // The refounder compacts the head into epoch 1.
+        let compaction = Compaction { from: new_control_plane_view(access.clone(), 0u64)?, to: new_control_plane_view(access.clone(), 1u64)? }
+        let wraps = compaction.compact([opened])?
+        assert wraps.len() == 1u64
+        assert wraps[0u64].pubkey == compaction.to.address
+
+        // A fresh joiner holding only the NEW root verifies the
+        // carried signature: id and author signature survive.
+        let to_read = concord.stream.KeySet { public_key: compaction.to.address, secret_key: nostr.SecretKey.zero(), conv_key: compaction.to.conv_key }
+        let reopened = concord.stream.open_event(wraps[0u64].clone(), to_read, counters)?
+        assert reopened.rumor.id == ed.rumor.id
+        assert reopened.rumor.content == ed.rumor.content
+        let (re, hash) = verify_edition(reopened.rumor.clone())?
+        assert hash == edition_hash(re.eid, re.version, re.prev, re.content.clone())
+    }
+}

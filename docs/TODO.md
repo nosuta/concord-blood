@@ -209,8 +209,11 @@ are this repo's gate (see AGENTS.md).
       State snapshot/restore landed too (`snapshot.blood`: v3
       JSON, deterministic encoding, resume-apply parity, Roles v2
       rebuild on restore).
+      Compaction landed too (`compaction.blood`: control-plane
+      views per epoch, head re-wrapping with signature
+      preservation, staged refounding publication with resume).
       Remaining:
-      compaction/refounding seed paths
+      refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and
       `join` ride on this (`pins`, voice KeysFor/Room, rekey

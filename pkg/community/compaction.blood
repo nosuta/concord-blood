@@ -1,0 +1,169 @@
+// Compaction and refounding publication. Ported from
+// ../concord-go/pkg/community/compaction.go.
+//
+// Compaction re-wraps each entity's current Control Plane head
+// into a new epoch (CORD-06 §3): the plaintext seals carry the
+// signed editions whole, so authors' signatures survive and a
+// fresh joiner verifies them under the new epoch's keys.
+namespace concord.community
+
+/// One epoch's split Control Plane material (Go:
+/// ControlPlaneView).
+pub struct ControlPlaneView {
+    pub address: nostr.PubKey,
+    pub conv_key: [u8; 32],
+    pub write_key: nostr.SecretKey,
+}
+
+/// The old and new epoch Control Plane key views (Go:
+/// Compaction).
+pub struct Compaction {
+    pub from: ControlPlaneView,
+    pub to: ControlPlaneView,
+}
+
+/// Derives the split view for an epoch from access material
+/// (CORD-02 §5). The epoch parameter selects the derivation; the
+/// per-epoch control_pk is recomputed, not the held one
+/// (Go: NewControlPlaneView).
+pub fn new_control_plane_view(a: Access, epoch: u64) -> ControlPlaneView needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    // Read key always derives from the community_root at this epoch.
+    let read = derive_group_key(LabelControl, a.community_root, a.identity.id, .Some(epoch))?
+    let view = ControlPlaneView {
+        address: nostr.ZeroPK,
+        conv_key: read.conv_key,
+        write_key: nostr.SecretKey.zero(),
+    }
+    match a.control_root.clone() {
+        .Some(root) => {
+            let signer = derive_group_key(LabelControlSigner, root, a.identity.id, .Some(epoch))?
+            view.address = signer.public_key
+            view.write_key = signer.secret_key
+        }
+        .None => {
+            // A read-only member derives the address from the held
+            // control_pk's epoch-pair only if it matches; otherwise
+            // the view is unreadable.
+            fail .ControlKey
+        }
+    }
+    view
+}
+
+/// Re-wraps the given opened editions (head state) into the target
+/// epoch. Each source must have been opened with plaintext seals
+/// at the FROM epoch; the seal events are carried verbatim so
+/// rumor ids and signatures survive (CORD-01, CORD-06 §3)
+/// (Go: Compaction.Compact). Go's plain errors for an empty batch
+/// and rumor identity drift fold into NotControlEdition here.
+pub fn Compaction.compact(c: Compaction, opened: Vec<concord.stream.Opened>) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if opened.len() == 0u64 {
+        fail .NotControlEdition
+    }
+    let wraps: Vec<nostr.Event> = []
+    for o in opened.clone() {
+        if o.seal.kind != concord.giftwrap.KindSealPlaintext {
+            fail .NotControlEdition
+        }
+        // The seal's content is the rumor JSON verbatim; verify the
+        // rumor id still matches the carried bytes before
+        // re-wrapping.
+        let rumor = concord.giftwrap.open_rumor(o.seal.clone(), c.from.conv_key)?
+        if rumor.id != o.rumor.id {
+            fail .NotControlEdition
+        }
+        let write_key = nostr.SecretKey.from_slice(c.to.write_key.bytes()) ?? nostr.SecretKey.zero()
+        let group = concord.giftwrap.group_adapter(c.to.address, move write_key, c.to.conv_key)
+        let w = concord.giftwrap.rewrap_plaintext(o.seal.clone(), group)?;
+        wraps.push(w)
+    }
+    wraps
+}
+
+/// Refounding publication stages, published in this order
+/// (CORD-06 §3): the base root roll must be confirmed before the
+/// compacted Control Plane, which precedes any channel rekey,
+/// with the Guestbook snapshot last and best-effort.
+pub const StageBase: u64 = 0u64
+pub const StageCompaction: u64 = 1u64
+pub const StageChannels: u64 = 2u64
+pub const StageSnapshots: u64 = 3u64
+pub const RefoundingStages: u64 = 4u64
+
+/// A staged refounding publication: batches per stage with
+/// per-stage confirmation counts, resumable after failure
+/// (Go: RefoundingPublication). Blood is single-threaded here:
+/// the running flag mirrors Go's mutex TryLock.
+pub struct RefoundingPublication {
+    pub batches: [Vec<nostr.Event>; 4],
+    pub confirmed: [u64; 4],
+    pub running: bool,
+}
+
+/// The outcome of a Publish call (Go: RefoundingPublishResult).
+@derive(Eq)
+pub struct RefoundingPublishResult {
+    pub complete: bool,
+    pub snapshot_error: Option<Error>,
+}
+
+/// Stages the four batches, validating every wrap is a signed
+/// giftwrap at the group address (Go: NewRefoundingPublication).
+pub fn new_refounding_publication(base: Vec<nostr.Event>, compaction: Vec<nostr.Event>, channels: Vec<nostr.Event>, snapshots: Vec<nostr.Event>) -> RefoundingPublication needs { nostr.Shim } fails { Error } {
+    if base.len() == 0u64 || compaction.len() == 0u64 {
+        fail .NotControlEdition
+    }
+    let stages: Vec<Vec<nostr.Event>> = [base.clone(), compaction.clone(), channels.clone(), snapshots.clone()]
+    let batches: [Vec<nostr.Event>; 4] = [[], [], [], []]
+    let stage = 0u64
+    while stage < 4u64 {
+        let events = stages[stage].clone()
+        let copied: Vec<nostr.Event> = []
+        for event in events {
+            if event.kind != nostr.KindGiftWrap || !event.verify_id_and_signature() {
+                fail .NotControlEdition
+            }
+            copied.push(event.clone())
+        }
+        batches[stage] = copied
+        stage += 1u64
+    }
+    RefoundingPublication { batches: batches, confirmed: [0u64, 0u64, 0u64, 0u64], running: false }
+}
+
+/// Publishes the staged batches in order, resuming from the first
+/// unconfirmed event of each stage. A failure at the snapshots
+/// stage is non-gating: the result is Complete with the error
+/// captured (Go: RefoundingPublication.Publish). Go's context
+/// cancellation has no Blood counterpart (structured tasks own
+/// cancellation); the callback reports per-event failure instead.
+pub fn RefoundingPublication.publish(mut p: RefoundingPublication, publish_confirmed: fn(nostr.Event) -> Option<Error>) -> RefoundingPublishResult fails { Error } {
+    if p.running {
+        fail .RefoundingBusy
+    }
+    if p.batches[0u64].len() == 0u64 || p.batches[1u64].len() == 0u64 {
+        fail .NotControlEdition
+    }
+    p.running = true
+    let stage = 0u64
+    while stage < RefoundingStages {
+        while p.confirmed[stage] < p.batches[stage].len() {
+            let event = p.batches[stage][p.confirmed[stage]].clone()
+            match publish_confirmed(event) {
+                .Some(err) => {
+                    p.running = false
+                    if stage == StageSnapshots {
+                        return RefoundingPublishResult { complete: true, snapshot_error: .Some(err) }
+                    }
+                    fail err
+                }
+                .None => {
+                    p.confirmed[stage] = p.confirmed[stage] + 1u64
+                }
+            }
+        }
+        stage += 1u64
+    }
+    p.running = false
+    RefoundingPublishResult { complete: true, snapshot_error: .None }
+}
