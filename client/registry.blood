@@ -1,0 +1,339 @@
+// Client registry core. Ported in slices from
+// ../concord-go/client/client.go.
+//
+// This slice is the Config value normalization, the local-account
+// keyring, and the open-session registry. Deferred to follow-up
+// slices: Pool/Store/Blossom/Bus capabilities, external signers,
+// publish helpers, CreateCommunity/Join, Restore and the other
+// persistence paths, and the local leave tombstone. Blood values
+// replace Go's mutex-guarded maps: linear scans over Vecs and
+// mut-receiver methods instead of locking.
+namespace concord.client
+
+/// The chat rumor kind used when Config leaves it unset
+/// (Go: DefaultChatKind).
+pub const DefaultChatKind: nostr.Kind = nostr.KindSimpleGroupChatMessage
+
+/// The value-carrying Config fields (Go: Config). The Pool, Store,
+/// Bus, clock, and Blossom capabilities ride their slices; the
+/// clock is threaded explicitly by callers in Blood.
+pub struct Config {
+    /// Default relay set for communities that name none.
+    pub relays: Vec<str>,
+    /// Inbox (NIP-65 read) relay set; empty falls back to Relays.
+    pub read_relays: Vec<str>,
+    /// DM (NIP-17 kind 10050) relay set.
+    pub dm_relays: Vec<str>,
+    /// Discovery relay set for relay-list bootstrapping only.
+    pub discovery_relays: Vec<str>,
+    /// Engine-owned blob encryption key; empty or 32 bytes.
+    pub blob_key: Vec<u8>,
+    /// Buffer size for new bus subscriptions; below 1 becomes 64.
+    pub bus_buffer: u64,
+    /// Rumor kind chat messages use; zero becomes DefaultChatKind.
+    pub chat_kind: nostr.Kind,
+    /// Default Blossom server set, tried in order.
+    pub blossom_servers: Vec<str>,
+}
+
+/// An empty Config with Go's New-time defaults already applied.
+pub fn default_config() -> Config {
+    Config {
+        relays: [],
+        read_relays: [],
+        dm_relays: [],
+        discovery_relays: [],
+        blob_key: [],
+        bus_buffer: 64u64,
+        chat_kind: DefaultChatKind,
+        blossom_servers: [],
+    }
+}
+
+/// A local signing identity in the keyring (Go: account's local
+/// half; external signers ride a later slice).
+pub struct AccountRecord {
+    pub pubkey: nostr.PubKey,
+    pub secret: nostr.SecretKey,
+}
+
+/// The engine facade registry: effective Config, keyring, and the
+/// open sessions, one per (account, community) pair.
+pub struct Client {
+    pub config: Config,
+    pub accounts: Vec<AccountRecord>,
+    pub sessions: Vec<Session>,
+    pub closed: bool,
+}
+
+/// Builds a Client, applying Config defaults (Go: New). The blob
+/// key must be empty or 32 bytes.
+pub fn new_client(config: Config) -> Client fails { Error } {
+    if config.blob_key.len() != 0u64 && config.blob_key.len() != 32u64 {
+        fail .BadBlobKey
+    }
+    let cfg = config.clone()
+    if cfg.chat_kind.v == 0u16 {
+        cfg.chat_kind = DefaultChatKind
+    }
+    if cfg.bus_buffer < 1u64 {
+        cfg.bus_buffer = 64u64
+    }
+    Client {
+        config: cfg,
+        accounts: [],
+        sessions: [],
+        closed: false,
+    }
+}
+
+/// The effective configuration, defaults applied (Go: Client.Config).
+pub fn Client.config(c: Client) -> Config {
+    c.config.clone()
+}
+
+/// The rumor kind chat messages use (Go: Client.chatKind).
+pub fn Client.chat_kind(c: Client) -> nostr.Kind {
+    c.config.chat_kind
+}
+
+/// Whether the registry is closed (Go: Client.closed).
+pub fn Client.is_closed(c: Client) -> bool {
+    c.closed
+}
+
+/// Registers a local signing identity and returns its public key
+/// (Go: Client.AddAccount). Re-registering replaces the secret.
+pub fn Client.add_account(mut c: Client, move sk: nostr.SecretKey) -> nostr.PubKey needs { nostr.Shim } fails { Error } {
+    let pubkey: nostr.PubKey = match sk.public_key_opt() {
+        .Some(pk) => {
+            if pk == nostr.ZeroPK {
+                fail .NoAccount
+            }
+            pk
+        }
+        .None => fail .NoAccount,
+    }
+    if c.closed {
+        fail .Closed
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == pubkey {
+            existing = .Some(i)
+        }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => c.accounts[idx] = AccountRecord { pubkey: pubkey, secret: sk },
+        .None => c.accounts.push(AccountRecord { pubkey: pubkey, secret: sk }),
+    }
+    pubkey
+}
+
+/// Whether a local account is registered (Go: accountSigner for a
+/// local key).
+pub fn Client.has_account(c: Client, pk: nostr.PubKey) -> bool {
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == pk {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// The registered public keys in hex order (Go: Client.Accounts).
+pub fn Client.accounts(c: Client) -> Vec<nostr.PubKey> {
+    let out: Vec<nostr.PubKey> = []
+    let i = 0u64
+    while i < c.accounts.len() {
+        out.push(c.accounts[i].pubkey)
+        i += 1u64
+    }
+    sort_pubkeys(out)
+}
+
+priv fn sort_pubkeys(items_in: Vec<nostr.PubKey>) -> Vec<nostr.PubKey> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i]
+        let j = i
+        while j > 0u64 && items[j - 1u64].hex() > key.hex() {
+            items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+/// The raw secret for a local account, if registered (Go:
+/// Client.accountKey). The key bytes copy out through the
+/// deliberate SecretKey.bytes() point.
+pub fn Client.account_key(c: Client, pk: nostr.PubKey) -> Option<nostr.SecretKey> {
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == pk {
+            let b: [u8] = c.accounts[i].secret.bytes()
+            return nostr.SecretKey.from_slice(b)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Registers an already-built session (Go: Client.openSession's
+/// registry half).
+pub fn Client.register_session(mut c: Client, s: Session) -> () fails { Error } {
+    if !c.has_account(s.account) {
+        fail .NoAccount
+    }
+    if c.closed {
+        fail .Closed
+    }
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].account == s.account && c.sessions[i].community_id == s.community_id {
+            fail .SessionExists
+        }
+        i += 1u64
+    }
+    c.sessions.push(s.clone())
+}
+
+/// Opens and registers a session from access material
+/// (Go: Client.openSession, minus store loads/persistence, the
+/// leave tombstone, and the Ready bus event).
+pub fn Client.open_session(mut c: Client, account: nostr.PubKey, access: concord.community.Access, relays: Vec<str>, channels: Vec<concord.community.Channel>, names: Vec<ChannelName>, now: concord.wire.Millis) -> () needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    access.validate()?
+    if c.closed {
+        fail .Closed
+    }
+    let community_id = access.identity.id
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].account == account && c.sessions[i].community_id == community_id {
+            fail .SessionExists
+        }
+        i += 1u64
+    }
+    let effective_relays: Vec<str> = if relays.len() == 0u64 {
+        c.config.relays.clone()
+    } else {
+        relays.clone()
+    }
+    let session = new_session(account, access.clone(), effective_relays, channels.clone(), names.clone(), now)?
+    c.sessions.push(session)
+}
+
+/// The open sessions ordered by community then account
+/// (Go: Client.Sessions).
+pub fn Client.sessions(c: Client) -> Vec<Session> {
+    sort_sessions(c.sessions.clone())
+}
+
+priv fn sort_sessions(items_in: Vec<Session>) -> Vec<Session> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && session_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn session_before(a: Session, b: Session) -> bool {
+    let ha = registry_hex_id(a.community_id)
+    let hb = registry_hex_id(b.community_id)
+    if ha != hb {
+        return ha.clone() < hb
+    }
+    a.account.hex() < b.account.hex()
+}
+
+priv fn registry_hex_id(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+/// The first open session for a community, if any
+/// (Go: Client.Session; Blood scans in registration order).
+pub fn Client.session(c: Client, community_id: [u8; 32]) -> Option<Session> {
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].community_id == community_id {
+            return .Some(c.sessions[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The open session for one (account, community) pair
+/// (Go: Client.SessionFor).
+pub fn Client.session_for(c: Client, account: nostr.PubKey, community_id: [u8; 32]) -> Option<Session> {
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].account == account && c.sessions[i].community_id == community_id {
+            return .Some(c.sessions[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Deregisters one session, marking the registered copy closed
+/// (Go: Client.removeSession). Returns whether one was present.
+pub fn Client.remove_session(mut c: Client, account: nostr.PubKey, community_id: [u8; 32]) -> bool {
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].account == account && c.sessions[i].community_id == community_id {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    match found {
+        .Some(idx) => {
+            let sess = c.sessions[idx].clone()
+            sess.close_session()
+            let kept: Vec<Session> = []
+            let k = 0u64
+            while k < c.sessions.len() {
+                if k != idx {
+                    kept.push(c.sessions[k].clone())
+                }
+                k += 1u64
+            }
+            c.sessions = kept
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Closes the registry and drops every registered session
+/// (Go: Client.Close, minus bus/store teardown). Idempotent.
+/// Handed-out Session values are independent Blood copies and
+/// are not marked by this call.
+pub fn Client.close_client(mut c: Client) -> () {
+    if c.closed {
+        return ()
+    }
+    c.closed = true
+    c.sessions = []
+}

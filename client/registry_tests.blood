@@ -1,0 +1,120 @@
+// Client registry tests: Config normalization, the local
+// keyring, and session registration/lookup/close.
+namespace concord.client
+
+priv fn reg_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "client config defaults and blob key validation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let c = new_client(default_config())?
+        assert c.chat_kind() == DefaultChatKind
+        assert c.config().bus_buffer == 64u64
+        assert !c.is_closed()
+
+        // Zero chat kind and bus buffer normalize like Go New.
+        let custom = default_config()
+        custom.chat_kind = nostr.Kind { v: 0u16 }
+        custom.bus_buffer = 0u64
+        let c2 = new_client(custom)?
+        assert c2.chat_kind() == DefaultChatKind
+        assert c2.config().bus_buffer == 64u64
+
+        // A blob key that is neither empty nor 32 bytes is refused.
+        let bad = default_config()
+        bad.blob_key.push(1u8)
+        bad.blob_key.push(2u8)
+        let rejected: bool = try { new_client(bad)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "client keyring accounts" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = reg_key(1u8)
+        let owner_pub = owner.public_key()
+        let c = new_client(default_config())?
+        let pk = c.add_account(move owner)?
+        assert pk == owner_pub
+        assert c.has_account(owner_pub)
+
+        // The zero secret is not an account.
+        let zero_sk = nostr.SecretKey.zero()
+        let zero_rejected: bool = try { c.add_account(move zero_sk)?; false } catch { _ => true }
+        assert zero_rejected
+
+        // Re-registering the same key replaces, never duplicates.
+        let again = reg_key(1u8)
+        let pk2 = c.add_account(move again)?
+        assert pk2 == owner_pub
+        assert c.accounts().len() == 1u64
+
+        match c.account_key(owner_pub) {
+            .Some(sk) => assert sk.public_key() == owner_pub,
+            .None => { assert false },
+        }
+        match c.account_key(reg_key(7u8).public_key()) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "client registry sessions" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = reg_key(1u8)
+        let owner_pub = owner.public_key()
+        let other_pub = reg_key(9u8).public_key()
+        let cfg = default_config()
+        cfg.relays.push("wss://relay.example".clone())
+        let c = new_client(cfg)?
+        let added = c.add_account(move owner)?
+        assert added == owner_pub
+
+        let access = concord.community.new_access(owner_pub)?
+        let cid = access.identity.id
+        let now = concord.wire.Millis { v: 1000000i64 }
+
+        // Unknown accounts cannot open sessions.
+        let unknown_rejected: bool = try { c.open_session(other_pub, access.clone(), [], [], [], now)?; false } catch { _ => true }
+        assert unknown_rejected
+
+        c.open_session(owner_pub, access.clone(), [], [], [], now)?
+        assert c.sessions().len() == 1u64
+        // Empty relays fall back to the configured set.
+        match c.session_for(owner_pub, cid) {
+            .Some(s) => assert s.relays().len() == 1u64,
+            .None => { assert false },
+        }
+        match c.session(cid) {
+            .Some(s) => assert s.account() == owner_pub,
+            .None => { assert false },
+        }
+
+        // A second open for the same pair is refused.
+        let dup_rejected: bool = try { c.open_session(owner_pub, access.clone(), [], [], [], now)?; false } catch { _ => true }
+        assert dup_rejected
+        assert c.sessions().len() == 1u64
+
+        // Removal reports presence and drops the registration.
+        assert c.remove_session(owner_pub, cid)
+        assert !c.remove_session(owner_pub, cid)
+        match c.session_for(owner_pub, cid) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+
+        // Closing is idempotent and refuses new accounts.
+        c.open_session(owner_pub, access.clone(), [], [], [], now)?
+        c.close_client()
+        assert c.is_closed()
+        assert c.sessions().len() == 0u64
+        c.close_client()
+        let late_key = reg_key(3u8)
+        let late_rejected: bool = try { c.add_account(move late_key)?; false } catch { _ => true }
+        assert late_rejected
+    }
+}

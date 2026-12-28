@@ -2,23 +2,28 @@
 // ../concord-go/pkg/client/ (session.go first).
 //
 // This slice is the Session container plus the Control/Guestbook
-// application paths and read views. Deferred to follow-up slices
-// (documented at their Go sites): the event bus, store
-// persistence and warm-open caches beyond State.snapshot, the
-// Run subscription loops over the relay pool, chat application
-// (messages/threads/reactions/latest/frontiers), presence and
-// typing folds, writer held-post rejudgement, key backfills and
-// warnings, and the Client registry itself. Blood values replace
+// application paths and read views; the Client registry (Config,
+// local keyring, session registration) lives in registry.blood.
+// Deferred to follow-up slices (documented at their Go sites):
+// the event bus, store persistence and warm-open caches beyond
+// State.snapshot, the Run subscription loops over the relay pool,
+// chat application (messages/threads/reactions/latest/frontiers),
+// presence and typing folds, writer held-post rejudgement, key
+// backfills and warnings. Blood values replace
 // Go's mutex-guarded shared Session: methods take the session by
 // value/move (mut receivers) instead of locking.
 namespace concord.client
 
-/// Client-core rejections (Go: ErrClosed and the plain validation
+/// Client-core rejections (Go: ErrClosed, ErrNoAccount,
+/// ErrSessionExists, ErrBadBlobKey, and the plain validation
 /// errors of the session setters).
 @derive(Eq, Show)
 pub enum Error {
     Closed,
     InvalidChannel,
+    NoAccount,
+    SessionExists,
+    BadBlobKey,
 }
 
 /// A remembered channel display name (Go: Session.names entries).

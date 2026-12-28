@@ -133,7 +133,9 @@ disappearing-message enforcement remains), and `join` landed on
 it (`pins`, voice KeysFor/Room, rekey RollAccess/Vac, discover,
 and the invite link/bundle layers already landed on the
 foundation). Client Session core landed (`client/client.blood`:
-Session container, Control/Guestbook application paths, read views);
-Client registry/event bus/store/Run/chat-plane slices remain.
+Session container, Control/Guestbook application paths, read views),
+as did the Client registry (`client/registry.blood`: Config, local
+keyring, session registration); event bus/store/Run/chat-plane
+slices remain.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).
