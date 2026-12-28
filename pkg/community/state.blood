@@ -41,6 +41,17 @@ pub struct State {
     /// Channel-to-Category overwrite links (vsk 17), keyed by
     /// channel_id.
     pub syncs: Vec<Sync>,
+    /// Restricted Channels' writer ledgers (vsk 18), keyed by
+    /// channel_id.
+    pub writers: Vec<WritersEntry>,
+}
+
+/// One restricted Channel's folded writers ledger, keyed by
+/// channel_id (Go: the State.Writers map value).
+@derive(Eq)
+pub struct WritersEntry {
+    pub channel: [u8; 32],
+    pub ledger: WritersLedger,
 }
 
 /// Builds a converged state from access material (Go: NewState).
@@ -59,6 +70,7 @@ pub fn new_state(a: Access, now: concord.wire.Millis) -> State needs { nostr.Shi
         acls: [],
         categories: [],
         syncs: [],
+        writers: [],
     }
 }
 
@@ -254,6 +266,32 @@ priv fn State.absorb(mut s: State, e: Edition) -> () fails { Error } {
                     .Some(idx) => s.syncs[idx] = sync,
                     .None => s.syncs.push(sync),
                 }
+            }
+        }
+        VskWriters => {
+            // The ledger's channel field must derive this edition's
+            // coordinate, or the edition applies nothing as a head
+            // (Go: State.absorb writers branch).
+            let text = content_str(e.content.clone())
+            let .Some(fields) = scan_object(text.clone()) else { fail .WritersLedger }
+            let channel_text = match v2_string_field(fields, "channel") {
+                .Some(s) => s,
+                .None => fail .WritersLedger,
+            }
+            let .Some(ch_id) = decode_v2_hex32(channel_text) else { fail .WritersLedger }
+            if writers_locator(s.access.identity.id, ch_id) != e.eid {
+                fail .WritersLedger
+            }
+            let ledger = decode_writers_ledger(text, ch_id)?
+            let existing: Option<u64> = .None
+            let i = 0u64
+            while i < s.writers.len() {
+                if s.writers[i].channel == ch_id { existing = .Some(i) }
+                i += 1u64
+            }
+            match existing {
+                .Some(idx) => s.writers[idx] = WritersEntry { channel: ch_id, ledger: ledger },
+                .None => s.writers.push(WritersEntry { channel: ch_id, ledger: ledger }),
             }
         }
         _ => {}

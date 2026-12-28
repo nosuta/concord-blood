@@ -1,0 +1,176 @@
+// Ported from ../concord-go/pkg/community/writers_test.go
+// (TestWritersLedgerContent, TestWriterCertificate, the projection
+// half of TestWritersLedgerStateAndSnapshot, and
+// TestWriterPostStands). Delivery-certificate and snapshot tests
+// land with their slices. Helpers live in fold_tests.blood.
+namespace concord.community
+
+priv fn writer_entry(kind: str, at: i64, epoch: u64, writer: [u8; 32], by: [u8; 32], certifier: Option<[u8; 32]>) -> LedgerEntry {
+    LedgerEntry {
+        kind: kind.clone(),
+        at: at,
+        epoch: epoch,
+        writer: writer,
+        by: by,
+        certifier: certifier,
+        stop: [0u8; 32],
+        from: 0i64,
+        raw: "".clone(),
+    }
+}
+
+test "writers ledger content" {
+    let channel_id = fold_id(0x02u8)
+    let writer = fold_id(0x0au8)
+    let certifier = fold_id(0x0cu8)
+    let minter = fold_id(0x0bu8)
+    let stop_entry = LedgerEntry {
+        kind: "stop".clone(),
+        at: 1722600000000i64,
+        epoch: 0u64,
+        writer: [0u8; 32],
+        by: [0u8; 32],
+        certifier: .None,
+        stop: fold_id(0x55u8),
+        from: 1722550000000i64,
+        raw: "".clone(),
+    }
+    let open_entry = LedgerEntry {
+        kind: "open".clone(),
+        at: 1722700000000i64,
+        epoch: 0u64,
+        writer: [0u8; 32],
+        by: [0u8; 32],
+        certifier: .None,
+        stop: [0u8; 32],
+        from: 0i64,
+        raw: "".clone(),
+    }
+    let ledger = WritersLedger {
+        channel: channel_id,
+        ledger: [
+            writer_entry("writer", 1722500000000i64, 1u64, writer, minter, .Some(certifier)),
+            stop_entry,
+            open_entry,
+        ],
+        retired: [],
+    }
+    let content = ledger.encode()
+    let got = decode_writers_ledger(content, channel_id)?
+    assert got.ledger.len() == 3u64
+    assert got.ledger[0u64].epoch == 1u64
+    assert got.ledger[0u64].certifier == .Some(certifier)
+    assert got.ledger[1u64].from == 1722550000000i64
+    match got.active_writer(1722550000001i64) {
+        .Some(w) => assert w.epoch == 1u64,
+        .None => { assert false },
+    }
+    assert got.active_writer(1722700000001i64) is .None
+
+    // A ledger at another coordinate, with decreasing dates, is malformed.
+    let rejected_foreign: bool = try { decode_writers_ledger(content.clone(), fold_id(0x03u8))?; false } catch { Error.WritersLedger => true, _ => ? }
+    assert rejected_foreign
+    let bad = "{\"channel\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"ledger\":[{\"at\":2,\"open\":true},{\"at\":1,\"stop\":\"0505050505050505050505050505050505050505050505050505050505050505\"}]}"
+    let rejected_bad: bool = try { decode_writers_ledger(bad, channel_id)?; false } catch { Error.WritersLedger => true, _ => ? }
+    assert rejected_bad
+}
+
+test "writer certificate" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let cid = fold_id(0x99u8)
+        let ch_id = fold_id(0x02u8)
+        let certifier = fold_key(0x0cu8)
+        let writer = fold_key(0x0au8).public_key()
+        let digest = writer_cert_digest(cid, ch_id, 3u64, writer)
+        let certifier_pub = certifier.public_key()
+        let preimage = writer_cert_preimage(digest, certifier_pub, [])
+        preimage.sign(fold_key(0x0cu8))?
+        let sig: Vec<u8> = []
+        for b in preimage.sig.bytes { sig.push(b) }
+        assert verify_writer_cert(cid, ch_id, 3u64, certifier_pub, writer, sig.clone())
+        assert !verify_writer_cert(cid, ch_id, 3u64, certifier_pub, fold_key(7u8).public_key(), sig.clone())
+        assert !verify_writer_cert(cid, ch_id, 4u64, certifier_pub, writer, sig)
+    }
+}
+
+test "writers ledger state projection" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let ch_id = fold_id(0x02u8)
+        let ledger = WritersLedger {
+            channel: ch_id,
+            ledger: [writer_entry("writer", 1722500000000i64, 1u64, fold_id(0x0au8), owner.public_key().bytes, .Some(fold_id(0x0cu8)))],
+            retired: [],
+        }
+        let content = ledger.encode()
+        let rumor = edition_rumor_marked(owner.public_key(), VskWriters, writers_locator(cid, ch_id), 1u64, .None, bytes_of(content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(rumor)?
+        let projected = false
+        for entry in st.writers.clone() {
+            if entry.channel == ch_id {
+                projected = entry.ledger.ledger.len() == 1u64
+            }
+        }
+        assert projected
+    }
+}
+
+test "writer post stands" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let ch_id = fold_id(0x02u8)
+        let writer_sk = fold_key(0x0au8)
+        let writer_pub = writer_sk.public_key()
+        let channel_pk = fold_key(0x77u8).public_key()
+        let epoch: u64 = 1u64
+        let (_secret, certifier_sk, writer_address) = mint_writer(ch_id, epoch)?
+        let certifier_pub = certifier_sk.public_key()
+        let cert_sig = writer_cert_signature(certifier_sk, cid, ch_id, epoch, writer_pub)?
+        let cert_hex = std.enc.hex_str(cert_sig)
+        let entry = writer_entry("writer", 1000i64, epoch, writer_address.bytes, owner.public_key().bytes, .Some(certifier_pub.bytes))
+        let ledger = WritersLedger { channel: ch_id, ledger: [entry.clone()], retired: [] }
+        let content = ledger.encode()
+        let rumor = edition_rumor_marked(owner.public_key(), VskWriters, writers_locator(cid, ch_id), 1u64, .None, bytes_of(content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(rumor)?
+
+        let msg = nostr.Event.new()
+        msg.kind = nostr.KindSimpleGroupChatMessage
+        msg.pubkey = writer_pub
+        msg.tags = nostr.Tags { items: [
+            nostr.Tag { items: ["wepoch".clone(), "1".clone()] },
+            nostr.Tag { items: ["wcert".clone(), cert_hex.clone()] },
+        ] }
+        assert st.writer_post_stands(ch_id, channel_pk, writer_address, msg.clone(), 2000i64)
+        assert !st.writer_post_stands(ch_id, channel_pk, channel_pk, msg.clone(), 2000i64)
+        let bad = nostr.Event.new()
+        bad.kind = nostr.KindSimpleGroupChatMessage
+        bad.pubkey = writer_pub
+        bad.tags = nostr.Tags { items: [
+            nostr.Tag { items: ["wepoch".clone(), "1".clone()] },
+            nostr.Tag { items: ["wcert".clone(), "00".clone()] },
+        ] }
+        assert !st.writer_post_stands(ch_id, channel_pk, writer_address, bad, 2000i64)
+
+        // A stop naming the writer's identity from 1500ms invalidates
+        // later posts.
+        let stop_entry = LedgerEntry {
+            kind: "stop".clone(),
+            at: 1500i64,
+            epoch: 0u64,
+            writer: [0u8; 32],
+            by: [0u8; 32],
+            certifier: .None,
+            stop: writer_pub.bytes,
+            from: 1500i64,
+            raw: "".clone(),
+        }
+        let stopped = WritersLedger { channel: ch_id, ledger: [entry, stop_entry], retired: [] }
+        let stopped_content = stopped.encode()
+        let prev = head_hash(st.clone(), writers_locator(cid, ch_id))
+        let rumor2 = edition_rumor_marked(owner.public_key(), VskWriters, writers_locator(cid, ch_id), 2u64, .Some(prev), bytes_of(stopped_content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000001i64 })?
+        st.apply_edition(rumor2)?
+        assert !st.writer_post_stands(ch_id, channel_pk, writer_address, msg.clone(), 2000i64)
+    }
+}

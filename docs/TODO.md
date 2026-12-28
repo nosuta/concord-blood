@@ -179,7 +179,9 @@ are this repo's gate (see AGENTS.md).
       permissions resolution landed (`permissions.blood`:
       channel_permissions with Discord-order overwrites, private
       and sync handling, can_review_join_requests).
-      Remaining: Writers ledger projection, guestbook,
+      The Writers ledger landed too (`writers.blood`: codec,
+      active-window/cert verification, WriterPostStands, State
+      projection). Remaining: guestbook,
       sealed channels,
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors

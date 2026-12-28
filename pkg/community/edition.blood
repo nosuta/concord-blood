@@ -52,6 +52,7 @@ pub enum Error {
     InvalidRoster,
     V2Entity,
     RankKey,
+    WritersLedger,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

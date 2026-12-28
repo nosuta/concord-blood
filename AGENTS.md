@@ -128,7 +128,7 @@ foundation done: `pkg/community` wire layer (edition, access,
 roles, locators, planes, entities, channel, banlist, registry,
 media incl. manual arbitrary-nonce AES-GCM, timer, history); the
 fold is next in slices (Roster v1 + Fold chain + State landed
-minus Writers/guestbook/sealed projections; Roles v2,
+minus guestbook/sealed projections; Roles v2,
 compaction/refounding remain), and the `invite` direct/list
 layers/`join` unblock on
 it (`pins`, voice KeysFor/Room, rekey RollAccess/Vac, discover,

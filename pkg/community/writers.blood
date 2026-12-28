@@ -1,0 +1,515 @@
+// Writers ledgers. Ported from
+// ../concord-go/pkg/community/writers.go.
+//
+// The vsk 18 Control entity (CORD-03 §1): which address serves
+// posts in a restricted Channel, and when. A certified writer
+// posts at the shared writer address with a ["wepoch", N] and
+// ["wcert", hex] tag pair; the certifier signs the recipient's
+// writer identity per epoch.
+namespace concord.community
+
+/// The caps so one ledger fits a 64 KB relay event (CORD-03 §1)
+/// (Go: MaxWriterEntries, MaxRetiredWriters).
+pub const MaxWriterEntries: u64 = 64u64
+pub const MaxRetiredWriters: u64 = 64u64
+
+/// Writer epochs never exceed the JS-safe integer ceiling
+/// (Go: WriterEpochCeiling).
+pub const WriterEpochCeiling: u64 = (1u64 << 53u64) - 1u64
+
+/// One moving entry: a writer window, a stop inside it, or a
+/// reopen. Unknown kinds are carried verbatim so a newer client's
+/// entry is not dropped (CORD-03 §1) (Go: LedgerEntry).
+@derive(Eq)
+pub struct LedgerEntry {
+    pub kind: str,
+    /// Unix ms.
+    pub at: i64,
+    pub epoch: u64,
+    pub writer: [u8; 32],
+    pub by: [u8; 32],
+    pub certifier: Option<[u8; 32]>,
+    pub stop: [u8; 32],
+    /// Optional on stop, at most At.
+    pub from: i64,
+    /// The verbatim entry JSON (unknown kinds round-trip it).
+    pub raw: str,
+}
+
+/// A writer window pushed out of the live ledger by the cap
+/// (Go: RetiredWriter).
+@derive(Eq)
+pub struct RetiredWriter {
+    pub epoch: u64,
+    pub writer: [u8; 32],
+    pub from: i64,
+    pub to: i64,
+    pub certifier: Option<[u8; 32]>,
+}
+
+/// The vsk 18 ledger (Go: WritersLedger).
+@derive(Eq)
+pub struct WritersLedger {
+    pub channel: [u8; 32],
+    pub ledger: Vec<LedgerEntry>,
+    pub retired: Vec<RetiredWriter>,
+}
+
+priv fn json_int64(raw: str) -> Option<i64> {
+    try { .Some(std.json.decode<i64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn json_uint64(raw: str) -> Option<u64> {
+    try { .Some(std.json.decode<u64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn hex32_field(fields: Map<str, str>, key: str) -> [u8; 32] fails { Error } {
+    let .Some(s) = v2_string_field(fields.clone(), key) else { fail .WritersLedger }
+    let .Some(id) = decode_v2_hex32(s) else { fail .WritersLedger }
+    id
+}
+
+/// Parses and validates a ledger at its coordinate. Malformed
+/// ledgers are dropped by the reader (they never become a head)
+/// (Go: DecodeWritersLedger).
+pub fn decode_writers_ledger(content: str, channel_id: [u8; 32]) -> WritersLedger fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .WritersLedger }
+    let channel_text = match v2_string_field(fields.clone(), "channel") {
+        .Some(s) => s,
+        .None => fail .WritersLedger,
+    }
+    let .Some(ch) = decode_v2_hex32(channel_text) else { fail .WritersLedger }
+    if ch != channel_id { fail .WritersLedger }
+
+    let ledger_raw = match field_raw(fields.clone(), "ledger") {
+        .Some(raw) => {
+            if raw == "null" { fail .WritersLedger }
+            raw
+        }
+        .None => fail .WritersLedger,
+    }
+    let .Some(items) = scan_array(ledger_raw) else { fail .WritersLedger }
+    if items.len() == 0u64 || items.len() > MaxWriterEntries { fail .WritersLedger }
+    let retired_items: Vec<str> = match field_raw(fields, "retired") {
+        .Some(raw) => {
+            if raw == "null" {
+                []
+            } else {
+                let .Some(rows) = scan_array(raw) else { fail .WritersLedger }
+                rows
+            }
+        }
+        .None => [],
+    }
+    if retired_items.len() > MaxRetiredWriters { fail .WritersLedger }
+
+    let out = WritersLedger { channel: ch, ledger: [], retired: [] }
+    let last_at: i64 = -1i64
+    let last_epoch: u64 = 0u64
+    let last_moving = "".clone()
+    for item in items {
+        let .Some(entry_fields) = scan_object(item.clone()) else { fail .WritersLedger }
+        let at: i64 = match field_raw(entry_fields.clone(), "at") {
+            .Some(raw) => {
+                match json_int64(raw) {
+                    .Some(n) => n,
+                    .None => fail .WritersLedger,
+                }
+            }
+            .None => fail .WritersLedger,
+        }
+        if at < last_at { fail .WritersLedger }
+        last_at = at
+        let entry = LedgerEntry {
+            kind: "".clone(),
+            at: at,
+            epoch: 0u64,
+            writer: [0u8; 32],
+            by: [0u8; 32],
+            certifier: .None,
+            stop: [0u8; 32],
+            from: 0i64,
+            raw: item.clone(),
+        }
+        match field_raw(entry_fields.clone(), "writer") {
+            .Some(_) => {
+                // Go checks lastMoving == "stop" here, a value its
+                // own writer/open branches never assign (stop does
+                // not move it); replicated for parity.
+                if last_moving == "stop" { fail .WritersLedger }
+                let epoch: u64 = match field_raw(entry_fields.clone(), "epoch") {
+                    .Some(raw) => {
+                        match json_uint64(raw) {
+                            .Some(n) => n,
+                            .None => fail .WritersLedger,
+                        }
+                    }
+                    .None => fail .WritersLedger,
+                }
+                let root_ok: bool = match field_raw(entry_fields.clone(), "root") {
+                    .Some(raw) => json_uint64(raw) is .Some,
+                    .None => false,
+                }
+                let writer = hex32_field(entry_fields.clone(), "writer")?
+                let by = hex32_field(entry_fields.clone(), "by")?
+                let cert: Option<[u8; 32]> = match v2_string_field(entry_fields.clone(), "certifier") {
+                    .Some(s) => {
+                        let .Some(id) = decode_v2_hex32(s) else { fail .WritersLedger }
+                        .Some(id)
+                    }
+                    .None => fail .WritersLedger,
+                }
+                if !root_ok || epoch == 0u64 || epoch > WriterEpochCeiling || epoch <= last_epoch {
+                    fail .WritersLedger
+                }
+                last_epoch = epoch
+                entry.kind = "writer".clone()
+                entry.epoch = epoch
+                entry.writer = writer
+                entry.by = by
+                entry.certifier = cert
+                last_moving = "writer".clone()
+            }
+            .None => {
+                match field_raw(entry_fields.clone(), "stop") {
+                    .Some(_) => {
+                        let stop = hex32_field(entry_fields.clone(), "stop")?
+                        let from: i64 = match field_raw(entry_fields.clone(), "from") {
+                            .Some(raw) => {
+                                match json_int64(raw) {
+                                    .Some(n) => n,
+                                    .None => at,
+                                }
+                            }
+                            .None => at,
+                        }
+                        let effective_from = if from > at { at } else { from }
+                        entry.kind = "stop".clone()
+                        entry.stop = stop
+                        entry.from = effective_from
+                    }
+                    .None => {
+                        match field_raw(entry_fields.clone(), "open") {
+                            .Some(raw) => {
+                                if raw != "true" { fail .WritersLedger }
+                                entry.kind = "open".clone()
+                                last_moving = "open".clone()
+                            }
+                            .None => {
+                                entry.kind = "unknown".clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.ledger.push(entry)
+    }
+    for item in retired_items {
+        let .Some(row) = scan_array(item.clone()) else { fail .WritersLedger }
+        if row.len() != 4u64 && row.len() != 5u64 { fail .WritersLedger }
+        let epoch: u64 = match json_uint64(row[0u64].clone()) {
+            .Some(n) => n,
+            .None => fail .WritersLedger,
+        }
+        if epoch == 0u64 || epoch > WriterEpochCeiling || epoch <= last_epoch {
+            fail .WritersLedger
+        }
+        last_epoch = epoch
+        let writer_text = match decode_str(row[1u64].clone()) {
+            .Some(s) => s,
+            .None => fail .WritersLedger,
+        }
+        let .Some(writer) = decode_v2_hex32(writer_text) else { fail .WritersLedger }
+        let from: i64 = match json_int64(row[2u64].clone()) {
+            .Some(n) => n,
+            .None => fail .WritersLedger,
+        }
+        let to: i64 = match json_int64(row[3u64].clone()) {
+            .Some(n) => n,
+            .None => fail .WritersLedger,
+        }
+        if from > to { fail .WritersLedger }
+        let retired = RetiredWriter { epoch: epoch, writer: writer, from: from, to: to, certifier: .None }
+        if row.len() == 5u64 {
+            let cert_text = match decode_str(row[4u64].clone()) {
+                .Some(s) => s,
+                .None => fail .WritersLedger,
+            }
+            let .Some(cert) = decode_v2_hex32(cert_text) else { fail .WritersLedger }
+            retired.certifier = .Some(cert)
+        }
+        out.retired.push(retired)
+    }
+    out
+}
+
+/// The writer window covering at (unix ms), or None when the read
+/// address serves posts. Retired windows are included so an old
+/// post's certificate still verifies after the live epoch moved
+/// on (Go: WritersLedger.ActiveWriter).
+pub fn WritersLedger.active_writer(l: WritersLedger, at: i64) -> Option<LedgerEntry> {
+    let live: Option<LedgerEntry> = .None
+    for entry in l.ledger.clone() {
+        if entry.at > at {
+            break
+        }
+        if entry.kind == "writer" {
+            live = .Some(entry.clone())
+        } else if entry.kind == "open" {
+            live = .None
+        }
+    }
+    match live {
+        .Some(e) => .Some(e),
+        .None => {
+            for w in l.retired.clone() {
+                if at >= w.from && at <= w.to {
+                    return .Some(LedgerEntry {
+                        kind: "writer".clone(),
+                        at: w.from,
+                        epoch: w.epoch,
+                        writer: w.writer,
+                        by: [0u8; 32],
+                        certifier: w.certifier.clone(),
+                        stop: [0u8; 32],
+                        from: 0i64,
+                        raw: "".clone(),
+                    })
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// The never-published kind-3320 event whose id a certificate
+/// signs (CORD-03 §1) (Go: WriterCertPreimage).
+pub fn writer_cert_preimage(digest: [u8; 32], certifier: nostr.PubKey, signature: Vec<u8>) -> nostr.Event {
+    let ev = nostr.Event.new()
+    ev.kind = nostr.Kind { v: 3320u16 }
+    ev.pubkey = certifier
+    ev.created_at = nostr.Timestamp { secs: 0i64 }
+    ev.tags = nostr.Tags { items: [nostr.Tag { items: ["digest".clone(), hex32(digest)] }] }
+    ev.content = "".clone()
+    if signature.len() == 64u64 {
+        let sig_bytes: [u8; 64] = [0u8; 64]
+        for i in 0..64u64 { sig_bytes[i] = signature[i] }
+        ev.sig = nostr.Sig { bytes: sig_bytes }
+    }
+    ev.id = ev.get_id()
+    ev
+}
+
+/// Checks a BIP-340 certificate for recipient at epoch
+/// (Go: VerifyWriterCert).
+pub fn verify_writer_cert(community_id: [u8; 32], channel_id: [u8; 32], epoch: u64, certifier: nostr.PubKey, recipient: nostr.PubKey, signature: Vec<u8>) -> bool needs { nostr.Shim } {
+    if signature.len() != 64u64 {
+        return false
+    }
+    // The certificate signs the recipient's identity as a writer
+    // at this epoch; the shared writer address is only where the
+    // post lands.
+    let digest = writer_cert_digest(community_id, channel_id, epoch, recipient)
+    writer_cert_preimage(digest, certifier, signature).verify_signature()
+}
+
+/// Emits the frozen content shape (CORD-03 §1)
+/// (Go: EncodeWritersLedger).
+pub fn WritersLedger.encode(l: WritersLedger) -> str {
+    let out = "{\"channel\":"
+    out.push(quote_str(hex32(l.channel)))
+    out.push(",\"ledger\":[")
+    let first = true
+    for e in l.ledger.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        if e.raw.len() != 0u64 && e.kind == "unknown" {
+            out.push(e.raw.clone())
+            continue
+        }
+        out.push("{\"at\":${e.at}")
+        if e.kind == "writer" {
+            out.push(",\"epoch\":${e.epoch}")
+            out.push(",\"writer\":")
+            out.push(quote_str(hex32(e.writer)))
+            out.push(",\"root\":0,\"by\":")
+            out.push(quote_str(hex32(e.by)))
+            match e.certifier.clone() {
+                .Some(cert) => {
+                    out.push(",\"certifier\":")
+                    out.push(quote_str(hex32(cert)))
+                }
+                .None => {}
+            }
+        } else if e.kind == "stop" {
+            out.push(",\"stop\":")
+            out.push(quote_str(hex32(e.stop)))
+            if e.from != e.at {
+                out.push(",\"from\":${e.from}")
+            }
+        } else if e.kind == "open" {
+            out.push(",\"open\":true")
+        }
+        out.push("}")
+    }
+    out.push("],\"retired\":[")
+    let first = true
+    for w in l.retired.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push("[${w.epoch},")
+        out.push(quote_str(hex32(w.writer)))
+        out.push(",${w.from},${w.to}")
+        match w.certifier.clone() {
+            .Some(cert) => {
+                out.push(",")
+                out.push(quote_str(hex32(cert)))
+            }
+            .None => {}
+        }
+        out.push("]")
+    }
+    out.push("]}")
+    out
+}
+
+/// Creates the secrets for a new writer epoch (CORD-03 §1): a
+/// random 32-byte writer secret, a fresh certifier keypair, and
+/// the derived writer address. A writer epoch is never reused
+/// after a rotation (Go: MintWriter; its communityID parameter is
+/// unused there and dropped here).
+pub fn mint_writer(channel_id: [u8; 32], epoch: u64) -> ([u8; 32], nostr.SecretKey, nostr.PubKey) needs { nostr.Shim, std.sys.Random } fails { concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let writer_secret = random32()?
+    let cert_seed = random32()?
+    let certifier = nostr.SecretKey.from_slice(cert_seed) ?? nostr.SecretKey.zero()
+    let ch = Channel { id: channel_id, private: false, key: .None, epoch: 0u64 }
+    let address = channel_writer_keys(writer_secret, ch, epoch)?
+    (writer_secret, certifier, address.address)
+}
+
+/// Signs a recipient's certificate with the epoch's certifier
+/// (CORD-03 §1) (Go: WriterCertSignature).
+pub fn writer_cert_signature(certifier: nostr.SecretKey, community_id: [u8; 32], channel_id: [u8; 32], epoch: u64, recipient: nostr.PubKey) -> Vec<u8> needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let digest = writer_cert_digest(community_id, channel_id, epoch, recipient)
+    let preimage = writer_cert_preimage(digest, certifier.public_key(), [])
+    preimage.sign(certifier)?
+    let out: Vec<u8> = []
+    for b in preimage.sig.bytes { out.push(b) }
+    out
+}
+
+/// Builds the ledger entry that moves posting to a writer address
+/// (CORD-03 §1) (Go: WriterEntryAt).
+pub fn writer_entry_at(at: i64, epoch: u64, writer_address: nostr.PubKey, minter: nostr.PubKey, certifier: nostr.SecretKey) -> LedgerEntry needs { nostr.Shim } {
+    LedgerEntry {
+        kind: "writer".clone(),
+        at: at,
+        epoch: epoch,
+        writer: writer_address.bytes,
+        by: minter.bytes,
+        certifier: .Some(certifier.public_key().bytes),
+        stop: [0u8; 32],
+        from: 0i64,
+        raw: "".clone(),
+    }
+}
+
+priv fn writer_epoch_tag(rumor: nostr.Event) -> (u64, bool) {
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == "wepoch" {
+            let parsed: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => return (n, n != 0u64),
+                .None => return (0u64, false),
+            }
+        }
+    }
+    (0u64, false)
+}
+
+priv fn writer_cert_tag(rumor: nostr.Event) -> Vec<u8> {
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == "wcert" {
+            // A malformed first certificate counts as none.
+            let decoded: Option<Vec<u8>> = try { .Some(nostr.hex_decode(tag.items[1u64].clone())?) } catch {
+                _ => .None,
+            }
+            match decoded {
+                .Some(b) => {
+                    if b.len() == 64u64 {
+                        return b
+                    }
+                    return []
+                }
+                .None => return [],
+            }
+        }
+    }
+    []
+}
+
+/// Judges a Chat rumor against the folded Writers ledger
+/// (CORD-03 §1). A restricted Channel (one with a live ledger
+/// window) gates posting at the writer address: posts at the read
+/// address outside a window stand by the Roster; posts at a writer
+/// address need a matching wepoch, a certificate signed for the
+/// author, and no stop covering the post's time. A post that does
+/// not stand is held, not shown (Go: State.WriterPostStands).
+pub fn State.writer_post_stands(s: State, channel_id: [u8; 32], channel_pk: nostr.PubKey, wrap_author: nostr.PubKey, rumor: nostr.Event, at: i64) -> bool needs { nostr.Shim } {
+    let ledger: Option<WritersLedger> = .None
+    for entry in s.writers.clone() {
+        if entry.channel == channel_id {
+            ledger = .Some(entry.ledger.clone())
+        }
+    }
+    let ledger = match ledger {
+        .Some(l) => l,
+        .None => return true, // open Channel: the Roster decides
+    }
+    let (we_epoch, has_writer_epoch) = writer_epoch_tag(rumor.clone())
+    if wrap_author == channel_pk {
+        return !has_writer_epoch && ledger.active_writer(at) is .None
+    }
+    let active = match ledger.active_writer(at) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    if !has_writer_epoch || we_epoch != active.epoch {
+        return false
+    }
+    let certifier = match active.certifier.clone() {
+        .Some(c) => c,
+        .None => return false,
+    }
+    if !verify_writer_cert(s.access.identity.id, channel_id, active.epoch, nostr.PubKey { bytes: certifier }, rumor.pubkey, writer_cert_tag(rumor.clone())) {
+        return false
+    }
+    for e in ledger.ledger.clone() {
+        if e.kind != "stop" || e.stop != rumor.pubkey.bytes {
+            continue
+        }
+        // `from` may predate the entry to revoke in-flight posts;
+        // a value later than `at` counts as `at` (CORD-03 §1).
+        let effective: i64 = e.at
+        if e.from > 0i64 && e.from < effective {
+            effective = e.from
+        }
+        if effective <= at {
+            return false
+        }
+    }
+    true
+}
