@@ -200,6 +200,9 @@ are this repo's gate (see AGENTS.md).
       (`plane_stream.blood`, `controlwrap.blood`: enforced seal
       kinds, chat channel/epoch binding on open, staff-key wraps
       over raw-byte NIP-44).
+      GuestbookSnapshot.Build landed too (chunked snapshot wraps
+      on the new epoch's guestbook plane with exclusion lists
+      and strict input validation).
       Remaining:
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors

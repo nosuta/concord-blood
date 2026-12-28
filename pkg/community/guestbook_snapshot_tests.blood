@@ -1,0 +1,229 @@
+// Ported from ../concord-go/pkg/community/guestbook_test.go
+// (the GuestbookSnapshot Build tests; the nil-fold/nil-refounder
+// invalid-input cases have no Blood analogue and are dropped).
+namespace concord.community
+
+// The from/to access pair straddling a Refounding (Go:
+// snapshotAccessPair).
+priv fn snapshot_access_pair(owner_pub: nostr.PubKey) -> (Access, Access) needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let from = new_access(owner_pub)?
+    let to = from.clone()
+    to.root_epoch = from.root_epoch + 1u64
+    let root: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        root[i] = ((from.root_epoch >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 8u64..32u64 {
+        root[i] = from.community_root[i]
+    }
+    to.community_root = root
+    let control_root = match from.control_root.clone() {
+        .Some(r) => r,
+        .None => fail .GuestbookSnapshot,
+    }
+    let root_slice: [u8] = control_root
+    let cid_slice: [u8] = from.identity.id
+    let key = concord.ckdf.new_group_key(LabelControlSigner, root_slice, cid_slice, .Some(to.root_epoch))?
+    to.control_pk = key.public_key
+    to.validate()?
+    (from, to)
+}
+
+priv fn key_from_be64(n: u64) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    for j in 0..8u64 {
+        bytes[24u64 + j] = ((n >> ((7u64 - j) * 8u64)) & 0xffu64).to_u8()
+    }
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "guestbook snapshot build round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let refounder = fold_key(2u8)
+        let refounder_pub = refounder.public_key()
+        let (from, to) = snapshot_access_pair(owner_pub)?
+        let roster = new_roster(from.identity.id, owner_pub)
+        let at = concord.wire.Millis { v: 1000000i64 }
+        let g = new_guestbook_fold(at, roster.clone(), refounder_pub)
+        let keep1 = fold_key(3u8)
+        let keep2 = fold_key(4u8)
+        let gone = fold_key(5u8)
+        g.apply(gb_rumor(keep1, KindJoinLeave, "join", 100i64, 0i64, []))?
+        g.apply(gb_rumor(keep2, KindJoinLeave, "join", 100i64, 100i64, []))?
+        g.apply(gb_rumor(gone, KindJoinLeave, "join", 100i64, 200i64, []))?
+        g.set_bans(Banlist { members: [gone.public_key()] })
+        assert present_of(g.clone(), gone.public_key())
+        assert g.memberlist().len() == 2u64
+
+        let snap = GuestbookSnapshot { from: from.clone(), to: to.clone(), refounder: refounder, id: fold_id(7u8) }
+        let wraps = snap.build(g.clone(), [], at)?
+        assert wraps.len() == 1u64
+        let read_keys = guestbook_keys(to.clone())?
+        let set = read_keys.key_set()?
+        assert wraps[0u64].pubkey == set.public_key
+        let counters = concord.stream.Counters.new()
+        let opened = concord.stream.open_event(wraps[0u64].clone(), set.clone(), counters)?
+        assert opened.rumor.kind == KindGuestbookSnapshot
+        assert opened.rumor.pubkey == refounder_pub
+        assert concord.wire.parse_ms(opened.rumor.clone())? == at
+        let members = match scan_array(opened.rumor.content.clone()) {
+            .Some(items) => items,
+            .None => fail Error.GuestbookRumor,
+        }
+        assert members.len() == 2u64
+
+        let next = new_guestbook_fold(at, roster.clone(), refounder_pub)
+        for w in wraps.clone() {
+            let opened_next = concord.stream.open_event(w, set.clone(), counters)?
+            next.apply(opened_next.rumor)?
+        }
+        let keepers: Vec<nostr.PubKey> = [keep1.public_key(), keep2.public_key()]
+        for pk in keepers.clone() {
+            match next.state(pk) {
+                .Some(st) => {
+                    assert st.present
+                    assert st.snapshot
+                    assert st.snapshot_by == refounder_pub
+                }
+                .None => { assert false },
+            }
+        }
+        assert next.state(gone.public_key()) is .None
+    }
+}
+
+test "guestbook snapshot exclusion and chunking" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let refounder = fold_key(2u8)
+        let refounder_pub = refounder.public_key()
+        let (from, to) = snapshot_access_pair(owner_pub)?
+        let roster = new_roster(from.identity.id, owner_pub)
+        let at = concord.wire.Millis { v: 1000000i64 }
+        let g = new_guestbook_fold(at, roster.clone(), refounder_pub)
+        let removed = fold_key(3u8)
+        let total: u64 = 2u64 * MaxSnapshotMembers + 1u64
+        let i = 0u64
+        while i < total {
+            let sk = key_from_be64(i + 1u64)
+            g.apply(gb_rumor(sk, KindJoinLeave, "join", 100i64, (i % 1000u64).to_i64(), []))?
+            i += 1u64
+        }
+        assert g.state(removed.public_key()) is .None
+        g.set_bans(Banlist { members: [removed.public_key()] })
+        assert g.memberlist().len() == total
+
+        let snap = GuestbookSnapshot { from: from.clone(), to: to.clone(), refounder: refounder, id: fold_id(7u8) }
+        let wraps = snap.build(g.clone(), [removed.public_key()], at)?
+        assert wraps.len() == 3u64
+        let read_keys = guestbook_keys(to.clone())?
+        let set = read_keys.key_set()?
+        let counters = concord.stream.Counters.new()
+        let counts: Vec<u64> = []
+        let next = new_guestbook_fold(at, roster.clone(), refounder_pub)
+        for w in wraps.clone() {
+            assert w.pubkey == set.public_key
+            let opened = concord.stream.open_event(w.clone(), set.clone(), counters)?
+            let members = match scan_array(opened.rumor.content.clone()) {
+                .Some(items) => items,
+                .None => fail Error.GuestbookRumor,
+            }
+            counts.push(members.len())
+            next.apply(opened.rumor)?
+        }
+        assert counts == [MaxSnapshotMembers, MaxSnapshotMembers, total - 2u64 * MaxSnapshotMembers]
+        assert next.state(removed.public_key()) is .None
+        match next.state(key_from_be64(1u64).public_key()) {
+            .Some(st) => {
+                assert st.present
+                assert st.snapshot
+            }
+            .None => { assert false },
+        }
+        for w in wraps.clone() {
+            let opened = concord.stream.open_event(w, set.clone(), counters)?
+            assert concord.wire.parse_ms(opened.rumor.clone())? == at
+        }
+    }
+}
+
+test "guestbook snapshot invalid inputs" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let (from, to) = snapshot_access_pair(owner_pub)?
+        let roster = new_roster(from.identity.id, owner_pub)
+        let at = concord.wire.Millis { v: 1000000i64 }
+        let g = new_guestbook_fold(at, roster.clone(), from.identity.owner)
+        let member = fold_key(6u8)
+        g.apply(gb_rumor(member, KindJoinLeave, "join", 100i64, 0i64, []))?
+        let base = GuestbookSnapshot { from: from.clone(), to: to.clone(), refounder: owner, id: fold_id(7u8) }
+
+        let rejected_negative: bool = try { base.build(g.clone(), [], concord.wire.Millis { v: -1i64 })?; false } catch { Error.GuestbookSnapshot => true, _ => ? }
+        assert rejected_negative
+        let no_id = base.clone()
+        no_id.id = [0u8; 32]
+        let rejected_id: bool = try { no_id.build(g.clone(), [], at)?; false } catch { Error.GuestbookSnapshot => true, _ => ? }
+        assert rejected_id
+        let mismatch = base.clone()
+        mismatch.to.identity.owner = fold_key(9u8).public_key()
+        let rejected_mismatch: bool = try { mismatch.build(g.clone(), [], at)?; false } catch { Error.GuestbookSnapshot => true, _ => ? }
+        assert rejected_mismatch
+        let noncontiguous = base.clone()
+        noncontiguous.to.root_epoch = from.root_epoch + 2u64
+        let control_root = match to.control_root.clone() {
+            .Some(r) => r,
+            .None => fail Error.GuestbookSnapshot,
+        }
+        let root_slice: [u8] = control_root
+        let cid_slice: [u8] = to.identity.id
+        let key = concord.ckdf.new_group_key(LabelControlSigner, root_slice, cid_slice, .Some(noncontiguous.to.root_epoch))?
+        noncontiguous.to.control_pk = key.public_key
+        let rejected_noncontiguous: bool = try { noncontiguous.build(g.clone(), [], at)?; false } catch { Error.GuestbookSnapshot => true, _ => ? }
+        assert rejected_noncontiguous
+        let same_root = base.clone()
+        same_root.to.community_root = from.community_root
+        let rejected_same_root: bool = try { same_root.build(g.clone(), [], at)?; false } catch { Error.GuestbookSnapshot => true, _ => ? }
+        assert rejected_same_root
+        let bad_member = nostr.PubKey { bytes: fold_id(0xffu8) }
+        let rejected_removed: bool = try { base.build(g.clone(), [bad_member], at)?; false } catch { Error.GuestbookSnapshot => true, _ => ? }
+        assert rejected_removed
+        let empty = new_guestbook_fold(at, roster.clone(), from.identity.owner)
+        let out = base.build(empty, [], at)?
+        assert out.len() == 0u64
+    }
+}
+
+test "guestbook snapshot envelope integrity" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let refounder = fold_key(2u8)
+        let refounder_pub = refounder.public_key()
+        let (from, to) = snapshot_access_pair(owner_pub)?
+        let roster = new_roster(from.identity.id, owner_pub)
+        let at = concord.wire.Millis { v: 1000000i64 }
+        let g = new_guestbook_fold(at, roster.clone(), from.identity.owner)
+        g.apply(gb_rumor(fold_key(4u8), KindJoinLeave, "join", 100i64, 0i64, []))?
+        let snap = GuestbookSnapshot { from: from.clone(), to: to.clone(), refounder: refounder, id: fold_id(7u8) }
+        let wraps = snap.build(g.clone(), [], at)?
+        assert wraps.len() == 1u64
+        let wrap = wraps[0u64].clone()
+        assert wrap.verify_id_and_signature()
+        assert wrap.kind == nostr.KindGiftWrap
+        let counters = concord.stream.Counters.new()
+        let old_set = guestbook_keys(from.clone())?.key_set()?
+        let rejected_old: bool = try { concord.stream.open_event(wrap.clone(), old_set, counters)?; false } catch { _ => true }
+        assert rejected_old
+        let seal_kind = plane_seal_kind(PlaneGuestbook)?
+        let new_set = guestbook_keys(to.clone())?.key_set()?
+        let opened = concord.stream.open_event(wrap.clone(), new_set, counters)?
+        assert opened.seal.kind == seal_kind
+        assert opened.seal.kind == concord.giftwrap.KindSealEncrypted
+        assert opened.seal.pubkey == refounder_pub
+        assert opened.rumor.check_id()
+    }
+}

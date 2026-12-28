@@ -1,6 +1,6 @@
 // The Guestbook fold. Ported from
-// ../concord-go/pkg/community/guestbook.go (the coalescing fold;
-// GuestbookSnapshot.Build lands with the plane-stream slice).
+// ../concord-go/pkg/community/guestbook.go (the coalescing fold
+// plus GuestbookSnapshot.Build at the end of the file).
 //
 // GuestbookFold coalesces Guestbook history flat: one final state
 // per npub where the newest Join, Leave, Kick, or snapshot wins
@@ -551,4 +551,109 @@ pub fn GuestbookFold.state(g: GuestbookFold, pk: nostr.PubKey) -> Option<MemberS
         }
         .None => .None,
     }
+}
+
+// ---- Snapshot building (Go: GuestbookSnapshot.Build) ----
+
+/// The member ceiling per snapshot chunk (Go: MaxSnapshotMembers).
+pub const MaxSnapshotMembers: u64 = 400u64
+
+/// A Refounding guestbook snapshot: the members standing between
+/// two epochs, published by the refounder on the new epoch's
+/// Guestbook plane (Go: GuestbookSnapshot). Go's Refounder is a
+/// Keyer; Blood carries the raw secret (the pure publish needs
+/// only its public key and seal signature).
+pub struct GuestbookSnapshot {
+    pub from: Access,
+    pub to: Access,
+    pub refounder: nostr.SecretKey,
+    pub id: [u8; 32],
+}
+
+/// Builds the snapshot wraps: one guestbook-plane wrap per chunk
+/// of at most MaxSnapshotMembers surviving members, all sharing
+/// the snapshot id and timestamp (Go: GuestbookSnapshot.Build).
+/// An empty memberlist produces no events.
+pub fn GuestbookSnapshot.build(snap: GuestbookSnapshot, g: GuestbookFold, removed: Vec<nostr.PubKey>, at: concord.wire.Millis) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if at.v < 0i64 || snap.id == [0u8; 32] {
+        fail .GuestbookSnapshot
+    }
+    let from_ok: bool = try { snap.from.validate()?; true } catch {
+        _ => false,
+    }
+    if !from_ok { fail .GuestbookSnapshot }
+    let to_ok: bool = try { snap.to.validate()?; true } catch {
+        _ => false,
+    }
+    if !to_ok { fail .GuestbookSnapshot }
+    if snap.from.identity != snap.to.identity || snap.to.legacy || snap.to.root_epoch == 0u64 {
+        fail .GuestbookSnapshot
+    }
+    if snap.from.root_epoch != snap.to.root_epoch - 1u64 || snap.from.community_root == snap.to.community_root {
+        fail .GuestbookSnapshot
+    }
+    for pk in removed.clone() {
+        let checked: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(pk.hex())?) } catch {
+            _ => .None,
+        }
+        match checked {
+            .Some(_) => {}
+            .None => fail .GuestbookSnapshot,
+        }
+    }
+    let members: Vec<str> = []
+    for pk in g.memberlist() {
+        let checked: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(pk.hex())?) } catch {
+            _ => .None,
+        }
+        match checked {
+            .Some(_) => {}
+            .None => fail .GuestbookSnapshot,
+        }
+        let excluded = false
+        for rm in removed.clone() {
+            if rm == pk { excluded = true }
+        }
+        if !excluded {
+            members.push(pk.hex())
+        }
+    }
+    if members.len() == 0u64 {
+        return []
+    }
+    let keys = guestbook_keys(snap.to.clone())?
+    let set = keys.key_set()?
+    let ps = new_plane_stream(set, PlaneGuestbook, [])
+    let seal_kind = plane_seal_kind(PlaneGuestbook)?
+    let n = (members.len() - 1u64) / MaxSnapshotMembers + 1u64
+    let wraps: Vec<nostr.Event> = []
+    let chunk_idx = 0u64
+    while chunk_idx < n {
+        let start = chunk_idx * MaxSnapshotMembers
+        let end = if start + MaxSnapshotMembers < members.len() {
+            start + MaxSnapshotMembers
+        } else {
+            members.len()
+        }
+        let chunk: Vec<str> = []
+        let k = start
+        while k < end {
+            chunk.push(members[k].clone())
+            k += 1u64
+        }
+        let rumor = nostr.Event.new()
+        rumor.kind = KindGuestbookSnapshot
+        rumor.pubkey = snap.refounder.public_key()
+        rumor.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+        rumor.content = render_string_array(chunk)
+        rumor.tags = nostr.Tags { items: [
+            nostr.Tag { items: ["snap".clone(), hex32(snap.id), concord.wire.tag_number(chunk_idx), concord.wire.tag_number(n)] },
+            concord.wire.ms(at),
+        ] }
+        rumor.id = rumor.get_id()
+        let wrap = ps.publish(seal_kind, rumor, snap.refounder, nostr.Tags { items: [] })?
+        wraps.push(wrap)
+        chunk_idx += 1u64
+    }
+    wraps
 }

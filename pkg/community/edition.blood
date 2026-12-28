@@ -58,6 +58,7 @@ pub enum Error {
     RankSpace,
     ControlWrap,
     ChannelBinding,
+    GuestbookSnapshot,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).
