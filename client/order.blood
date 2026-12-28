@@ -1,0 +1,212 @@
+// Channel rail ordering and moves. Ported from
+// ../concord-go/client/order.go (OrderedChannels, MoveChannel,
+// channelOrderKeys, setChannelOrder).
+//
+// Blood adaptation: Go's MoveChannel first Loads (folds the
+// persisted Control Plane); Blood sessions are folded by the
+// caller's sync/fold step, so move_channel documents that
+// precondition instead of loading itself.
+namespace concord.client
+
+/// A snapshot of the held channels in display order with the
+/// fractional rank key each already carries (None = no key yet).
+pub struct ChannelOrderSnapshot {
+    pub ordered: Vec<concord.community.Channel>,
+    pub keys: Vec<Option<str>>,
+}
+
+priv fn order_item(s: Session, ch: concord.community.Channel) -> concord.ordering.Item {
+    let meta_opt = find_channel_meta(s.clone(), ch.id)
+    let (key, has_key, pos, has_pos, name): (str, bool, i64, bool, str) = match meta_opt {
+        .Some(m) => {
+            let position = m.position()
+            let legacy_key: Option<str> = concord.ordering.get(m.custom.clone())
+            let (k, has_k): (str, bool) = if position.len() != 0u64 {
+                (position, true)
+            } else {
+                match legacy_key {
+                    .Some(lk) => (lk, true),
+                    .None => ("".clone(), false),
+                }
+            }
+            let (p, has_p): (i64, bool) = match concord.ordering.legacy_position(m.custom.clone()) {
+                .Some(v) => (v, true),
+                .None => (0i64, false),
+            }
+            (k, has_k, p, has_p, m.name.clone())
+        }
+        .None => ("".clone(), false, 0i64, false, "".clone()),
+    }
+    concord.ordering.Item {
+        key: key,
+        has_key: has_key,
+        pos: pos,
+        has_pos: has_pos,
+        name: name,
+        id: persist_hex32(ch.id),
+    }
+}
+
+/// The session's channels in display order (Go:
+/// OrderedChannels): fractional rank key, then legacy position,
+/// then name and id. Key-less channels sort after keyed ones.
+pub fn Session.ordered_channels(s: Session) -> Vec<concord.community.Channel> {
+    let chans = s.channels()
+    let items: Vec<concord.ordering.Item> = []
+    for ch in chans.clone() {
+        items.push(order_item(s.clone(), ch.clone()))
+    }
+    // Stable insertion sort by the shared ordering convention.
+    let i = 1u64
+    while i < chans.len() {
+        let key_ch = chans[i].clone()
+        let key_item = items[i].clone()
+        let j = i
+        while j > 0u64 && concord.ordering.less(key_item.clone(), items[j - 1u64].clone()) {
+            chans[j] = chans[j - 1u64].clone()
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        chans[j] = key_ch
+        items[j] = key_item
+        i += 1u64
+    }
+    chans
+}
+
+/// The held channels in display order with each one's rank key
+/// (Go: channelOrderKeys).
+pub fn Session.channel_order_keys(s: Session) -> ChannelOrderSnapshot {
+    let ordered = s.ordered_channels()
+    let keys: Vec<Option<str>> = []
+    for ch in ordered.clone() {
+        let item = order_item(s.clone(), ch.clone())
+        if item.has_key {
+            keys.push(.Some(item.key.clone()))
+        } else {
+            keys.push(.None)
+        }
+    }
+    ChannelOrderSnapshot { ordered: ordered, keys: keys }
+}
+
+priv fn order_key_of(snapshot: ChannelOrderSnapshot, id: [u8; 32]) -> Option<str> {
+    let i = 0u64
+    while i < snapshot.ordered.len() {
+        if snapshot.ordered[i].id == id {
+            return snapshot.keys[i].clone()
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_channel_meta(s: Session, id: [u8; 32]) -> bool {
+    match find_channel_meta(s.clone(), id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// The ordered ids whose metadata the Control Plane has folded
+/// (Go: foldedChannels).
+priv fn folded_channel_ids(s: Session, ordered: Vec<concord.community.Channel>) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for ch in ordered.clone() {
+        if has_channel_meta(s.clone(), ch.id) {
+            out.push(ch.id)
+        }
+    }
+    out
+}
+
+/// Republishes one channel definition with the fractional
+/// index merged into its protocol `position` field, preserving
+/// every other field (Go: setChannelOrder).
+pub fn Session.set_channel_order(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], key: str, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let meta = match find_channel_meta(s.clone(), ch_id) {
+        .Some(m) => m,
+        .None => fail .UnknownChannel,
+    }
+    let extra: Map<str, str> = Map.new()
+    extra.insert("position".clone(), "\"${key}\"".clone())
+    let def = concord.community.ChannelDefinition {
+        name: s.channel_name(ch_id),
+        private: meta.private,
+        deleted: false,
+        custom: Map.new(),
+        extra: extra,
+    }
+    let (_ch, emitted) = s.update_channel(mut pool, relays.clone(), config.clone(), ch_id, def.clone(), at, author_key, timeout_ms)?
+    emitted
+}
+
+/// Places a channel immediately between the before and after
+/// channels (either may be zero to mean the start or the end)
+/// by minting a fractional index and publishing one channel
+/// edition (Go: MoveChannel). When any held channel lacks an
+/// index, every folded channel is backfilled once with evenly
+/// spaced keys, so later moves stay a one-edition write. The
+/// session must already have folded its Control Plane (the
+/// caller's sync/fold step; Go Loads internally).
+pub fn Session.move_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch_id: [u8; 32], before: [u8; 32], after: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    if ch_id == before || ch_id == after {
+        fail Error.InvalidMove
+    }
+    let emitted: Vec<ClientEvent> = []
+    let snapshot = s.channel_order_keys()
+    let known = false
+    for ch in snapshot.ordered.clone() {
+        if ch.id == ch_id {
+            known = true
+        }
+    }
+    if !known {
+        fail .UnknownChannel
+    }
+    if !has_channel_meta(s.clone(), ch_id) {
+        fail .UnknownChannel
+    }
+    // Backfill once when any channel lacks a fractional index.
+    let needs_backfill = false
+    for k in snapshot.keys.clone() {
+        match k {
+            .Some(_) => {}
+            .None => needs_backfill = true,
+        }
+    }
+    if needs_backfill {
+        let folded = folded_channel_ids(s.clone(), snapshot.ordered.clone())
+        let key = "".clone()
+        for id in folded.clone() {
+            key = concord.community.between_rank(key.clone(), "".clone())?
+            let evs = s.set_channel_order(mut pool, relays.clone(), config.clone(), id, key.clone(), at, author_key.clone(), timeout_ms)?
+            for ev in evs.clone() {
+                emitted.push(ev.clone())
+            }
+        }
+        snapshot = s.channel_order_keys()
+    }
+    let before_key: str = if before == [0u8; 32] {
+        "".clone()
+    } else {
+        match order_key_of(snapshot.clone(), before) {
+            .Some(k) => k,
+            .None => fail Error.InvalidMove,
+        }
+    }
+    let after_key: str = if after == [0u8; 32] {
+        "".clone()
+    } else {
+        match order_key_of(snapshot.clone(), after) {
+            .Some(k) => k,
+            .None => fail Error.InvalidMove,
+        }
+    }
+    let key = concord.community.between_rank(before_key.clone(), after_key.clone())?
+    let evs = s.set_channel_order(mut pool, relays.clone(), config.clone(), ch_id, key.clone(), at, author_key.clone(), timeout_ms)?
+    for ev in evs.clone() {
+        emitted.push(ev.clone())
+    }
+    emitted
+}

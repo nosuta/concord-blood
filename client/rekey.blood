@@ -876,3 +876,124 @@ pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.
     }
     (to, emitted)
 }
+
+/// Rotates one private channel's key to the next epoch and
+/// delivers it only to members who may view the channel
+/// (Go: RotateChannelKey, CORD-03 §2). The rotation seals
+/// under the prior community root with a prevcommit naming the
+/// held key; the sealed metadata is republished under the new
+/// key. Returns the new epoch.
+pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let current: Option<concord.community.Channel> = .None
+    for ch in s.channels.clone() {
+        if ch.id == channel_id {
+            current = .Some(ch.clone())
+        }
+    }
+    let current_ch = match current {
+        .Some(ch) => ch,
+        .None => fail .UnknownChannel,
+    }
+    let meta = match find_channel_meta(s.clone(), channel_id) {
+        .Some(m) => m,
+        .None => fail .UnknownChannel,
+    }
+    if meta.deleted {
+        fail concord.client.Error.ChannelDeleted
+    }
+    let old_key: [u8; 32] = match current_ch.key.clone() {
+        .Some(k) => k,
+        .None => fail Error.InvalidChannel,
+    }
+    if !current_ch.private {
+        fail Error.InvalidChannel
+    }
+    let vac = control_vac(s.clone())
+    if s.account != s.access.identity.owner {
+        match vac.clone() {
+            .Some(_) => {}
+            .None => fail .NotStaff,
+        }
+    }
+    if !s.state.can_in_channel(s.account, channel_id, concord.community.PermManageChannels) {
+        fail .NotStaff
+    }
+    let next_epoch = current_ch.epoch + 1u64
+    let members = s.members()
+    let recipients: Vec<nostr.PubKey> = if s.state.roster.roles_v2_active() {
+        channel_viewers(s.clone(), members.clone(), channel_id)
+    } else {
+        members.clone()
+    }
+    let new_key = concord.community.new_channel_key()?
+    let wraps = concord.community.build_channel_rekey(author_key.clone(), s.access.community_root, concord.community.ChannelRekey {
+        id: channel_id,
+        epoch: current_ch.epoch,
+        prev_key: old_key,
+        new_key: new_key,
+        members: recipients.clone(),
+    }, ts, 0i64, vac.clone())?
+    for wrap in wraps.clone() {
+        if !publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone()) {
+            fail .PublishFailed
+        }
+    }
+    let updated = current_ch.clone()
+    updated.key = .Some(new_key)
+    updated.epoch = next_epoch
+    s.add_channel(updated.clone())?
+    persist_session(s.clone())?
+    // Pin the channel's private-epoch high-water mark.
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < s.state.private_epochs.len() {
+        if s.state.private_epochs[i].channel_id == channel_id {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    match found {
+        .Some(idx) => s.state.private_epochs[idx].epoch = next_epoch,
+        .None => s.state.private_epochs.push(concord.community.PrivateEpochEntry { channel_id: channel_id, epoch: next_epoch }),
+    }
+    // Republish the sealed metadata under the new key; a
+    // reseal failure is reported but does not undo the rotation.
+    let emitted = s.reseal_channel_after_rekey(mut pool, relays.clone(), config.clone(), current_ch.clone(), updated.clone(), at, author_key.clone(), timeout_ms)
+    let _opened: bool = try { s.state.open_sealed_channel(channel_id, new_key)?; true } catch {
+        _ => false,
+    }
+    (next_epoch, emitted)
+}
+
+/// Seals the community read-only with the owner's signed
+/// dissolution tombstone (Go: Dissolve, CORD-02 §9). Terminal:
+/// there is no un-dissolve. The tombstone wrap is stored and
+/// the session seals locally; other clients fold it on sync
+/// (Blood's own ingest of the dissolution plane rides a later
+/// slice).
+pub fn Session.dissolve(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    if s.account != s.access.identity.owner {
+        fail .NotStaff
+    }
+    let keys = concord.community.dissolved_keys(s.community_id)?
+    let rumor = concord.community.dissolved_rumor(s.account, s.community_id, ts)
+    let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneControl)?
+    let signer = signer_copy_of(author_key.clone())
+    let wrap = concord.stream.publish_signer(keys, seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+    if !publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    let emitted: Vec<ClientEvent> = []
+    let scope = concord.store.Scope { community: s.community_id, address: wrap.pubkey }
+    let stored: bool = try { concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: wrap.clone() }])?; true } catch {
+        _ => false,
+    }
+    if !stored {
+        emitted.push(error_event(s.community_id, "store".clone(), "persist dissolve wrap failed".clone()))
+    }
+    s.dissolved = true
+    emitted.push(.Dissolved(DissolvedEvent { community: s.community_id, owner: s.access.identity.owner }))
+    emitted
+}

@@ -434,3 +434,71 @@ test "refound needs a reachable relay and does not adopt on failure" {
         }
     }
 }
+
+test "rotate channel key gates unknown public and staff" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let pid: [u8; 32] = [9u8; 32]
+            let pub_id: [u8; 32] = [8u8; 32]
+            let s = rk_session(owner_pub, access.clone())?
+            s.add_channel(concord.community.Channel { id: pid, private: true, key: .Some([3u8; 32]), epoch: 0u64 })?
+            s.add_channel(concord.community.Channel { id: pub_id, private: false, key: .None, epoch: 0u64 })?
+            let pool = nostr.transport.Pool.new()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let unknown: bool = try { s.rotate_channel_key(mut pool, [], rk_config(), [7u8; 32], now, owner.clone(), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert unknown
+            let not_private: bool = try { s.rotate_channel_key(mut pool, [], rk_config(), pub_id, now, owner.clone(), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert not_private
+            // A valid rotation with no reachable relay fails at
+            // publish and does not advance the held key.
+            let unpublished: bool = try { s.rotate_channel_key(mut pool, [], rk_config(), pid, now, owner.clone(), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert unpublished
+            let kept = s.channels()
+            for got in kept.clone() {
+                if got.id == pid {
+                    assert got.key == .Some([3u8; 32])
+                    assert got.epoch == 0u64
+                }
+            }
+            pool.close("test")
+        }
+    }
+}
+
+test "dissolve gates owner and publish acceptance" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let alice_pub = rk_key(2u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            // A non-owner session cannot dissolve.
+            let member = rk_session(alice_pub, access.clone())?
+            let s = rk_session(owner_pub, access.clone())?
+            let pool = nostr.transport.Pool.new()
+            let not_owner: bool = try { member.dissolve(mut pool, [], rk_config(), now, rk_key(2u8), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert not_owner
+            assert !member.dissolved
+            // The owner with no reachable relay fails publish
+            // and stays undissolved.
+            let unpublished: bool = try { s.dissolve(mut pool, [], rk_config(), now, owner.clone(), 100u64)?; false } catch {
+                _ => true,
+            }
+            assert unpublished
+            assert !s.dissolved
+            pool.close("test")
+        }
+    }
+}
