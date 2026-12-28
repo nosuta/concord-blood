@@ -1,0 +1,398 @@
+// History frontiers, relay backfill paging, and the combined
+// HistoryPage read. Ported from ../concord-go/client/
+// historyfrontier.go and the BackfillChannelBefore/HistoryPage
+// pair in ../concord-go/client/history.go.
+//
+// Blood adaptation: Go loads the frontier blob once per
+// session and caches it in the Session; Blood sessions are
+// values passed by clone, so the blob is read on demand and
+// merged on note (same persisted format, same observable
+// answers). The pool fetch is one-shot rather than streaming:
+// the probe page is counted locally and processing stops the
+// moment it fills, which is the same store outcome as Go's
+// cancellation. Fetch failures fold to an empty probe
+// (best-effort, like sync); applies that fail surface as
+// error events instead of Go's bus error emission. The probe
+// timeout is the caller's timeout_ms (Go bounds it at 10s).
+namespace concord.client
+
+/// The deepest cursor at which a relay probe proved that
+/// wraps older than it exist (Go: historyFrontier). Only
+/// positive proofs are recorded.
+pub struct HistoryFrontier {
+    pub at: concord.wire.Millis,
+    /// Rumor id hex of the proof cursor; empty when none.
+    pub id: str,
+}
+
+priv struct FrontierEntry {
+    pub channel: [u8; 32],
+    pub frontier: HistoryFrontier,
+}
+
+/// Whether the frontier proves that wraps older than c exist
+/// (Go: historyFrontier.covers). The cursor comparison
+/// matches HistoryBefore's ordering: milliseconds first,
+/// then the rumor id inside the same millisecond.
+pub fn HistoryFrontier.covers(f: HistoryFrontier, c: HistoryCursor) -> bool {
+    if f.at.v == 0i64 || c.at.v == 0i64 {
+        return false
+    }
+    if f.at.v != c.at.v {
+        return f.at.v < c.at.v
+    }
+    if f.id.len() == 0u64 || c.id == nostr.ID.zero() {
+        // Same millisecond with no id tiebreak: the boundary
+        // second is the bind, which is exactly what the probe
+        // covered.
+        return true
+    }
+    f.id <= c.id.hex()
+}
+
+/// Blob key of the per-channel history frontiers (Go:
+/// frontierPersistKey).
+pub fn history_frontier_key(account: nostr.PubKey, community_id: [u8; 32]) -> str {
+    "concord/frontier/${account.hex()}/${persist_hex32(community_id)}".clone()
+}
+
+priv fn frontier_entries_encode(entries: Vec<FrontierEntry>) -> Vec<u8> {
+    let sorted = entries.clone()
+    let i = 1u64
+    while i < sorted.len() {
+        let key_row = sorted[i].clone()
+        let j = i
+        while j > 0u64 && persist_hex32(sorted[j - 1u64].channel) > persist_hex32(key_row.channel) {
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = key_row
+        i += 1u64
+    }
+    let out = "{".clone()
+    let first = true
+    for entry in sorted.clone() {
+        if !first {
+            out.push(",".clone())
+        }
+        first = false
+        out.push("\"${persist_hex32(entry.channel)}\":{\"at\":${entry.frontier.at.v}".clone())
+        if entry.frontier.id.len() != 0u64 {
+            out.push(",\"id\":\"${json_escape(entry.frontier.id.clone())}\"".clone())
+        }
+        out.push("}".clone())
+    }
+    out.push("}".clone())
+    str_to_bytes(out.clone())
+}
+
+priv fn frontier_entries_decode(text: str) -> Vec<FrontierEntry> {
+    let out: Vec<FrontierEntry> = []
+    let b: [u8] = text.clone()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 34u8 {
+            match held_scan_string(b, i) {
+                .Some((key, after)) => {
+                    let vstart = after
+                    while vstart < b.len() && (b[vstart] == 32u8 || b[vstart] == 9u8 || b[vstart] == 58u8) {
+                        vstart += 1u64
+                    }
+                    if vstart >= b.len() {
+                        break
+                    }
+                    let vend = fold_value_end(b, vstart)
+                    if vend <= vstart {
+                        break
+                    }
+                    let span_bytes: Vec<u8> = []
+                    let j = vstart
+                    while j < vend {
+                        span_bytes.push(b[j])
+                        j += 1u64
+                    }
+                    let span: str = try { std.text.from_utf8(span_bytes)? } catch {
+                        _ => "".clone(),
+                    }
+                    let channel: Option<[u8; 32]> = try { .Some(nostr.ID.from_hex(key.clone())?.bytes) } catch {
+                        _ => .None,
+                    }
+                    match channel {
+                        .Some(cid) => {
+                            let at_secs: i64 = match fold_envelope_field(span.clone(), "at".clone()) {
+                                .Some(raw_at) => match fold_parse_i64(raw_at.clone()) {
+                                    .Some(n) => n,
+                                    .None => 0i64,
+                                },
+                                .None => 0i64,
+                            }
+                            let id_hex = received_get_str(span.clone(), "id".clone())
+                            out.push(FrontierEntry {
+                                channel: cid,
+                                frontier: HistoryFrontier { at: concord.wire.Millis { v: at_secs }, id: id_hex },
+                            })
+                        }
+                        .None => {}
+                    }
+                    i = vend
+                    continue
+                }
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// The persisted per-channel history frontiers for this
+/// session's account and community (Go: loadFrontiers).
+/// Best-effort: a missing or unreadable blob reads empty.
+pub fn Session.load_history_frontiers(s: Session) -> Vec<FrontierEntry> needs { concord.store.Store } {
+    let out: Vec<FrontierEntry> = []
+    let raw_opt: Option<Vec<u8>> = try { concord.store.Store.blob(history_frontier_key(s.account, s.community_id))? } catch {
+        _ => .None,
+    }
+    let raw = match raw_opt {
+        .Some(bytes) => bytes,
+        .None => return out,
+    }
+    if raw.len() == 0u64 {
+        return out
+    }
+    let text: str = try { std.text.from_utf8(raw.clone())? } catch {
+        _ => return out,
+    }
+    frontier_entries_decode(text.clone())
+}
+
+/// The recorded frontier proof for one channel, if any
+/// (Go: Session.historyFrontier).
+pub fn Session.history_frontier(s: Session, channel_id: [u8; 32]) -> Option<HistoryFrontier> needs { concord.store.Store } {
+    for entry in s.load_history_frontiers().clone() {
+        if entry.channel == channel_id {
+            return .Some(entry.frontier.clone())
+        }
+    }
+    .None
+}
+
+/// Records that the relays held wraps older than cursor, so
+/// a later read at or above that cursor can answer without
+/// another probe (Go: Session.noteHistoryFrontier).
+/// Best-effort: a store failure only costs the probe it was
+/// meant to save. The existing blob is loaded first so other
+/// channels' proofs survive the rewrite.
+pub fn Session.note_history_frontier(s: Session, channel_id: [u8; 32], cursor: HistoryCursor) -> () needs { concord.store.Store } {
+    if cursor.is_zero() {
+        return ()
+    }
+    let entries = s.load_history_frontiers()
+    let entry = HistoryFrontier { at: cursor.at, id: cursor.id.hex() }
+    let replaced = false
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].channel == channel_id {
+            entries[i].frontier = entry.clone()
+            replaced = true
+        }
+        i += 1u64
+    }
+    if !replaced {
+        entries.push(FrontierEntry { channel: channel_id, frontier: entry.clone() })
+    }
+    let _stored: bool = try { concord.store.Store.put_blob(history_frontier_key(s.account, s.community_id), frontier_entries_encode(entries.clone()))?; true } catch {
+        _ => false,
+    }
+}
+
+/// The chat plane scopes a backfill fetches and opens, in
+/// Go's chatScopesFor order: current, retained superseded
+/// (newest first), published history planes, then writer
+/// scopes. Retained and published scopes open read-only from
+/// their stored conversation keys. Fails UnknownChannel for
+/// a channel the session does not hold.
+priv fn push_backfill_scope(out: Vec<PlaneScope>, sc: PlaneScope) -> Vec<PlaneScope> {
+    let result = out.clone()
+    for existing in out.clone() {
+        if existing.address == sc.address {
+            return result
+        }
+    }
+    result.push(sc.clone())
+    result
+}
+
+priv fn history_backfill_scopes(s: Session, channel_id: [u8; 32]) -> Vec<PlaneScope> needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let _known = s.chat_scopes(channel_id)?
+    let out: Vec<PlaneScope> = []
+    let primary: Option<PlaneScope> = session_chat_scope(s.clone(), channel_id)
+    match primary.clone() {
+        .Some(sc) => out = push_backfill_scope(out.clone(), sc.clone()),
+        .None => {}
+    }
+    for entry in s.chat_past_for(channel_id).clone() {
+        out = push_backfill_scope(out.clone(), PlaneScope {
+            plane: concord.community.PlaneChat,
+            channel_id: channel_id,
+            has_channel: true,
+            address: entry.address,
+            keys: concord.stream.KeySet {
+                public_key: entry.address,
+                secret_key: nostr.SecretKey.zero(),
+                conv_key: entry.conv_key,
+            },
+            alt_keys: [],
+        })
+    }
+    for meta in s.state.channels.clone() {
+        if meta.channel_id == channel_id {
+            for plane in concord.community.published_history(meta.clone()).clone() {
+                out = push_backfill_scope(out.clone(), PlaneScope {
+                    plane: concord.community.PlaneChat,
+                    channel_id: channel_id,
+                    has_channel: true,
+                    address: plane.address,
+                    keys: concord.stream.KeySet {
+                        public_key: plane.address,
+                        secret_key: nostr.SecretKey.zero(),
+                        conv_key: plane.conv_key,
+                    },
+                    alt_keys: [],
+                })
+            }
+        }
+    }
+    match primary.clone() {
+        .Some(sc) => {
+            for w in writer_scopes(s.clone(), channel_id, sc.clone()).clone() {
+                out = push_backfill_scope(out.clone(), w.clone())
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Fetches one page of chat wraps older than the cursor
+/// from relays, opens and stores them, so "load older
+/// messages" can reach history that was never synced (Go:
+/// Session.BackfillChannelBefore). A zero cursor is a no-op.
+/// Returns whether the relays hold even older wraps: the
+/// page plus one extra wrap is what proves it, so a full
+/// probe page returns true and records the frontier. The
+/// probe counts wraps, not messages: a wrap this device
+/// cannot open still proves older history exists; the
+/// cursor's own wrap is the one exception. Fetching runs
+/// over every retained epoch, newest scope first.
+pub fn Session.backfill_channel_before(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], before: HistoryCursor, limit: u64, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let emitted: Vec<ClientEvent> = []
+    if before.is_zero() {
+        return (false, emitted)
+    }
+    let scopes = history_backfill_scopes(s.clone(), channel_id)?
+    let effective_limit = if limit == 0u64 {
+        DefaultChannelHistoryPage
+    } else {
+        limit
+    }
+    // The page plus one wrap: a full probe page is proof that
+    // older wraps exist. The relay is asked for one more than
+    // that because its page is bounded by created_at alone
+    // and its newest wrap can be the cursor's own.
+    let need = effective_limit + 1u64
+    let fetch_limit = need + 1u64
+    let seen: Vec<nostr.ID> = []
+    let counters = concord.stream.Counters.new()
+    for scope in scopes.clone() {
+        let filter = wrap_filter(scope.address, nostr.Timestamp { secs: 0i64 })
+        filter.until = nostr.Timestamp { secs: before.at.v / 1000i64 }
+        filter.limit = fetch_limit.to_i64()
+        let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+            _ => []
+        }
+        let got = 0u64
+        for evt in wraps.clone() {
+            if !sync_accepts(scope.address, evt.clone()) {
+                continue
+            }
+            let dup = false
+            for prior in seen.clone() {
+                if prior == evt.id {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            seen.push(evt.id)
+            let is_cursor = false
+            match try_open_scope(scope.clone(), evt.clone(), counters) {
+                .Some(opened) => {
+                    is_cursor = opened.rumor.id == before.id
+                    if !persist_opened(s.clone(), scope.clone(), opened.clone()) {
+                        emitted.push(error_event(s.community_id, "store".clone(), "persist backfilled wrap failed".clone()))
+                    }
+                    let folded: Vec<ClientEvent> = try { s.apply_opened(scope.plane, scope.channel_id, opened.clone(), now)? } catch {
+                        _ => [error_event(s.community_id, "chat".clone(), "backfill apply failed".clone())]
+                    }
+                    for ev in folded.clone() {
+                        emitted.push(ev.clone())
+                    }
+                }
+                .None => {}
+            }
+            if is_cursor {
+                continue
+            }
+            got += 1u64
+            if got >= need {
+                break
+            }
+        }
+        if got >= need {
+            // Record the proof so a read at this boundary can
+            // answer without another probe.
+            s.note_history_frontier(channel_id, before.clone())
+            return (true, emitted)
+        }
+    }
+    (false, emitted)
+}
+
+/// Up to `limit` stored messages older than the cursor plus
+/// whether older messages remain, touching the network only
+/// when the store cannot answer both (Go:
+/// Session.HistoryPage). A full store page with more behind
+/// it is a cache hit; a page that ended at the store's
+/// trimmed tail probes the relays unless a recorded frontier
+/// covers the cursor. An empty page always probes: only a
+/// probe can fetch the wraps. Probe failures are best-effort
+/// and return the stored page. The returned events are the
+/// probe's folds (empty when no probe ran).
+pub fn Session.history_page(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], before: HistoryCursor, limit: u64, now: concord.wire.Millis, timeout_ms: u64) -> (Vec<HistoryMessage>, bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let emitted: Vec<ClientEvent> = []
+    let (messages, more) = s.history_before(channel_id, before.clone(), limit, now)?
+    if more || limit == 0u64 {
+        return (messages, more, emitted)
+    }
+    if messages.len() != 0u64 {
+        match s.history_frontier(channel_id) {
+            .Some(f) => {
+                if f.covers(before.clone()) {
+                    return (messages, true, emitted)
+                }
+            }
+            .None => {}
+        }
+    }
+    let probe: (bool, Vec<ClientEvent>) = try { s.backfill_channel_before(mut pool, relays.clone(), config.clone(), channel_id, before.clone(), limit, now, timeout_ms)? } catch {
+        _ => (false, [])
+    }
+    let (relay_more, probe_events) = probe
+    for ev in probe_events.clone() {
+        emitted.push(ev.clone())
+    }
+    let (messages2, more2) = s.history_before(channel_id, before.clone(), limit, now)?
+    (messages2, more2 || relay_more, emitted)
+}

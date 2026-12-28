@@ -349,6 +349,14 @@ are this repo's gate (see AGENTS.md).
       the live inbox subscription loop rides the frontend Run
       task). pkg/join gained an inline-predicate view variant
       so client closures can capture session state.
+      History frontier/backfill landed too (`client/historyfrontier.blood`:
+      persisted per-channel frontier proofs with covers()
+      ordering, BackfillChannelBefore probing every retained
+      epoch (wrap-counted probe page, cursor wrap excluded,
+      frontier noted on a full page), HistoryPage store-first
+      reads, and HistoryFrom in `client/history.blood`; the
+      frontier blob is read on demand rather than cached per
+      session since Blood sessions are values).
       Received-invite inbox landed too (`client/inbox_invites.blood`:
       link extraction from chat/DM content with Japanese-prose
       token normalization, Go-compatible record blob with Direct

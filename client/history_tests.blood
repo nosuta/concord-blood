@@ -108,6 +108,61 @@ test "history filters expired deleted and threads, and pages" {
     }
 }
 
+test "history from starts at cursor" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = hist_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = hist_session(owner_pub, access.clone(), cid)?
+            let now = concord.wire.Millis { v: 1500000i64 }
+            let alice = hist_key(3u8)
+            let m1 = hist_rumor(alice, nostr.KindSimpleGroupChatMessage, "one".clone(), 1000i64, [])
+            let m2 = hist_rumor(alice, nostr.KindSimpleGroupChatMessage, "two".clone(), 1001i64, [])
+            let m3 = hist_rumor(alice, nostr.KindSimpleGroupChatMessage, "three".clone(), 1002i64, [])
+            hist_seed(s.clone(), cid, m1.clone())?
+            hist_seed(s.clone(), cid, m2.clone())?
+            hist_seed(s.clone(), cid, m3.clone())?
+
+            // The jump primitive: the page begins at the
+            // cursor message and runs forward (Go:
+            // TestHistoryFromStartsAtCursor).
+            let mid = HistoryCursor { at: concord.wire.Millis { v: 1001000i64 }, id: m2.id }
+            let (got, more) = s.history_from(cid, mid.clone(), 0u64, now)?
+            assert more
+            assert got.len() == 2u64
+            assert got[0u64].content == "two"
+            assert got[1u64].content == "three"
+
+            // A bounded page takes the oldest first.
+            let (one, more1) = s.history_from(cid, mid.clone(), 1u64, now)?
+            assert more1
+            assert one.len() == 1u64
+            assert one[0u64].content == "two"
+
+            // The newest message still reports older-before true
+            // (a non-empty page starts at its cursor).
+            let tail = HistoryCursor { at: concord.wire.Millis { v: 1002000i64 }, id: m3.id }
+            let (got2, more2) = s.history_from(cid, tail, 0u64, now)?
+            assert more2
+            assert got2.len() == 1u64
+            assert got2[0u64].content == "three"
+
+            // Past the end: empty page, no more.
+            let past = HistoryCursor { at: concord.wire.Millis { v: 9999000i64 }, id: m3.id }
+            let (got3, more3) = s.history_from(cid, past, 0u64, now)?
+            assert !more3
+            assert got3.len() == 0u64
+
+            // The zero cursor reads from the beginning.
+            let (all, more4) = s.history_from(cid, zero_cursor(), 0u64, now)?
+            assert more4
+            assert all.len() == 3u64
+        }
+    }
+}
+
 test "history refuses unknown channels" {
     provide { nostr.Shim, std.sys.Random.Live } {
         provide { concord.store.MemStore } {

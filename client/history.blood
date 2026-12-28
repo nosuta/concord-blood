@@ -1,6 +1,8 @@
 // History reads over the store service. Ported from
 // ../concord-go/client/history.go (History, HistoryBefore,
-// MessageByID, LatestMessageAt, historyMessage).
+// HistoryFrom, MessageByID, LatestMessageAt, historyMessage).
+// The relay-probe half (BackfillChannelBefore, HistoryPage,
+// frontiers) lives in historyfrontier.blood.
 //
 // Blood adaptation: reads run against every chat read scope
 // (the current plane plus retained superseded scopes, published
@@ -120,6 +122,10 @@ priv fn history_message(s: Session, channel_id: [u8; 32], rumor: nostr.Event) ->
 }
 
 priv fn history_rows(s: Session, channel_id: [u8; 32], before: HistoryCursor) -> Vec<concord.store.OpenedEvent> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    history_rows_window(s.clone(), channel_id, before.clone(), 0i64)?
+}
+
+priv fn history_rows_window(s: Session, channel_id: [u8; 32], before: HistoryCursor, since_secs: i64) -> Vec<concord.store.OpenedEvent> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
     let scopes = s.chat_scopes(channel_id)?
     let queries: Vec<concord.store.ScopeQuery> = []
     for scope in scopes.clone() {
@@ -128,6 +134,10 @@ priv fn history_rows(s: Session, channel_id: [u8; 32], before: HistoryCursor) ->
             // A wrap's created_at mirrors the rumor's second, a
             // sound lower bound for paging backward (Go).
             q.until = nostr.Timestamp { secs: before.at.v / 1000i64 }
+        }
+        if since_secs != 0i64 {
+            // The same second bound, forward (Go: HistoryFrom).
+            q.since = nostr.Timestamp { secs: since_secs }
         }
         queries.push(concord.store.ScopeQuery { scope: scope, query: q })
     }
@@ -199,7 +209,20 @@ priv fn history_before(a: HistoryMessage, b: HistoryMessage) -> bool {
 /// Messages strictly older than the cursor (or every visible
 /// message for the zero cursor), ascending.
 priv fn visible_messages(s: Session, channel_id: [u8; 32], before: HistoryCursor, now: concord.wire.Millis) -> Vec<HistoryMessage> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
-    let rows = history_rows(s.clone(), channel_id, before.clone())?
+    visible_messages_window(s.clone(), channel_id, before.clone(), zero_cursor(), now)?
+}
+
+/// Visible messages inside the (before, from) window: strictly
+/// older than `before` when it is set, and at or after `from`
+/// when it is set (Go: the shared HistoryBefore/HistoryFrom
+/// scan).
+priv fn visible_messages_window(s: Session, channel_id: [u8; 32], before: HistoryCursor, from: HistoryCursor, now: concord.wire.Millis) -> Vec<HistoryMessage> needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let since_secs = if from.is_zero() {
+        0i64
+    } else {
+        from.at.v / 1000i64
+    }
+    let rows = history_rows_window(s.clone(), channel_id, before.clone(), since_secs)?
     let deletes = collect_deletes(s.clone(), rows.clone())
     let out: Vec<HistoryMessage> = []
     let seen: Vec<nostr.ID> = []
@@ -225,6 +248,9 @@ priv fn visible_messages(s: Session, channel_id: [u8; 32], before: HistoryCursor
         if !before.is_zero() && !before.older_than(message.clone()) {
             continue
         }
+        if !from.is_zero() && from.older_than(message.clone()) {
+            continue
+        }
         out.push(message)
     }
     sort_history(out)
@@ -248,6 +274,23 @@ pub fn Session.history_before(s: Session, channel_id: [u8; 32], before: HistoryC
         i += 1u64
     }
     (page, true)
+}
+
+/// Up to `limit` stored messages at or after the from cursor,
+/// in ascending time order, so a caller can open a timeline
+/// at a specific message (Go: HistoryFrom). The cursor's own
+/// message is included when present. A limit of 0 returns
+/// every message at or after the cursor. The second result
+/// reports whether older messages remain before the returned
+/// page; it is true whenever the page is non-empty, since the
+/// page starts at the cursor.
+pub fn Session.history_from(s: Session, channel_id: [u8; 32], from: HistoryCursor, limit: u64, now: concord.wire.Millis) -> (Vec<HistoryMessage>, bool) needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let all = visible_messages_window(s.clone(), channel_id, zero_cursor(), from.clone(), now)?
+    if limit == 0u64 || all.len() <= limit {
+        return (all.clone(), all.len() != 0u64)
+    }
+    let page = all.slice(0u64, limit)
+    (page.clone(), page.len() != 0u64)
 }
 
 /// Up to `limit` stored chat messages in ascending time order;

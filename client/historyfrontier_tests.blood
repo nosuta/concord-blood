@@ -1,0 +1,350 @@
+// History frontier and backfill paging tests: covers()
+// ordering, frontier persistence across sessions, Go-blob
+// reads, frontier-served HistoryPage answers, backfill
+// gates, and an env-gated live relay backfill. Adapted from
+// ../concord-go/client/historypage_test.go and the
+// BackfillChannelBefore vectors in history_test.go.
+namespace concord.client
+
+priv fn hf_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn hf_id(first: u8) -> nostr.ID {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.ID.from_slice(bytes) ?? nostr.ID.zero()
+}
+
+priv fn hf_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn hf_session(owner_pub: nostr.PubKey, access: concord.community.Access, cid: [u8; 32], now: concord.wire.Millis) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], now)?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn hf_rumor(sk: nostr.SecretKey, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let tags: Vec<nostr.Tag> = []
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = nostr.KindSimpleGroupChatMessage
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+priv fn hf_seed(s: Session, cid: [u8; 32], rumor: nostr.Event) -> () needs { nostr.Shim, concord.store.Store } fails { Error, concord.store.Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let scope = s.chat_scope(cid)?
+    concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: rumor.clone() }])?
+    concord.store.Store.put_rumors([concord.store.Rumor { scope: scope, id: rumor.id, event: rumor.clone() }])?
+}
+
+test "frontier covers ordering" {
+    provide { nostr.Shim } {
+        let id5 = hf_id(5u8)
+        let id4 = hf_id(4u8)
+        let f = HistoryFrontier { at: concord.wire.Millis { v: 2000i64 }, id: id5.hex() }
+        // Zero sides never cover.
+        assert !HistoryFrontier { at: concord.wire.Millis { v: 0i64 }, id: "".clone() }.covers(HistoryCursor { at: concord.wire.Millis { v: 2000i64 }, id: id5 })
+        assert !f.covers(zero_cursor())
+        // Milliseconds decide first.
+        assert f.covers(HistoryCursor { at: concord.wire.Millis { v: 3000i64 }, id: id4 })
+        assert !f.covers(HistoryCursor { at: concord.wire.Millis { v: 1000i64 }, id: id5 })
+        // Same millisecond: id tiebreak, inclusive.
+        assert f.covers(HistoryCursor { at: concord.wire.Millis { v: 2000i64 }, id: id5 })
+        assert !f.covers(HistoryCursor { at: concord.wire.Millis { v: 2000i64 }, id: id4 })
+        // Same millisecond with no id on either side: covered.
+        assert HistoryFrontier { at: concord.wire.Millis { v: 2000i64 }, id: "".clone() }.covers(HistoryCursor { at: concord.wire.Millis { v: 2000i64 }, id: id4 })
+        assert f.covers(HistoryCursor { at: concord.wire.Millis { v: 2000i64 }, id: nostr.ID.zero() })
+    }
+}
+
+test "frontier persists across sessions and keeps other channels" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_pub = hf_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid1: [u8; 32] = [11u8; 32]
+            let cid2: [u8; 32] = [12u8; 32]
+            let cid3: [u8; 32] = [13u8; 32]
+            let now = concord.wire.Millis { v: 1700000010000i64 }
+            let s = hf_session(owner_pub, access.clone(), cid1, now)?
+            s.add_channel(concord.community.Channel { id: cid2, private: false, key: .None, epoch: 0u64 })?
+            s.add_channel(concord.community.Channel { id: cid3, private: false, key: .None, epoch: 0u64 })?
+            let cursor1 = HistoryCursor { at: concord.wire.Millis { v: 1700000002000i64 }, id: hf_id(9u8) }
+            let cursor2 = HistoryCursor { at: concord.wire.Millis { v: 1700000001000i64 }, id: nostr.ID.zero() }
+            s.note_history_frontier(cid1, cursor1.clone())
+            s.note_history_frontier(cid2, cursor2.clone())
+            // A zero cursor notes nothing.
+            s.note_history_frontier(cid3, zero_cursor())
+
+            assert history_frontier_key(owner_pub, s.community_id) == "concord/frontier/${owner_pub.hex()}/${persist_hex32(s.community_id)}"
+
+            // A fresh session over the same store sees both
+            // proofs (the second note did not drop the first).
+            let s2 = hf_session(owner_pub, access.clone(), cid1, now)?
+            match s2.history_frontier(cid1) {
+                .Some(f) => {
+                    assert f.at.v == 1700000002000i64
+                    assert f.id == hf_id(9u8).hex()
+                    assert f.covers(cursor1.clone())
+                    assert f.covers(HistoryCursor { at: concord.wire.Millis { v: 1700000009000i64 }, id: hf_id(1u8) })
+                    assert !f.covers(HistoryCursor { at: concord.wire.Millis { v: 1700000001000i64 }, id: hf_id(9u8) })
+                }
+                .None => { assert false },
+            }
+            match s2.history_frontier(cid2) {
+                .Some(f) => assert f.at.v == 1700000001000i64,
+                .None => { assert false },
+            }
+            match s2.history_frontier(cid3) {
+                .Some(_f) => { assert false },
+                .None => {}
+            }
+        }
+    }
+}
+
+test "frontier reads go-written blob" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_pub = hf_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [21u8; 32]
+            let s = hf_session(owner_pub, access.clone(), cid, concord.wire.Millis { v: 1700000010000i64 })?
+            let blob = "{\"${persist_hex32(cid)}\":{\"at\":1700000002000,\"id\":\"${hf_id(9u8).hex()}\"}}".clone()
+            concord.store.Store.put_blob(history_frontier_key(owner_pub, s.community_id), str_to_bytes(blob))?
+            match s.history_frontier(cid) {
+                .Some(f) => {
+                    assert f.at.v == 1700000002000i64
+                    assert f.id == hf_id(9u8).hex()
+                }
+                .None => { assert false },
+            }
+            // A corrupt blob folds to no frontier.
+            concord.store.Store.put_blob(history_frontier_key(owner_pub, s.community_id), str_to_bytes("junk".clone()))?
+            match s.history_frontier(cid) {
+                .Some(_f) => { assert false },
+                .None => {}
+            }
+        }
+    }
+}
+
+test "history page answers from frontier without relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner_pub = hf_key(1u8).public_key()
+            let author = hf_key(3u8)
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [31u8; 32]
+            let now = concord.wire.Millis { v: 1700000010000i64 }
+            let s = hf_session(owner_pub, access.clone(), cid, now)?
+            let m1 = hf_rumor(author.clone(), "one".clone(), 1700000000i64)
+            let m2 = hf_rumor(author.clone(), "two".clone(), 1700000001i64)
+            let m3 = hf_rumor(author.clone(), "three".clone(), 1700000002i64)
+            hf_seed(s.clone(), cid, m1.clone())?
+            hf_seed(s.clone(), cid, m2.clone())?
+            hf_seed(s.clone(), cid, m3.clone())?
+            let cursor = HistoryCursor { at: concord.wire.Millis { v: 1700000002000i64 }, id: m3.id }
+            s.note_history_frontier(cid, cursor.clone())
+
+            // The relays are dead: only the frontier can
+            // answer more=true.
+            let pool = nostr.transport.Pool.new()
+            let dead: Vec<str> = ["ws://127.0.0.1:1".clone()]
+            let warmed: Option<(Vec<HistoryMessage>, bool)> = try { let (page, more, _evs) = s.history_page(mut pool, dead.clone(), hf_config(), cid, cursor.clone(), 3u64, now, 300u64)?; .Some((page, more)) } catch {
+                _ => .None,
+            }
+            // A cursor older than the frontier is not covered:
+            // the probe runs (and fails closed to more=false).
+            let older = HistoryCursor { at: concord.wire.Millis { v: 1700000000000i64 }, id: m1.id }
+            let probed: Option<(Vec<HistoryMessage>, bool)> = try { let (page, more, _evs) = s.history_page(mut pool, dead.clone(), hf_config(), cid, older, 3u64, now, 300u64)?; .Some((page, more)) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            match warmed {
+                .Some((page, more)) => {
+                    assert page.len() == 2u64
+                    assert more
+                }
+                .None => { assert false },
+            }
+            match probed {
+                .Some((page, more)) => {
+                    assert page.len() == 0u64
+                    assert !more
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "backfill gates zero cursor unknown channel and no relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner_pub = hf_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [41u8; 32]
+            let now = concord.wire.Millis { v: 1700000010000i64 }
+            let s = hf_session(owner_pub, access.clone(), cid, now)?
+            let pool = nostr.transport.Pool.new()
+            // Zero cursor: no-op even with no relays.
+            let zero_result: Option<bool> = try { let (m, _e) = s.backfill_channel_before(mut pool, [], hf_config(), cid, zero_cursor(), 3u64, now, 100u64)?; .Some(m) } catch {
+                _ => .None,
+            }
+            // Unknown channel is refused.
+            let rejected: bool = try { s.backfill_channel_before(mut pool, [], hf_config(), [99u8; 32], HistoryCursor { at: concord.wire.Millis { v: 1700000002000i64 }, id: hf_id(1u8) }, 3u64, now, 100u64)?; false } catch {
+                _ => true,
+            }
+            // No relays: the probe folds to false, no frontier.
+            let no_relay_result: Option<bool> = try { let (m, _e) = s.backfill_channel_before(mut pool, [], hf_config(), cid, HistoryCursor { at: concord.wire.Millis { v: 1700000002000i64 }, id: hf_id(1u8) }, 3u64, now, 100u64)?; .Some(m) } catch {
+                _ => .None,
+            }
+            let frontier_after: Option<HistoryFrontier> = s.history_frontier(cid)
+            pool.close("test")
+            match zero_result {
+                .Some(m) => assert !m,
+                .None => { assert false },
+            }
+            assert rejected
+            match no_relay_result {
+                .Some(m) => assert !m,
+                .None => { assert false },
+            }
+            match frontier_after {
+                .Some(_f) => { assert false },
+                .None => {}
+            }
+        }
+    }
+}
+
+// Live backward paging (opt-in via BLOOD_LIVE_RELAY): three
+// messages are sent to the relay, the two older wraps are
+// dropped from the local store, and HistoryPage/backfill
+// must fetch, open, and store them again.
+test "live history page backfills older messages" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = nostr.SecretKey.generate()?
+            let owner_copy = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [51u8; 32]
+            let base = 1700000000000i64
+            let s_time = concord.wire.Millis { v: base }
+            let s = hf_session(owner_pub, access.clone(), cid, s_time)?
+            let signer = nostr.KeySigner.new(move owner_copy)
+            let pool = nostr.transport.Pool.new()
+            let sent1: Option<(nostr.Event, nostr.Event)> = try { let (w, r, _e) = s.send_message_rumor(mut pool, [relay.clone()], hf_config(), cid, "one".clone(), concord.wire.Millis { v: base }, signer.clone(), 20000u64)?; .Some((w, r)) } catch {
+                _ => .None,
+            }
+            let sent2: Option<(nostr.Event, nostr.Event)> = try { let (w, r, _e) = s.send_message_rumor(mut pool, [relay.clone()], hf_config(), cid, "two".clone(), concord.wire.Millis { v: base + 1000i64 }, signer.clone(), 20000u64)?; .Some((w, r)) } catch {
+                _ => .None,
+            }
+            let sent3: Option<(nostr.Event, nostr.Event)> = try { let (w, r, _e) = s.send_message_rumor(mut pool, [relay.clone()], hf_config(), cid, "three".clone(), concord.wire.Millis { v: base + 2000i64 }, signer.clone(), 20000u64)?; .Some((w, r)) } catch {
+                _ => .None,
+            }
+            let (wrap1, wrap2, rumor3): (nostr.Event, nostr.Event, nostr.Event) = match (sent1.clone(), sent2.clone(), sent3.clone()) {
+                (.Some((w1, _r1)), .Some((w2, _r2)), .Some((_w3, r3))) => (w1.clone(), w2.clone(), r3.clone()),
+                _ => {
+                    // Placeholder values; the asserts below fail.
+                    (nostr.Event.new(), nostr.Event.new(), nostr.Event.new())
+                }
+            }
+            let sends_ok = sent1.clone().is_some() && sent2.clone().is_some() && sent3.clone().is_some()
+            let now = concord.wire.Millis { v: base + 10000i64 }
+            let cursor = HistoryCursor { at: concord.wire.Millis { v: base + 2000i64 }, id: rumor3.id }
+            // Trim the local store to the newest wrap, like a
+            // synced-then-trimmed tail (best-effort deletes).
+            let scope_opt: Option<concord.store.Scope> = try { .Some(s.chat_scope(cid)?) } catch {
+                _ => .None,
+            }
+            match scope_opt.clone() {
+                .Some(scope) => {
+                    let _d1: bool = try { concord.store.Store.delete(scope.clone(), wrap1.id)?; true } catch {
+                        _ => false,
+                    }
+                    let _d2: bool = try { concord.store.Store.delete(scope.clone(), wrap2.id)?; true } catch {
+                        _ => false,
+                    }
+                }
+                .None => {}
+            }
+            let before_page: Option<(Vec<HistoryMessage>, bool)> = try { .Some(s.history_before(cid, cursor.clone(), 3u64, now)?) } catch {
+                _ => .None,
+            }
+            let backfill3: Option<bool> = try { let (m, _e) = s.backfill_channel_before(mut pool, [relay.clone()], hf_config(), cid, cursor.clone(), 3u64, now, 20000u64)?; .Some(m) } catch {
+                _ => .None,
+            }
+            let after_page: Option<(Vec<HistoryMessage>, bool)> = try { .Some(s.history_before(cid, cursor.clone(), 3u64, now)?) } catch {
+                _ => .None,
+            }
+            let frontier_after3: Option<HistoryFrontier> = s.history_frontier(cid)
+            // A limit-1 probe (need = 2 wraps) fills from the
+            // two older wraps and records the frontier.
+            let backfill1: Option<bool> = try { let (m, _e) = s.backfill_channel_before(mut pool, [relay.clone()], hf_config(), cid, cursor.clone(), 1u64, now, 20000u64)?; .Some(m) } catch {
+                _ => .None,
+            }
+            let frontier_after1: Option<HistoryFrontier> = s.history_frontier(cid)
+            pool.close("test")
+
+            assert sends_ok
+            match before_page.clone() {
+                .Some((msgs, more0)) => {
+                    assert msgs.len() == 0u64
+                    assert !more0
+                }
+                .None => { assert false },
+            }
+            match backfill3 {
+                .Some(m) => assert !m,
+                .None => { assert false },
+            }
+            match after_page.clone() {
+                .Some((msgs, more1)) => {
+                    assert msgs.len() == 2u64
+                    assert msgs[0u64].content == "one"
+                    assert msgs[1u64].content == "two"
+                    assert !more1
+                }
+                .None => { assert false },
+            }
+            match frontier_after3.clone() {
+                .Some(_f) => { assert false },
+                .None => {}
+            }
+            match backfill1 {
+                .Some(m) => assert m,
+                .None => { assert false },
+            }
+            match frontier_after1.clone() {
+                .Some(f) => assert f.covers(cursor.clone()),
+                .None => { assert false },
+            }
+            let _ = owner
+        }
+    }
+}
