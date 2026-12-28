@@ -110,11 +110,12 @@ priv fn fold_scope_wraps(mut s: Session, scope: PlaneScope, now: concord.wire.Mi
         }
         match opened_opt {
             .Some(opened) => {
-                // Cache the freshly opened chat rumor next to
-                // its wrap (Go: foldStored's PutRumors), so
-                // history reads skip the re-open. Best-effort:
-                // the next fold retries the open.
-                if scope.plane == concord.community.PlaneChat && !row.has_rumor {
+                // Cache the freshly opened rumor next to its
+                // wrap (Go: foldStored's PutRumors for chat and
+                // its per-scope opened cache for state planes),
+                // so later reads/folds skip the re-open.
+                // Best-effort: the next fold retries the open.
+                if !row.has_rumor {
                     let _cached: bool = try { concord.store.Store.put_rumors([concord.store.Rumor { scope: store_scope.clone(), id: opened.wrap.id, event: opened.rumor.clone() }])?; true } catch {
                         _ => false,
                     }

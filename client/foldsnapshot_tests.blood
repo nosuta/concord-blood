@@ -144,3 +144,97 @@ test "fold snapshot rejects digest access and version mismatches" {
         }
     }
 }
+
+// The opened-rumor cache carries a fold whose wraps were
+// corrupted in place: the fold must come from cached rumors,
+// because re-opening the corrupted wraps would skip them
+// (Go: TestFoldStoredUsesOpenedCache).
+test "fold stored uses opened rumor cache" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = fs_key(31u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let at = concord.wire.Millis { v: 1700000000000i64 }
+            let writer = new_session(owner_pub, access.clone(), [], [], [], at)?
+            let reader = new_client(default_config())?
+            let _added_reader = reader.add_account(move fs_key(31u8))?
+            let pool = nostr.transport.Pool.new()
+            let genesis: Option<concord.community.Channel> = try { let (ch, _e) = writer.publish_genesis(mut pool, [], fs_config(), "Testville".clone(), at, owner.clone(), 100u64)?; .Some(ch) } catch {
+                _ => .None,
+            }
+            let general_id: [u8; 32] = match genesis.clone() {
+                .Some(ch) => ch.id,
+                .None => [0u8; 32],
+            }
+            let genesis_ok = genesis.clone().is_some()
+            let _persisted_writer: bool = try { persist_session(writer.clone())?; true } catch {
+                _ => false
+            }
+            // The control scope whose wraps will be corrupted.
+            let control_addr: Option<nostr.PubKey> = .None
+            let control_found = false
+            let writer_scopes: Vec<PlaneScope> = try { writer.scopes()? } catch {
+                _ => []
+            }
+            for sc in writer_scopes.clone() {
+                if sc.plane == concord.community.PlaneControl {
+                    control_addr = .Some(sc.address)
+                    control_found = true
+                }
+            }
+            let control_scope = concord.store.Scope { community: cid, address: match control_addr.clone() {
+                .Some(a) => a,
+                .None => nostr.ZeroPK,
+            } }
+            let wraps: Vec<nostr.Event> = try { concord.store.Store.query(control_scope.clone(), concord.store.Query.new())? } catch {
+                _ => []
+            }
+            let wrap_count = wraps.len()
+            for wrap in wraps.clone() {
+                let broken = wrap.clone()
+                broken.content = "not the real rumor".clone()
+                broken.sig = nostr.ZeroSig
+                let _put: bool = try { concord.store.Store.put([concord.store.Event { scope: control_scope.clone(), event: broken.clone() }])?; true } catch {
+                    _ => false
+                }
+            }
+            // Drop the fold snapshot so this exercises the
+            // rumor cache, not snapshot restore.
+            let _dropped: bool = try { concord.store.Store.delete_blob(fold_snapshot_key(owner_pub, cid))?; true } catch {
+                _ => false
+            }
+            // A fresh client over the same store folds from
+            // the cached rumors alone.
+            let restored: bool = try { reader.restore_session(owner_pub, cid, at)? } catch {
+                _ => false
+            }
+            let sess_opt: Option<Session> = reader.session_for(owner_pub, cid)
+            let loaded = false
+            let folded_general = false
+            match sess_opt.clone() {
+                .Some(sess) => {
+                    let sess2 = sess.clone()
+                    let load_ok: bool = try { sess2.load(at)?; true } catch {
+                        _ => false
+                    }
+                    loaded = load_ok
+                    match find_channel_meta(sess2.clone(), general_id) {
+                        .Some(_m) => folded_general = true,
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            pool.close("test")
+            assert genesis_ok
+            assert control_found
+            assert wrap_count != 0u64
+            assert restored
+            assert loaded
+            assert folded_general
+            let _ = writer
+        }
+    }
+}

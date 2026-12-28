@@ -52,7 +52,13 @@ pub struct PlaneScope {
 /// A live pool subscription bound to its scope (Go: Run's
 /// per-scope subscription).
 pub struct RunSubscription {
+    /// The group's first scope (kept for callers that only
+    /// need a representative).
     pub scope: PlaneScope,
+    /// Every scope sharing this subscription: scopes merge
+    /// by wrap kinds (state vs chat) into at most two REQs,
+    /// demuxed back by wrap author (Go: liveGroup).
+    pub scopes: Vec<PlaneScope>,
     pub serial: i64,
 }
 
@@ -304,27 +310,102 @@ priv fn wrap_filter(address: nostr.PubKey, since: nostr.Timestamp) -> nostr.Filt
     f
 }
 
+/// The live-only floor for a subscription's start point:
+/// session start minus the backfill slack, or 0 when the
+/// session just started (Go: liveOnlySince).
+priv fn live_only_since(live_since: concord.wire.Millis) -> i64 {
+    let cutoff = live_since.v - BackfillSlackMs
+    if cutoff > 0i64 {
+        cutoff / 1000i64
+    } else {
+        0i64
+    }
+}
+
+/// The since bound a live subscription for one scope
+/// resumes from (Go: liveSinceForScope): Control and
+/// Guestbook resume just below the persisted sync cursor
+/// (minus the sync overlap) so a reopen catches up without
+/// a full backfill; every other plane stays live-only,
+/// since its history comes from the store.
+priv fn live_since_for_scope(s: Session, scope: PlaneScope) -> i64 needs { concord.store.Store } {
+    if scope.plane == concord.community.PlaneControl || scope.plane == concord.community.PlaneGuestbook {
+        let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
+        let cursor: Option<nostr.Timestamp> = try { .Some(concord.store.Store.cursor(store_scope)?) } catch {
+            _ => .None,
+        }
+        match cursor {
+            .Some(c) => {
+                if c.secs > 0i64 {
+                    if c.secs > DefaultSyncOverlapSecs {
+                        return c.secs - DefaultSyncOverlapSecs
+                    }
+                    return 0i64
+                }
+            }
+            .None => {}
+        }
+    }
+    live_only_since(s.live_since)
+}
+
 /// Subscribes every plane scope on the given relays and
 /// records the pool serials (Go: Run's subscription setup).
-/// Each scope resumes from its stored sync cursor. Returns
-/// the serials in scope order.
+/// Scopes coalesce into at most two subscriptions — state
+/// planes and chat (chat also carries ephemeral wraps) —
+/// each with the union of its scope addresses and the
+/// earliest since bound in the group, so merging cannot
+/// introduce a gap. Returns the serials in group order
+/// (state, then chat).
 pub fn Session.run_subscribe(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig) -> Vec<i64> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let scopes = s.scopes()?
-    let serials: Vec<i64> = []
+    let state_scopes: Vec<PlaneScope> = []
+    let chat_scopes: Vec<PlaneScope> = []
     for scope in scopes.clone() {
-        let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
-        let since: nostr.Timestamp = try { concord.store.Store.cursor(store_scope)? } catch {
-            _ => nostr.Timestamp { secs: 0i64 }
-        }
-        let filter = wrap_filter(scope.address, since)
         if scope.plane == concord.community.PlaneChat {
-            // Chat also carries ephemeral wraps (presence,
-            // typing, directives; Go: liveGroups' kinds).
-            filter.kinds = .Some([nostr.KindGiftWrap, concord.giftwrap.KindEphemeralWrap])
+            chat_scopes.push(scope.clone())
+        } else {
+            state_scopes.push(scope.clone())
         }
-        let serial = pool.subscribe(relays.clone(), filter, "concord".clone(), config.clone())
-        serials.push(serial)
-        s.subscriptions.push(RunSubscription { scope: scope.clone(), serial: serial })
+    }
+    let serials: Vec<i64> = []
+    let groups: Vec<Vec<PlaneScope>> = [state_scopes.clone(), chat_scopes.clone()]
+    let group_kinds: Vec<Vec<nostr.Kind>> = [
+        [nostr.KindGiftWrap],
+        [nostr.KindGiftWrap, concord.giftwrap.KindEphemeralWrap],
+    ]
+    let gi = 0u64
+    while gi < groups.len() {
+        let group = groups[gi].clone()
+        if group.len() != 0u64 {
+            let authors: Vec<nostr.PubKey> = []
+            let since = -1i64
+            for scope in group.clone() {
+                let dup = false
+                for prior in authors.clone() {
+                    if prior == scope.address {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    authors.push(scope.address)
+                }
+                let bound = live_since_for_scope(s.clone(), scope.clone())
+                if since < 0i64 || bound < since {
+                    since = bound
+                }
+            }
+            let filter = nostr.Filter.new()
+            filter.kinds = .Some(group_kinds[gi].clone())
+            filter.authors = .Some(authors.clone())
+            if since > 0i64 {
+                filter.since = nostr.Timestamp { secs: since }
+            }
+            let serial = pool.subscribe(relays.clone(), filter, "concord".clone(), config.clone())
+            serials.push(serial)
+            s.subscriptions.push(RunSubscription { scope: group[0u64].clone(), scopes: group.clone(), serial: serial })
+        }
+        gi += 1u64
     }
     serials
 }
@@ -370,16 +451,15 @@ priv fn persist_opened(s: Session, scope: PlaneScope, opened: concord.stream.Ope
     if !stored {
         return false
     }
-    if scope.plane == concord.community.PlaneChat {
-        let rumored: bool = try {
-            concord.store.Store.put_rumors([concord.store.Rumor { scope: store_scope, id: opened.wrap.id, event: opened.rumor.clone() }])?
-            true
-        } catch {
-            _ => false,
-        }
-        return rumored
+    // Cache the opened rumor for every plane (state-plane
+    // folds read it back instead of re-opening wraps).
+    let rumored: bool = try {
+        concord.store.Store.put_rumors([concord.store.Rumor { scope: store_scope, id: opened.wrap.id, event: opened.rumor.clone() }])?
+        true
+    } catch {
+        _ => false,
     }
-    true
+    rumored
 }
 
 /// One pump pass over every live subscription: polls the
@@ -411,46 +491,56 @@ pub fn Session.run_poll(mut s: Session, mut c: Client, mut pool: nostr.transport
                         .Some(sid) => sid,
                         .None => continue,
                     }
-                    let target_scope: Option<PlaneScope> = .None
-                    for candidate in s.subscriptions.clone() {
-                        if candidate.serial == target_serial {
-                            target_scope = .Some(candidate.scope.clone())
-                        }
-                    }
-                    let scope = match target_scope.clone() {
-                        .Some(sc) => sc,
-                        .None => continue,
-                    }
-                    match try_open_scope(scope.clone(), event.clone(), counters) {
-                        .Some(opened) => {
-                            if scope.plane == PlaneBaseRekey {
-                                let routed = live_base_rekey(mut s, mut c, mut pool, relays.clone(), config.clone(), opened.clone(), author_key.clone(), now, timeout_ms)
-                                for ev in routed.clone() {
-                                    emitted.push(ev.clone())
-                                }
-                            } else if scope.plane == PlaneChannelRekey {
-                                let routed = live_channel_rekey(mut s, mut pool, relays.clone(), config.clone(), scope.channel_id, author_key.clone(), now, timeout_ms)
-                                for ev in routed.clone() {
-                                    emitted.push(ev.clone())
-                                }
-                            } else if scope.plane == PlaneAccess {
-                                let routed = s.apply_access_delivery_opened(scope.channel_id, opened.clone(), author_key.clone())
-                                for ev in routed.clone() {
-                                    emitted.push(ev.clone())
-                                }
-                            } else {
-                                if !persist_opened(s.clone(), scope.clone(), opened.clone()) {
-                                    emitted.push(error_event(s.community_id, "store".clone(), "persist opened wrap failed".clone()))
-                                }
-                                let folded: Vec<ClientEvent> = try { s.apply_opened(scope.plane, scope.channel_id, opened.clone(), now)? } catch {
-                                    _ => [error_event(s.community_id, "apply".clone(), "apply opened failed".clone())]
-                                }
-                                for ev in folded.clone() {
-                                    emitted.push(ev.clone())
+                    let candidates: Vec<PlaneScope> = []
+                    for candidate_sub in s.subscriptions.clone() {
+                        if candidate_sub.serial == target_serial {
+                            for cand in candidate_sub.scopes.clone() {
+                                if cand.address == event.pubkey {
+                                    candidates.push(cand.clone())
                                 }
                             }
                         }
-                        .None => {}
+                    }
+                    if candidates.len() == 0u64 {
+                        continue
+                    }
+                    let routed = false
+                    for scope in candidates.clone() {
+                        if routed {
+                            break
+                        }
+                        match try_open_scope(scope.clone(), event.clone(), counters) {
+                            .Some(opened) => {
+                                routed = true
+                                if scope.plane == PlaneBaseRekey {
+                                    let routed_evs = live_base_rekey(mut s, mut c, mut pool, relays.clone(), config.clone(), opened.clone(), author_key.clone(), now, timeout_ms)
+                                    for ev in routed_evs.clone() {
+                                        emitted.push(ev.clone())
+                                    }
+                                } else if scope.plane == PlaneChannelRekey {
+                                    let routed_evs = live_channel_rekey(mut s, mut pool, relays.clone(), config.clone(), scope.channel_id, author_key.clone(), now, timeout_ms)
+                                    for ev in routed_evs.clone() {
+                                        emitted.push(ev.clone())
+                                    }
+                                } else if scope.plane == PlaneAccess {
+                                    let routed_evs = s.apply_access_delivery_opened(scope.channel_id, opened.clone(), author_key.clone())
+                                    for ev in routed_evs.clone() {
+                                        emitted.push(ev.clone())
+                                    }
+                                } else {
+                                    if !persist_opened(s.clone(), scope.clone(), opened.clone()) {
+                                        emitted.push(error_event(s.community_id, "store".clone(), "persist opened wrap failed".clone()))
+                                    }
+                                    let folded: Vec<ClientEvent> = try { s.apply_opened(scope.plane, scope.channel_id, opened.clone(), now)? } catch {
+                                        _ => [error_event(s.community_id, "apply".clone(), "apply opened failed".clone())]
+                                    }
+                                    for ev in folded.clone() {
+                                        emitted.push(ev.clone())
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
                     }
                 }
                 _ => {}

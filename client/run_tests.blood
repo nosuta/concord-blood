@@ -103,13 +103,104 @@ test "run subscribe poll unsubscribe with no relays" {
             let serials: Vec<i64> = try { s.run_subscribe(mut pool, [], config.clone())? } catch {
                 _ => []
             }
-            assert serials.len() == 9u64
-            assert s.subscriptions.len() == 9u64
+            // Scopes coalesce into state + chat subscriptions.
+            assert serials.len() == 2u64
+            assert s.subscriptions.len() == 2u64
             let emitted = s.run_poll(mut c, mut pool, [], config.clone(), 0u64, concord.wire.Millis { v: 1000000i64 }, owner.clone())
             assert emitted.len() == 0u64
             s.run_unsubscribe(mut pool)
             assert s.subscriptions.len() == 0u64
             pool.close("test")
+        }
+    }
+}
+
+test "live groups coalesce scopes into two subscriptions" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = run_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = run_session(owner_pub, access.clone())?
+            let all_scopes = s.scopes()?
+            let c = new_client(default_config())?
+            let config = run_config()
+            let pool = nostr.transport.Pool.new()
+            let serials: Vec<i64> = try { s.run_subscribe(mut pool, [], config.clone())? } catch {
+                _ => []
+            }
+            pool.close("test")
+            assert serials.len() == 2u64
+            assert s.subscriptions.len() == 2u64
+            // Every scope lands in exactly one group; the chat
+            // group carries only chat scopes, the state group
+            // carries everything else.
+            let grouped = 0u64
+            let chat_group_scopes = 0u64
+            let state_group_scopes = 0u64
+            for sub in s.subscriptions.clone() {
+                grouped += sub.scopes.len()
+                for sc in sub.scopes.clone() {
+                    if sc.plane == concord.community.PlaneChat {
+                        chat_group_scopes += 1u64
+                    } else {
+                        state_group_scopes += 1u64
+                    }
+                }
+            }
+            assert grouped == all_scopes.len()
+            assert chat_group_scopes == 2u64
+            assert state_group_scopes == all_scopes.len() - 2u64
+            let _ = c
+        }
+    }
+}
+
+test "live since for scope resumes state planes from cursor" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_pub = run_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let live_since = concord.wire.Millis { v: 1700000060000i64 }
+            let s = new_session(owner_pub, access.clone(), [], [], [], live_since)?
+            s.add_channel(concord.community.Channel { id: [8u8; 32], private: false, key: .None, epoch: 0u64 })?
+            let want_live_only = (1700000060000i64 - BackfillSlackMs) / 1000i64
+            let control_found = false
+            let guest_found = false
+            let chat_found = false
+            for sc in s.scopes()?.clone() {
+                if sc.plane == concord.community.PlaneControl {
+                    control_found = true
+                    assert live_since_for_scope(s.clone(), sc.clone()) == want_live_only
+                } else if sc.plane == concord.community.PlaneGuestbook {
+                    guest_found = true
+                    assert live_since_for_scope(s.clone(), sc.clone()) == want_live_only
+                } else if sc.plane == concord.community.PlaneChat {
+                    chat_found = true
+                    assert live_since_for_scope(s.clone(), sc.clone()) == want_live_only
+                }
+            }
+            assert control_found
+            assert guest_found
+            assert chat_found
+            // With a completed sync cursor, state planes resume
+            // just below it (minus overlap); chat stays
+            // live-only regardless of its cursor.
+            let cursor_secs = 1800000000i64
+            for sc in s.scopes()?.clone() {
+                if sc.plane == concord.community.PlaneControl || sc.plane == concord.community.PlaneGuestbook || sc.plane == concord.community.PlaneChat {
+                    let store_scope = concord.store.Scope { community: s.community_id, address: sc.address }
+                    let _set: bool = try { concord.store.Store.set_cursor(store_scope.clone(), nostr.Timestamp { secs: cursor_secs })?; true } catch {
+                        _ => false
+                    }
+                    let got = live_since_for_scope(s.clone(), sc.clone())
+                    if sc.plane == concord.community.PlaneChat {
+                        assert got == want_live_only
+                    } else {
+                        assert got == cursor_secs - DefaultSyncOverlapSecs
+                    }
+                }
+            }
         }
     }
 }
