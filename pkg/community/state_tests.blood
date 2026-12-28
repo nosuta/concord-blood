@@ -1,0 +1,158 @@
+// Ported from ../concord-go/pkg/community/state_test.go and the
+// State-driven tests in roster_ops_test.go
+// (TestRoleAndGrantOutrank, TestAuditLog). The edition builder
+// helpers live in fold_tests.blood (same package).
+namespace concord.community
+
+priv fn state_role(id: [u8; 32], name: str, position: u32, perms: u64, scope_server: bool) -> Role {
+    Role {
+        role_id: id,
+        name: name.clone(),
+        position: position,
+        permissions: perms,
+        scope_server: scope_server,
+        scope_chan: [0u8; 32],
+        color: 0u32,
+        rank_key: "".clone(),
+        display: false,
+        mentionable: false,
+        deleted: false,
+    }
+}
+
+priv fn head_hash(s: State, eid: [u8; 32]) -> [u8; 32] {
+    match s.fold.head(eid) {
+        .Some((_edition, hash)) => hash,
+        .None => [0u8; 32],
+    }
+}
+
+test "state convergence" {
+    // Walks a full genesis: metadata, a channel, a role, a grant, a ban.
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 0i64 })?
+
+        // Genesis metadata edition (vsk 0, eid = community_id).
+        let (meta_edition, _mh) = build_edition(fold_key(1u8), VskMetadata, access.identity.id, 1u64, .None, .None, "{\"name\":\"Vector\",\"relays\":[\"wss://r.example\"]}")?
+        st.apply_edition(meta_edition.rumor.clone())?
+        match st.meta.clone() {
+            .Some(m) => assert m.name == "Vector",
+            .None => { assert false },
+        }
+
+        // A public channel definition (vsk 2, eid = channel_id).
+        let ch_id = fold_id(0x5cu8)
+        let (ch_ed, _chh) = build_edition(fold_key(1u8), VskChannel, ch_id, 1u64, .None, .None, "{\"name\":\"general\",\"private\":false}")?
+        st.apply_edition(ch_ed.rumor.clone())?
+        let ch_found = false
+        for ch in st.channels.clone() {
+            if ch.channel_id == ch_id {
+                ch_found = !ch.private && ch.name == "general"
+            }
+        }
+        assert ch_found
+
+        // A mod grant through State; then the mod bans someone (vsk 4).
+        let mod_role = fold_id(0xa1u8)
+        let mod_key = fold_key(6u8)
+        let mod_pub = mod_key.public_key()
+        let (role_ed, _rh) = build_edition(fold_key(1u8), VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermBan))?
+        st.apply_edition(role_ed.rumor.clone())?
+        let grant_eid = grant_locator(access.identity.id, mod_pub)
+        let (grant_ed, _gh) = build_edition(fold_key(1u8), VskGrant, grant_eid, 1u64, .None, .None, grant_json(mod_pub, [mod_role]))?
+        st.apply_edition(grant_ed.rumor.clone())?
+
+        let rogue = fold_key(8u8).public_key()
+        let banned = "[\"${rogue.hex()}\"]"
+        let vac = Vac { grant_eid: grant_eid, version: 1u64, hash: head_hash(st.clone(), grant_eid) }
+        let (ban_ed, _bh) = build_edition(mod_key, VskBanlist, banlist_locator(access.identity.id), 1u64, .None, .Some(vac), banned)?
+        st.apply_edition(ban_ed.rumor.clone())?
+        assert st.bans.banned(rogue)
+    }
+}
+
+test "role and grant outrank" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 0i64 })?
+        let community_id = access.identity.id
+
+        let mod_role = fold_id(0xd1u8)
+        let owner_role = role_rumor(owner, state_role(mod_role, "mods", 5u32, PermManageRoles, true), 1u64, .None, .None, nostr.Timestamp { secs: 1i64 })?
+        st.apply_edition(owner_role)?
+        let member = fold_key(2u8)
+        let member_pub = member.public_key()
+        let grant_eid = grant_locator(community_id, member_pub)
+        let owner_grant = grant_rumor(owner, community_id, Grant { member: member_pub, role_ids: [mod_role], control_wrap: [] }, 1u64, .None, .None, nostr.Timestamp { secs: 2i64 })?
+        st.apply_edition(owner_grant)?
+        let vac = Vac { grant_eid: grant_eid, version: 1u64, hash: head_hash(st.clone(), grant_eid) }
+
+        // A peer-or-above role claim is refused; a strictly lower one
+        // is allowed.
+        let positions: Vec<u32> = [4u32, 5u32]
+        for position in positions.clone() {
+            let edition = role_rumor(member_pub, state_role(fold_id(position.to_u8()), "peer", position, PermKick, true), 1u64, .None, .Some(vac.clone()), nostr.Timestamp { secs: 3i64 })?
+            let rejected: bool = try { st.apply_edition(edition)?; false } catch { Error.Unauthorized => true, _ => ? }
+            assert rejected
+        }
+        let lower = fold_id(0xd2u8)
+        let lower_edition = role_rumor(member_pub, state_role(lower, "lower", 6u32, PermKick, true), 1u64, .None, .Some(vac.clone()), nostr.Timestamp { secs: 4i64 })?
+        st.apply_edition(lower_edition)?
+
+        // Granting a role at the actor's own position is refused.
+        let peer = fold_key(3u8)
+        let peer_pub = peer.public_key()
+        let bad_grant = grant_rumor(member_pub, community_id, Grant { member: peer_pub, role_ids: [mod_role], control_wrap: [] }, 1u64, .None, .Some(vac.clone()), nostr.Timestamp { secs: 5i64 })?
+        let rejected_grant: bool = try { st.apply_edition(bad_grant)?; false } catch { Error.Unauthorized => true, _ => ? }
+        assert rejected_grant
+
+        // Granting a strictly lower role is allowed.
+        let ok_grant = grant_rumor(member_pub, community_id, Grant { member: peer_pub, role_ids: [lower], control_wrap: [] }, 1u64, .None, .Some(vac.clone()), nostr.Timestamp { secs: 6i64 })?
+        st.apply_edition(ok_grant)?
+
+        // A peer cannot revoke a peer: owner grants peer the mod
+        // role, then the member tries to strip it.
+        let peer_grant_id = grant_locator(community_id, peer_pub)
+        let lower_grant_hash = head_hash(st.clone(), peer_grant_id)
+        let peer_mod_grant = grant_rumor(owner, community_id, Grant { member: peer_pub, role_ids: [mod_role], control_wrap: [] }, 2u64, .Some(lower_grant_hash), .None, nostr.Timestamp { secs: 7i64 })?
+        st.apply_edition(peer_mod_grant)?
+        let peer_hash = head_hash(st.clone(), peer_grant_id)
+        let revoke = grant_rumor(member_pub, community_id, Grant { member: peer_pub, role_ids: [], control_wrap: [] }, 3u64, .Some(peer_hash), .Some(vac.clone()), nostr.Timestamp { secs: 8i64 })?
+        let rejected_revoke: bool = try { st.apply_edition(revoke)?; false } catch { Error.Unauthorized => true, _ => ? }
+        assert rejected_revoke
+    }
+}
+
+test "audit log" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 0i64 })?
+
+        let role_id = fold_id(0xc1u8)
+        let role = role_rumor(owner, state_role(role_id, "mods", 5u32, PermManageRoles, false), 1u64, .None, .None, nostr.Timestamp { secs: 10i64 })?
+        st.apply_edition(role)?
+        let role_hash = head_hash(st.clone(), role_id)
+        let rename = role_rumor(owner, state_role(role_id, "moderators", 5u32, PermManageRoles, false), 2u64, .Some(role_hash), .None, nostr.Timestamp { secs: 20i64 })?
+        st.apply_edition(rename)?
+        let ch_id = fold_id(0x5cu8)
+        let channel = channel_rumor(owner, ch_id, 1u64, .None, ChannelDefinition.new("general"), .None, nostr.Timestamp { secs: 30i64 })?
+        st.apply_edition(channel)?
+
+        let history = st.fold.history(role_id)
+        assert history.len() == 2u64
+        assert history[0u64].version == 1u64
+        assert history[1u64].version == 2u64
+        let log = st.audit_log()
+        assert log.len() == 3u64
+        assert log[0u64].created_at.secs == 10i64
+        assert log[1u64].created_at.secs == 20i64
+        assert log[2u64].created_at.secs == 30i64
+        assert log[2u64].vsk == VskChannel
+        assert log[0u64].vsk == VskRole
+        assert log[0u64].actor == owner
+    }
+}

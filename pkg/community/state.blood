@@ -1,0 +1,196 @@
+// Community State. Ported from
+// ../concord-go/pkg/community/state.go (the State aggregate and
+// its absorb projection, minus the projections whose codecs land
+// in follow-up slices).
+//
+// State aggregates the Control Plane fold with the Roster: the
+// single object a client syncs toward convergence (CORD-02 §5,
+// CORD-04 §1). Projected so far: Roster (Role/Grant), Banlist,
+// Metadata, plain Channel definitions, and the invite-link
+// Registry mirror. Deferred with their slices: the Guestbook
+// fold, sealed-channel projection/opening, ACLs, Categories,
+// Syncs, and Writers ledgers (v2entities/writers/sealed codecs,
+// guestbook fold). Editions of those kinds are still accepted
+// into the Fold chain and audit log; they just do not project yet.
+namespace concord.community
+
+/// One creator's folded Invite-link Registry, keyed by its
+/// edition coordinate (Go: the State.Registry map value).
+@derive(Eq)
+pub struct RegistryEntry {
+    pub eid: [u8; 32],
+    pub registry: InviteRegistry,
+}
+
+/// The converged Community state (Go: State, minus the deferred
+/// projections listed in the file header).
+pub struct State {
+    pub access: Access,
+    pub roster: Roster,
+    pub fold: Fold,
+    pub bans: Banlist,
+    pub meta: Option<Metadata>,
+    pub channels: Vec<ChannelMetadata>,
+    pub registry: Vec<RegistryEntry>,
+}
+
+/// Builds a converged state from access material (Go: NewState).
+/// `now` feeds the guestbook fold once it lands; accepted here for
+/// signature parity.
+pub fn new_state(a: Access, now: concord.wire.Millis) -> State needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    a.validate()?
+    State {
+        access: a.clone(),
+        roster: new_roster(a.identity.id, a.identity.owner),
+        fold: new_fold(),
+        bans: Banlist { members: [] },
+        meta: .None,
+        channels: [],
+        registry: [],
+    }
+}
+
+/// Verifies and folds one candidate edition, updating the roster,
+/// banlist, metadata, and channel definitions it carries
+/// (Go: State.ApplyEdition).
+pub fn State.apply_edition(mut s: State, rumor: nostr.Event) -> () needs { nostr.Shim } fails { Error } {
+    let (e, hash) = verify_edition(rumor)?
+    let fold = s.fold.clone()
+    fold.accept(e.clone(), hash, s.roster.clone())?
+    s.fold = fold
+    s.absorb(e)?
+}
+
+/// Folds a head from a compacted Control Plane (CORD-06 §3): the
+/// actor is authorized against the current roster rather than the
+/// trimmed vac citation (Go: State.ApplyEditionCompacted).
+pub fn State.apply_edition_compacted(mut s: State, rumor: nostr.Event) -> () needs { nostr.Shim } fails { Error } {
+    let (e, hash) = verify_edition(rumor)?
+    let fold = s.fold.clone()
+    fold.accept_compacted(e.clone(), hash, s.roster.clone())?
+    s.fold = fold
+    s.absorb(e)?
+}
+
+/// Whether a channel edition's content is in sealed form
+/// (private with a non-empty seal): the sealed projection lands
+/// with the channel_sealed slice; until then absorb keeps the
+/// last readable plain fields (i.e. does not project the seal).
+priv fn is_sealed_channel_content(content: Vec<u8>) -> bool {
+    let text = content_str(content)
+    let .Some(fields) = scan_object(text) else { return false }
+    let is_private = match field_raw(fields.clone(), "private") {
+        .Some(raw) => raw == "true",
+        .None => false,
+    }
+    if !is_private { return false }
+    match field_raw(fields, "sealed") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => s.len() != 0u64,
+                .None => false,
+            }
+        }
+        .None => false,
+    }
+}
+
+/// Projects an accepted edition into the derived views
+/// (Go: State.absorb, minus the deferred projections).
+priv fn State.absorb(mut s: State, e: Edition) -> () fails { Error } {
+    match e.vsk {
+        VskRole => {
+            let roster = s.roster.clone()
+            roster.apply(e.clone())?
+            s.roster = roster
+        }
+        VskGrant => {
+            let roster = s.roster.clone()
+            roster.apply(e.clone())?
+            s.roster = roster
+        }
+        VskBanlist => {
+            s.bans = decode_banlist(content_str(e.content.clone()))?
+        }
+        VskMetadata => {
+            s.meta = .Some(decode_metadata(content_str(e.content.clone()))?)
+        }
+        VskChannel => {
+            if !is_sealed_channel_content(e.content.clone()) {
+                let ch = decode_channel_metadata(content_str(e.content.clone()))?
+                let ch = ch.with_id(e.eid)
+                let existing: Option<u64> = .None
+                let i = 0u64
+                while i < s.channels.len() {
+                    if s.channels[i].channel_id == e.eid { existing = .Some(i) }
+                    i += 1u64
+                }
+                match existing {
+                    .Some(idx) => s.channels[idx] = ch,
+                    .None => s.channels.push(ch),
+                }
+            }
+            // Sealed form: the sealed projection (keeping the last
+            // readable fields) lands with the channel_sealed slice.
+        }
+        VskInviteRegistry => {
+            let reg = decode_invite_registry(content_str(e.content.clone()))?
+            let existing: Option<u64> = .None
+            let i = 0u64
+            while i < s.registry.len() {
+                if s.registry[i].eid == e.eid { existing = .Some(i) }
+                i += 1u64
+            }
+            match existing {
+                .Some(idx) => s.registry[idx] = RegistryEntry { eid: e.eid, registry: reg },
+                .None => s.registry.push(RegistryEntry { eid: e.eid, registry: reg }),
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ChannelMetadata.with_id(m: ChannelMetadata, eid: [u8; 32]) -> ChannelMetadata {
+    let out = m.clone()
+    out.channel_id = eid
+    out
+}
+
+/// The folded channel definitions that are not deleted, ordered
+/// by channel_id (CORD-03 §2) (Go: State.ActiveChannels).
+pub fn State.active_channels(s: State) -> Vec<ChannelMetadata> {
+    let out: Vec<ChannelMetadata> = []
+    for ch in s.channels.clone() {
+        if !ch.deleted { out.push(ch.clone()) }
+    }
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && id_less(key.channel_id, out[j - 1u64].channel_id) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// Whether a live invite link exists (CORD-05 §5)
+/// (Go: State.IsPublic).
+pub fn State.is_public(s: State) -> bool {
+    s.fold.is_public(s.roster.clone())
+}
+
+/// The aggregate active invite-link set (CORD-05 §5)
+/// (Go: State.ActiveInviteLinks).
+pub fn State.active_invite_links(s: State) -> Vec<nostr.PubKey> {
+    s.fold.active_invite_links(s.roster.clone())
+}
+
+/// Exposes the accepted Control Plane chain as the audit log
+/// (CORD-04 §1) (Go: State.AuditLog).
+pub fn State.audit_log(s: State) -> Vec<AuditEntry> {
+    s.fold.audit_log()
+}
