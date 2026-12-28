@@ -1,10 +1,903 @@
-// Client facade. Ported from ../concord-go/client/ in Phase 5
-// (see docs/TODO.md). The only frontend entry point; low-level
-// packages are composed here. Scaffold only (Phase 0).
+// Client facade core. Ported in slices from
+// ../concord-go/pkg/client/ (session.go first).
+//
+// This slice is the Session container plus the Control/Guestbook
+// application paths and read views. Deferred to follow-up slices
+// (documented at their Go sites): the event bus, store
+// persistence and warm-open caches beyond State.snapshot, the
+// Run subscription loops over the relay pool, chat application
+// (messages/threads/reactions/latest/frontiers), presence and
+// typing folds, writer held-post rejudgement, key backfills and
+// warnings, and the Client registry itself. Blood values replace
+// Go's mutex-guarded shared Session: methods take the session by
+// value/move (mut receivers) instead of locking.
 namespace concord.client
 
-pub fn scaffold_marker() -> str { concord.wire.tag_number(1u64) }
+/// Client-core rejections (Go: ErrClosed and the plain validation
+/// errors of the session setters).
+@derive(Eq, Show)
+pub enum Error {
+    Closed,
+    InvalidChannel,
+}
 
-test "scaffold: wire dep resolves through client" {
-    assert scaffold_marker() == "1"
+/// A remembered channel display name (Go: Session.names entries).
+@derive(Eq)
+pub struct ChannelName {
+    pub channel_id: [u8; 32],
+    pub name: str,
+}
+
+/// Buffered edition rumors for one entity, grouped by version
+/// (Go: Session.editions[eid][version]).
+pub struct EditionBuffer {
+    pub eid: [u8; 32],
+    pub versions: Vec<EditionVersionBuffer>,
+}
+
+/// All rival rumors held at one version of an entity.
+pub struct EditionVersionBuffer {
+    pub version: u64,
+    pub rumors: Vec<nostr.Event>,
+}
+
+/// One (account, community) pair: the local account's folded view
+/// of a community plus the keys and streams needed to read and
+/// write its planes (Go: Session, core fields only).
+pub struct Session {
+    pub account: nostr.PubKey,
+    pub access: concord.community.Access,
+    /// Access material in force before the most recent base
+    /// rotation (channel rekeys seal under the prior root).
+    pub prior_access: Option<concord.community.Access>,
+    pub community_id: [u8; 32],
+    pub relays: Vec<str>,
+    pub state: concord.community.State,
+    /// Key-bearing channel definitions this session holds.
+    pub channels: Vec<concord.community.Channel>,
+    pub names: Vec<ChannelName>,
+    /// The community's fractional rail-order key from the
+    /// account's Community List (CORD-02 §8); empty when none is
+    /// stored, with its edit time for last-writer-wins.
+    pub order: str,
+    pub order_at: i64,
+    /// Control editions buffered by (eid, version) until their
+    /// predecessor lands (applyEditionLocked's drain).
+    pub editions: Vec<EditionBuffer>,
+    /// Guestbook rumor ids whose membership notification already
+    /// fired (Go: Session.seen).
+    pub seen_ids: Vec<nostr.ID>,
+    /// Wrap ids already opened and folded (Go: Session.folded).
+    pub folded_ids: Vec<nostr.ID>,
+    pub closed: bool,
+    /// Set once an owner-signed dissolution tombstone is seen
+    /// (CORD-02 §9).
+    pub dissolved: bool,
+    /// Wall clock when the session was created (Go: liveSince);
+    /// chat history/live separation rides the chat slice.
+    pub live_since: concord.wire.Millis,
+    /// The current epoch's rotation time when known (Go: epochAt).
+    pub epoch_at: concord.wire.Millis,
+}
+
+/// Creates a session over fresh folded state (Go: newSession;
+/// Go's client back-reference and clock become the explicit
+/// `now` here).
+pub fn new_session(account: nostr.PubKey, access: concord.community.Access, relays: Vec<str>, channels: Vec<concord.community.Channel>, names: Vec<ChannelName>, now: concord.wire.Millis) -> Session needs { nostr.Shim } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let state = concord.community.new_state(access.clone(), now)?
+    Session {
+        account: account,
+        access: access.clone(),
+        prior_access: .None,
+        community_id: access.identity.id,
+        relays: relays.clone(),
+        state: state,
+        channels: channels.clone(),
+        names: names.clone(),
+        order: "".clone(),
+        order_at: 0i64,
+        editions: [],
+        seen_ids: [],
+        folded_ids: [],
+        closed: false,
+        dissolved: false,
+        live_since: now,
+        epoch_at: concord.wire.Millis { v: 0i64 },
+    }
+}
+
+/// The community's id (Go: Session.CommunityID).
+pub fn Session.community_id(s: Session) -> [u8; 32] {
+    s.community_id
+}
+
+/// The local account whose key signs this session's writes
+/// (Go: Session.Account).
+pub fn Session.account(s: Session) -> nostr.PubKey {
+    s.account
+}
+
+/// The session's access material, including any held secrets
+/// (Go: Session.Access).
+pub fn Session.access(s: Session) -> concord.community.Access {
+    s.access.clone()
+}
+
+/// The community's relay set (Go: Session.Relays).
+pub fn Session.relays(s: Session) -> Vec<str> {
+    s.relays.clone()
+}
+
+/// The community's fractional rail-order key, or "" when none is
+/// stored (Go: Session.Order).
+pub fn Session.order(s: Session) -> str {
+    s.order.clone()
+}
+
+/// The millisecond timestamp at which Order was chosen (Go:
+/// Session.OrderAt).
+pub fn Session.order_at(s: Session) -> i64 {
+    s.order_at
+}
+
+/// Stores the rail-order key and its edit time (Go:
+/// Session.setOrder; callers persist it).
+pub fn Session.set_order(mut s: Session, order: str, at: i64) -> () {
+    s.order = order.clone()
+    s.order_at = at
+}
+
+/// The Complete Memberlist, sorted by npub hex
+/// (Go: Session.Members).
+pub fn Session.members(s: Session) -> Vec<nostr.PubKey> {
+    s.state.guest.memberlist()
+}
+
+/// One section of the member list (Go: MemberGroup).
+@derive(Eq)
+pub struct MemberGroup {
+    pub id: str,
+    pub count: u64,
+}
+
+priv struct GroupedEntry {
+    pk: nostr.PubKey,
+    group: str,
+    pos: u32,
+    role_hex: str,
+}
+
+/// The Complete Memberlist in the member panel's section order,
+/// each member's section id, and the sections in display order
+/// with their counts. Computed fresh (Go caches it until the
+/// folded state changes). Returns (members, (member, group) pairs,
+/// counts) (Go: Session.MembersGrouped).
+pub fn Session.members_grouped(s: Session) -> (Vec<nostr.PubKey>, Vec<(nostr.PubKey, str)>, Vec<MemberGroup>) {
+    let owner = s.access.identity.owner
+    let base = s.state.guest.memberlist()
+    // A Grant can exist without a Guestbook entry; those members
+    // belong in the panel too, minus the banned.
+    for pk in s.state.roster.granted_members() {
+        if pk == owner {
+            continue
+        }
+        let seen_already = false
+        for existing in base.clone() {
+            if existing == pk { seen_already = true }
+        }
+        if seen_already || s.state.bans.banned(pk) {
+            continue
+        }
+        base.push(pk)
+    }
+    let entries: Vec<GroupedEntry> = []
+    for pk in base.clone() {
+        let group = "".clone()
+        let role_hex = "".clone()
+        let pos: u32 = std.u32.MAX
+        if pk == owner {
+            group = "owner".clone()
+            pos = 0u32
+        } else {
+            // MemberRoles is ordered by position then role id, so
+            // the first server-scope role is the most senior one.
+            for role in s.state.roster.member_roles(pk) {
+                if !role.scope_server {
+                    continue
+                }
+                group = hex_of_id(role.role_id)
+                role_hex = group.clone()
+                pos = role.position
+                break
+            }
+        }
+        entries.push(GroupedEntry { pk: pk, group: group, pos: pos, role_hex: role_hex })
+    }
+    sort_grouped_entries(entries.clone())
+    let sorted = sort_grouped_entries(entries)
+    let members: Vec<nostr.PubKey> = []
+    let groups: Vec<(nostr.PubKey, str)> = []
+    let counts: Vec<MemberGroup> = []
+    for entry in sorted.clone() {
+        members.push(entry.pk)
+        groups.push((entry.pk, entry.group.clone()))
+        if counts.len() != 0u64 && counts[counts.len() - 1u64].id == entry.group {
+            counts[counts.len() - 1u64].count += 1u64
+        } else {
+            counts.push(MemberGroup { id: entry.group.clone(), count: 1u64 })
+        }
+    }
+    (members, groups, counts)
+}
+
+priv fn sort_grouped_entries(items_in: Vec<GroupedEntry>) -> Vec<GroupedEntry> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && grouped_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn grouped_before(a: GroupedEntry, b: GroupedEntry) -> bool {
+    if a.pos != b.pos {
+        return a.pos < b.pos
+    }
+    if a.role_hex != b.role_hex {
+        return a.role_hex.clone() < b.role_hex
+    }
+    a.pk.hex() < b.pk.hex()
+}
+
+priv fn hex_of_id(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn id_bytes_less(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// One npub's coalesced Guestbook state (Go: Session.MemberState).
+pub fn Session.member_state(s: Session, pk: nostr.PubKey) -> Option<concord.community.MemberState> {
+    s.state.guest.state(pk)
+}
+
+/// The folded community metadata, if any (Go: Session.Metadata).
+pub fn Session.metadata(s: Session) -> Option<concord.community.Metadata> {
+    s.state.meta.clone()
+}
+
+/// Installs the community metadata hinted by a Community List
+/// entry (CORD-02 §8) when the Control Plane has not been folded
+/// yet, and adopts the hinted relays. Persistence of the name
+/// hint rides the store slice (Go: Session.SeedMetadata).
+pub fn Session.seed_metadata(mut s: Session, name: str, relays: Vec<str>) -> () {
+    if name.len() == 0u64 && relays.len() == 0u64 {
+        return ()
+    }
+    match s.state.meta.clone() {
+        .Some(m) => {
+            if name.len() != 0u64 && m.name.len() == 0u64 {
+                let seeded = m.clone()
+                seeded.name = name.clone()
+                seeded.relays = metadata_relays(relays.clone())
+                s.state.meta = .Some(seeded)
+            }
+        }
+        .None => {
+            if name.len() != 0u64 {
+                s.state.meta = .Some(concord.community.Metadata {
+                    name: name.clone(),
+                    description: "".clone(),
+                    relays: metadata_relays(relays.clone()),
+                    icon: .None,
+                    banner: .None,
+                    message_expiration: 0u64,
+                    custom: Map.new(),
+                })
+            }
+        }
+    }
+    s.adopt_relays(relays.clone())
+}
+
+priv fn trim_space_str(s: str) -> str {
+    let b: [u8] = s
+    let start = 0u64
+    while start < b.len() && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
+        start += 1u64
+    }
+    let end = b.len()
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// The metadata relay contribution: trimmed, valid relay URLs
+/// only, normalized, capped (Go: metadataRelays).
+pub fn metadata_relays(relays: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for relay in relays.clone() {
+        if out.len() >= 20u64 {
+            break
+        }
+        let trimmed = trim_space_str(relay.clone())
+        if trimmed.len() == 0u64 || !nostr.is_valid_relay_url(trimmed.clone()) {
+            continue
+        }
+        out.push(nostr.normalize_url(trimmed.clone()))
+    }
+    out
+}
+
+/// The union of relay sets in first-seen order, trimmed
+/// (Go: mergeRelays).
+pub fn merge_relays(sets: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for set in sets.clone() {
+        for relay in set.clone() {
+            let trimmed = trim_space_str(relay.clone())
+            if trimmed.len() == 0u64 {
+                continue
+            }
+            let dup = false
+            for seen in out.clone() {
+                if seen == trimmed { dup = true }
+            }
+            if !dup {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
+priv fn Session.adopt_relays(mut s: Session, extra: Vec<str>) -> () {
+    let adopted = merge_relays([s.relays.clone(), metadata_relays(extra)])
+    if adopted.len() == s.relays.len() {
+        return ()
+    }
+    s.relays = adopted
+    // Persisting and waking the Run loop ride the store/run slices.
+}
+
+/// The folded channel definitions, minus deleted ones
+/// (Go: Session.ActiveChannels).
+pub fn Session.active_channels(s: Session) -> Vec<concord.community.ChannelMetadata> {
+    s.state.active_channels()
+}
+
+/// The accepted Control Plane chain (Go: Session.AuditLog).
+pub fn Session.audit_log(s: Session) -> Vec<concord.community.AuditEntry> {
+    s.state.audit_log()
+}
+
+/// The folded Role definitions (CORD-04 §2) (Go: Session.Roles).
+pub fn Session.roles(s: Session) -> Vec<concord.community.Role> {
+    s.state.roster.roles()
+}
+
+/// Whether the Community has switched to Roles v2 (CORD-04 §2)
+/// (Go: Session.RolesV2Active).
+pub fn Session.roles_v2_active(s: Session) -> bool {
+    s.state.roster.roles_v2_active()
+}
+
+/// The scope a Channel's overwrites live at: the Channel itself,
+/// or the Category it syncs to (CORD-04 §8)
+/// (Go: Session.ChannelOverwriteScope).
+pub fn Session.channel_overwrite_scope(s: Session, channel_id: [u8; 32]) -> [u8; 32] {
+    for sync in s.state.syncs.clone() {
+        if sync.channel == channel_id {
+            match sync.sync_to.clone() {
+                .Some(to) => return to,
+                .None => {}
+            }
+        }
+    }
+    channel_id
+}
+
+/// The Category a Channel inherits its overwrites from
+/// (Go: Session.ChannelSync).
+pub fn Session.channel_sync(s: Session, channel_id: [u8; 32]) -> Option<[u8; 32]> {
+    for sync in s.state.syncs.clone() {
+        if sync.channel == channel_id {
+            return sync.sync_to.clone()
+        }
+    }
+    .None
+}
+
+/// Every active overwrite in the community, for the role-centric
+/// access editor. Zero/zero cleared entries are omitted
+/// (Go: Session.AllOverwrites).
+pub fn Session.all_overwrites(s: Session) -> Vec<concord.community.Acl> {
+    let out: Vec<concord.community.Acl> = []
+    for acl in s.state.acls.clone() {
+        if acl.allow != 0u64 || acl.deny != 0u64 {
+            out.push(acl.clone())
+        }
+    }
+    sort_acls(out, false, [0u8; 32])
+}
+
+/// The folded overwrites for a scope, ordered by kind then
+/// target (Go: Session.ChannelOverwrites).
+pub fn Session.channel_overwrites(s: Session, scope: [u8; 32]) -> Vec<concord.community.Acl> {
+    let out: Vec<concord.community.Acl> = []
+    for acl in s.state.acls.clone() {
+        if acl.scope == scope && (acl.allow != 0u64 || acl.deny != 0u64) {
+            out.push(acl.clone())
+        }
+    }
+    sort_acls(out, true, scope)
+}
+
+priv fn sort_acls(items_in: Vec<concord.community.Acl>, by_scope: bool, _scope: [u8; 32]) -> Vec<concord.community.Acl> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && acl_before(key.clone(), items[j - 1u64].clone(), by_scope) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn acl_before(a: concord.community.Acl, b: concord.community.Acl, by_scope: bool) -> bool {
+    if by_scope {
+        if a.kind != b.kind {
+            return a.kind.clone() < b.kind
+        }
+        return id_bytes_less(a.target_id, b.target_id)
+    }
+    if a.scope != b.scope {
+        return id_bytes_less(a.scope, b.scope)
+    }
+    if a.kind != b.kind {
+        return a.kind.clone() < b.kind
+    }
+    id_bytes_less(a.target_id, b.target_id)
+}
+
+/// The current epoch's rotation time (unix milliseconds), or 0
+/// when unknown (Go: Session.EpochStartedAt).
+pub fn Session.epoch_started_at(s: Session) -> concord.wire.Millis {
+    s.epoch_at
+}
+
+/// The roles a member currently holds, ordered by position then
+/// role_id (CORD-04 §3/§4) (Go: Session.MemberRoles).
+pub fn Session.member_roles(s: Session, pk: nostr.PubKey) -> Vec<concord.community.Role> {
+    s.state.roster.member_roles(pk)
+}
+
+/// The folded CORD-04 §4 Banlist (Go: Session.Banlist).
+pub fn Session.banlist(s: Session) -> Vec<nostr.PubKey> {
+    s.state.bans.members.clone()
+}
+
+/// Whether a live invite link exists (Go: Session.IsPublic).
+pub fn Session.is_public(s: Session) -> bool {
+    s.state.is_public()
+}
+
+/// The channel keys this session holds, ordered by id
+/// (Go: Session.Channels).
+pub fn Session.channels(s: Session) -> Vec<concord.community.Channel> {
+    sort_channels(s.channels.clone())
+}
+
+priv fn sort_channels(items_in: Vec<concord.community.Channel>) -> Vec<concord.community.Channel> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && hex_of_id(items[j - 1u64].id) > hex_of_id(key.id) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+/// A channel's display name, preferring the folded definition and
+/// falling back to the locally remembered name
+/// (Go: Session.ChannelName).
+pub fn Session.channel_name(s: Session, id: [u8; 32]) -> str {
+    for ch in s.state.channels.clone() {
+        if ch.channel_id == id && ch.name.len() != 0u64 {
+            return ch.name.clone()
+        }
+    }
+    for entry in s.names.clone() {
+        if entry.channel_id == id {
+            return entry.name.clone()
+        }
+    }
+    "".clone()
+}
+
+/// Registers or replaces a known channel (Go: Session.AddChannel,
+/// minus the chat-scope cache invalidation and persistence,
+/// which ride their slices). A private channel must carry its
+/// independent key.
+pub fn Session.add_channel(mut s: Session, ch: concord.community.Channel) -> () fails { Error } {
+    match ch.key.clone() {
+        .Some(_) => {}
+        .None => {
+            if ch.private {
+                fail .InvalidChannel
+            }
+        }
+    }
+    if s.closed {
+        fail .Closed
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < s.channels.len() {
+        if s.channels[i].id == ch.id { existing = .Some(i) }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => s.channels[idx] = ch.clone(),
+        .None => s.channels.push(ch.clone()),
+    }
+    for meta in s.state.channels.clone() {
+        if meta.channel_id == ch.id && meta.name.len() != 0u64 {
+            let name_existing: Option<u64> = .None
+            let k = 0u64
+            while k < s.names.len() {
+                if s.names[k].channel_id == ch.id { name_existing = .Some(k) }
+                k += 1u64
+            }
+            match name_existing {
+                .Some(idx) => s.names[idx].name = meta.name.clone(),
+                .None => s.names.push(ChannelName { channel_id: ch.id, name: meta.name.clone() }),
+            }
+        }
+    }
+}
+
+/// Registers every folded public channel so its scope is
+/// subscribed and written without an explicit grant. Also
+/// reconciles the public/private flag: the Control Plane owns a
+/// channel's definition, so a folded public channel drops any
+/// stale private key (Go: Session.adoptPublicChannels, minus
+/// persistence).
+pub fn Session.adopt_public_channels(mut s: Session) -> () {
+    for meta in s.state.active_channels() {
+        if meta.private {
+            continue
+        }
+        let existing: Option<concord.community.Channel> = .None
+        for ch in s.channels.clone() {
+            if ch.id == meta.channel_id {
+                existing = .Some(ch.clone())
+            }
+        }
+        let public_ch = concord.community.Channel { id: meta.channel_id, private: false, key: .None, epoch: 0u64 }
+        match existing {
+            .Some(ch) => {
+                if ch.private {
+                    let _added: bool = try { s.add_channel(public_ch)?; true } catch {
+                        _ => false,
+                    }
+                    let _ = _added
+                }
+            }
+            .None => {
+                let _added: bool = try { s.add_channel(public_ch)?; true } catch {
+                    _ => false,
+                }
+                let _ = _added
+            }
+        }
+    }
+}
+
+/// Detaches the session (Go: Session.Close, minus the Client
+/// registry removal and Run cancellation, which ride the client
+/// slice).
+pub fn Session.close_session(mut s: Session) -> () {
+    s.closed = true
+}
+
+// ---- Applying opened wraps ----
+
+/// A rumor's protocol time: its ms tag, falling back to
+/// created_at*1000 when the tag is absent or malformed
+/// (Go: rumorMillis).
+pub fn rumor_millis(rumor: nostr.Event) -> concord.wire.Millis {
+    let parsed: Option<concord.wire.Millis> = try { .Some(concord.wire.parse_ms(rumor.clone())?) } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(at) => at,
+        .None => concord.wire.Millis { v: rumor.created_at.secs * 1000i64 },
+    }
+}
+
+priv fn rumor_expired(rumor: nostr.Event, now: concord.wire.Millis) -> bool {
+    let exp: Option<nostr.Timestamp> = try { concord.ephemeral.expiration(rumor.clone())? } catch {
+        _ => .None,
+    }
+    match exp {
+        .Some(ts) => ts.secs <= now.v / 1000i64,
+        .None => false,
+    }
+}
+
+priv fn session_is_folded(s: Session, id: nostr.ID) -> bool {
+    for seen in s.folded_ids.clone() {
+        if seen == id { return true }
+    }
+    false
+}
+
+priv fn session_mark_folded(mut s: Session, id: nostr.ID) -> () {
+    if !session_is_folded(s.clone(), id) {
+        s.folded_ids.push(id)
+    }
+}
+
+/// Routes one opened stream event to its plane and folds it.
+/// Control editions are buffered and applied in version order so
+/// relays that deliver newest-first still converge. Store
+/// persistence, key backfills, and event-bus emission ride their
+/// slices; chat-plane wraps are accepted and marked folded here
+/// (the chat fold lands in its slice) (Go: Session.ApplyOpened).
+pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], opened: concord.stream.Opened, now: concord.wire.Millis) -> () needs { nostr.Shim } fails { Error } {
+    if s.closed {
+        fail .Closed
+    }
+    // Skip wraps already opened and folded into state.
+    if session_is_folded(s.clone(), opened.wrap.id) {
+        return ()
+    }
+    // CORD-08 §3: refuse an already-expired rumor at ingest.
+    if rumor_expired(opened.rumor.clone(), now) {
+        session_mark_folded(mut s, opened.wrap.id)
+        return ()
+    }
+    if plane == concord.community.PlaneControl {
+        // Edition errors are surfaced on the event bus in Go; the
+        // bus rides a later slice, so they are swallowed here.
+        let applied: bool = try { s.apply_edition_buffered(opened.rumor.clone(), true)?; true } catch {
+            _ => false,
+        }
+        let _ = applied
+    } else if plane == concord.community.PlaneGuestbook {
+        s.apply_guestbook_rumor(opened.rumor.clone())
+    } else if plane == concord.community.PlaneChat {
+        // Chat application lands with the chat slice.
+    }
+    session_mark_folded(mut s, opened.wrap.id)
+}
+
+/// Buffers a control edition and drains whatever prefix is now
+/// contiguous (Go: Session.applyEditionLocked, minus the bus,
+/// key warnings/backfills, and held-post rejudgement, which ride
+/// their slices). Returns the first apply failure.
+pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: bool) -> () needs { nostr.Shim } fails { Error, concord.community.Error } {
+    let (e, _hash) = concord.community.verify_edition(rumor.clone())?
+    // Keep every rival at a version: on Roles v2 the head is
+    // settled by authority and rumor id, not by arrival order.
+    let buffer_idx: Option<u64> = .None
+    let i = 0u64
+    while i < s.editions.len() {
+        if s.editions[i].eid == e.eid { buffer_idx = .Some(i) }
+        i += 1u64
+    }
+    let buf_idx: u64 = match buffer_idx {
+        .Some(idx) => idx,
+        .None => {
+            s.editions.push(EditionBuffer { eid: e.eid, versions: [] })
+            s.editions.len() - 1u64
+        }
+    }
+    let version_idx: Option<u64> = .None
+    let vi = 0u64
+    while vi < s.editions[buf_idx].versions.len() {
+        if s.editions[buf_idx].versions[vi].version == e.version {
+            version_idx = .Some(vi)
+        }
+        vi += 1u64
+    }
+    match version_idx {
+        .Some(vidx) => s.editions[buf_idx].versions[vidx].rumors.push(rumor.clone()),
+        .None => s.editions[buf_idx].versions.push(EditionVersionBuffer { version: e.version, rumors: [rumor.clone()] }),
+    }
+
+    let first_err: Option<concord.community.Error> = .None
+    while true {
+        let next_version: u64 = match s.state.fold.head(e.eid) {
+            .Some((head, _h)) => head.version + 1u64,
+            .None => 1u64,
+        }
+        // Re-locate the buffer (indices shift only on drain edits
+        // to this same buffer, which keep its position).
+        let pending: Vec<nostr.Event> = []
+        let pending_idx: Option<u64> = .None
+        let vidx_counter = 0u64
+        while vidx_counter < s.editions[buf_idx].versions.len() {
+            let vb = s.editions[buf_idx].versions[vidx_counter].clone()
+            if vb.version == next_version {
+                pending = vb.rumors.clone()
+                pending_idx = .Some(vidx_counter)
+            }
+            vidx_counter += 1u64
+        }
+        if pending.len() == 0u64 {
+            break
+        }
+        let retained: Vec<nostr.Event> = []
+        for candidate in pending.clone() {
+            let applied_err: Option<concord.community.Error> = try {
+                s.state.apply_edition(candidate.clone())?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            match applied_err {
+                .Some(err) => {
+                    // Retain the edition: its dependency may only
+                    // seed later (GUI-28); deleting it here lost
+                    // out-of-order editions for good.
+                    if first_err is .None {
+                        first_err = .Some(err)
+                    }
+                    retained = [candidate.clone()]
+                    break
+                }
+                .None => {
+                    // A v2 Private Channel carries sealed metadata
+                    // (CORD-03 §2): if this account holds that
+                    // Channel's key, open the seal now.
+                    let verified: Option<concord.community.Edition> = try { let (ce, _h) = concord.community.verify_edition(candidate.clone())?; .Some(ce) } catch {
+                        _ => .None,
+                    }
+                    match verified {
+                        .Some(ce) => {
+                            if ce.vsk == concord.community.VskChannel {
+                                for ch in s.channels.clone() {
+                                    if ch.id == ce.eid {
+                                        match ch.key.clone() {
+                                            .Some(key) => {
+                                                let st = s.state.clone()
+                                                let opened_ok: bool = try { st.open_sealed_channel(ce.eid, key)?; true } catch {
+                                                    _ => false,
+                                                }
+                                                if opened_ok {
+                                                    s.state = st
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        match pending_idx {
+            .Some(pidx) => {
+                if retained.len() != 0u64 {
+                    s.editions[buf_idx].versions[pidx].rumors = retained.clone()
+                    break
+                }
+                let kept: Vec<EditionVersionBuffer> = []
+                let k = 0u64
+                while k < s.editions[buf_idx].versions.len() {
+                    if k != pidx {
+                        kept.push(s.editions[buf_idx].versions[k].clone())
+                    }
+                    k += 1u64
+                }
+                s.editions[buf_idx].versions = kept
+            }
+            .None => break,
+        }
+        // The accepted edition's actor is observably present.
+        match s.state.fold.head(e.eid) {
+            .Some((accepted, _h)) => {
+                let guest = s.state.guest.clone()
+                guest.observe(accepted.rumor.pubkey, rumor_millis(accepted.rumor.clone()))
+                s.state.guest = guest
+            }
+            .None => {}
+        }
+    }
+    // A folded metadata edition may name the community's relays;
+    // adopt them so the session reads and writes where the
+    // community actually lives. Persistence and Run wakeups ride
+    // their slices.
+    match s.state.meta.clone() {
+        .Some(meta) => {
+            s.adopt_relays(meta.relays.clone())
+        }
+        .None => {}
+    }
+    match first_err {
+        .Some(err) => fail err,
+        .None => {}
+    }
+}
+
+/// Folds one Guestbook rumor (Go: Session.applyGuestbookLocked,
+/// minus key-view notes and the membership event bus emission).
+pub fn Session.apply_guestbook_rumor(mut s: Session, rumor: nostr.Event) -> () needs { nostr.Shim } {
+    let guest = s.state.guest.clone()
+    let applied: bool = try { guest.apply(rumor.clone())?; true } catch {
+        _ => false,
+    }
+    if !applied {
+        return ()
+    }
+    s.state.guest = guest
+    // A CORD-06 Guestbook snapshot is published at the new epoch's
+    // guestbook address; its timestamp is the refounding time.
+    // Record it so a timeline can mark the rotation boundary.
+    if rumor.kind == concord.community.KindGuestbookSnapshot {
+        let at_opt: Option<concord.wire.Millis> = try { .Some(concord.wire.parse_ms(rumor.clone())?) } catch {
+            _ => .None,
+        }
+        match at_opt {
+            .Some(at) => s.epoch_at = at,
+            .None => {}
+        }
+    }
+    // A Kick names its target in a `p` tag; every other Guestbook
+    // rumor's subject is its author (CORD-04 §6).
+    let subject: nostr.PubKey = if rumor.kind == concord.community.KindKick {
+        match concord.community.kick_target(rumor.clone()) {
+            .Some(target) => target,
+            .None => rumor.pubkey,
+        }
+    } else {
+        rumor.pubkey
+    }
+    let at = rumor_millis(rumor.clone())
+    let guest = s.state.guest.clone()
+    guest.observe(subject, at)
+    s.state.guest = guest
+    // Dedupe membership notifications by rumor id (bus emission
+    // rides the client slice).
+    let already_seen = false
+    for seen in s.seen_ids.clone() {
+        if seen == rumor.id { already_seen = true }
+    }
+    if already_seen {
+        return ()
+    }
+    s.seen_ids.push(rumor.id)
 }

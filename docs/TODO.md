@@ -231,6 +231,10 @@ are this repo's gate (see AGENTS.md).
       (persisted fold snapshot, opened rumors, latest watermark).
       Server-streaming equivalents become scoped Blood tasks; drop the
       Go `context.Context` parameter threading in favor of task scopes.
+      Session core landed (`client/client.blood`: Session container,
+      Control/Guestbook application paths, grouped-member and other
+      read views). Remaining: Client registry, event bus, store
+      persistence/warm-open caches, Run loops, and chat-plane fold.
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior.

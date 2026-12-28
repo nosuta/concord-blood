@@ -1,0 +1,151 @@
+// Session core tests: edition buffering/drain, guestbook
+// application, folded dedupe, expired ingest refusal, and the
+// grouped member view.
+namespace concord.client
+
+priv fn sess_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn sess_id(first: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0u64] = first
+    out
+}
+
+priv fn hex32_local(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn edition_rumor_of(actor: nostr.SecretKey, vsk: u64, eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: str) -> nostr.Event needs { nostr.Shim } fails { concord.community.Error } {
+    concord.community.edition_rumor(actor.public_key(), vsk, eid, version, prev, str_bytes(content), .None, nostr.Timestamp { secs: 100i64 + version.to_i64() })?
+}
+
+priv fn opened_of(rumor: nostr.Event) -> concord.stream.Opened {
+    concord.stream.Opened { wrap: rumor.clone(), seal: rumor.clone(), rumor: rumor.clone() }
+}
+
+priv fn guestbook_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let tags = extra_tags.clone()
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+test "session buffers editions out of order" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = sess_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let meta_eid = access.identity.id
+        let v1 = edition_rumor_of(owner, concord.community.VskMetadata, meta_eid, 1u64, .None, "{\"name\":\"Vector\"}")?
+        let (e1, h1) = concord.community.verify_edition(v1.clone())?
+        let v2 = edition_rumor_of(owner, concord.community.VskMetadata, meta_eid, 2u64, .Some(h1), "{\"name\":\"Vector2\"}")?
+        // v2 arrives first: buffered, nothing applied yet.
+        s.apply_edition_buffered(v2.clone(), true)?
+        assert s.metadata() is .None
+        // v1 lands: the contiguous prefix drains through v2.
+        s.apply_edition_buffered(v1.clone(), true)?
+        match s.metadata() {
+            .Some(m) => assert m.name == "Vector2",
+            .None => { assert false },
+        }
+        assert s.audit_log().len() == 2u64
+    }
+}
+
+test "session apply opened dedupes and refuses expired" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = sess_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let joiner = sess_key(3u8)
+        let join_rumor = guestbook_rumor(joiner, concord.community.KindJoinLeave, "join", 100i64, [])
+        let opened = opened_of(join_rumor.clone())
+        s.apply_opened(concord.community.PlaneGuestbook, [0u8; 32], opened.clone(), concord.wire.Millis { v: 1000000i64 })?
+        match s.member_state(joiner.public_key()) {
+            .Some(st) => assert st.present,
+            .None => { assert false },
+        }
+        // Re-applying the same wrap is a no-op (audit unchanged).
+        let audit_before = s.audit_log().len()
+        s.apply_opened(concord.community.PlaneGuestbook, [0u8; 32], opened.clone(), concord.wire.Millis { v: 1000000i64 })?
+        assert s.audit_log().len() == audit_before
+        assert s.members().len() == 1u64
+
+        // An expired rumor is refused at ingest (marked folded, not applied).
+        let late = sess_key(4u8)
+        let expired_rumor = guestbook_rumor(late, concord.community.KindJoinLeave, "join", 100i64, [
+            nostr.Tag { items: ["expiration".clone(), "50".clone()] },
+        ])
+        s.apply_opened(concord.community.PlaneGuestbook, [0u8; 32], opened_of(expired_rumor), concord.wire.Millis { v: 1000000i64 })?
+        match s.member_state(late.public_key()) {
+            .Some(st) => assert !st.present,
+            .None => {}
+        }
+    }
+}
+
+test "session grouped members" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = sess_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let member = sess_key(3u8)
+        let member_pub = member.public_key()
+        let granted_only = sess_key(4u8)
+        let granted_pub = granted_only.public_key()
+
+        let role_id = sess_id(0xa1u8)
+        let role_content = "{\"role_id\":\"${hex32_local(role_id)}\",\"name\":\"mods\",\"position\":5,\"permissions\":\"${concord.community.PermManageRoles}\",\"scope\":{\"kind\":\"server\"},\"color\":0}"
+        let role_rumor = edition_rumor_of(owner, concord.community.VskRole, role_id, 1u64, .None, role_content)?
+        s.apply_edition_buffered(role_rumor, true)?
+        let grant_eid = concord.community.grant_locator(access.identity.id, member_pub)
+        let grant_content = "{\"member\":\"${member_pub.hex()}\",\"role_ids\":[\"${hex32_local(role_id)}\"]}"
+        let grant_rumor = edition_rumor_of(owner, concord.community.VskGrant, grant_eid, 1u64, .None, grant_content)?
+        s.apply_edition_buffered(grant_rumor, true)?
+        let grant2_eid = concord.community.grant_locator(access.identity.id, granted_pub)
+        let grant2_content = "{\"member\":\"${granted_pub.hex()}\",\"role_ids\":[\"${hex32_local(role_id)}\"]}"
+        let grant2_rumor = edition_rumor_of(owner, concord.community.VskGrant, grant2_eid, 1u64, .None, grant2_content)?
+        s.apply_edition_buffered(grant2_rumor, true)?
+
+        s.apply_guestbook_rumor(guestbook_rumor(owner, concord.community.KindJoinLeave, "join", 100i64, []))
+        s.apply_guestbook_rumor(guestbook_rumor(member, concord.community.KindJoinLeave, "join", 100i64, []))
+
+        let (members, groups, counts) = s.members_grouped()
+        // Owner first, then the role group (both granted members).
+        assert members.len() == 3u64
+        assert members[0u64] == owner_pub
+        assert counts.len() == 2u64
+        assert counts[0u64].id == "owner"
+        assert counts[0u64].count == 1u64
+        assert counts[1u64].id == hex32_local(role_id)
+        assert counts[1u64].count == 2u64
+        let owner_group = ""
+        for (pk, group) in groups.clone() {
+            if pk == owner_pub {
+                owner_group = group.clone()
+            }
+        }
+        assert owner_group == "owner"
+    }
+}
