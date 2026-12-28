@@ -5,17 +5,89 @@
 // Blood adaptation: the long-running Run loop itself is a
 // frontend scoped task repeatedly calling run_once (subscribe
 // if needed, poll once, release due holds); sync is one
-// fetch+store+fold pass per scope with the store cursor as
-// the since bound, followed by the expired-purge/trim
-// maintenance pass (maintenance.blood). The store Syncer
-// paging (short-page stops, widening windows) rides a later
-// slice.
+// fetch+store+fold pass per scope, followed by the
+// expired-purge/trim maintenance pass (maintenance.blood).
+// The fetch side ports Go's store Syncer paging
+// (../concord-go/pkg/store/sync.go): per-scope since from
+// cursor minus overlap, page-size caps with until windows
+// walked backward, short-page stop for state planes, and
+// author/id acceptance checks. It runs per scope (Go's
+// sequential syncEach fallback) because nostr-blood's Pool
+// has no multi-filter batch fetch to coalesce with yet;
+// fetch failures fold to an empty page, as they did before.
 namespace concord.client
 
 /// The outcome of one sync pass (Go: SyncResult).
 pub struct SyncResult {
     pub stored: u64,
     pub cursor: nostr.Timestamp,
+}
+
+/// How far before the cursor each pass re-reads, in seconds
+/// (Go: store.DefaultOverlap, 2 minutes). The overlap window
+/// catches late same-second events; idempotent puts make the
+/// reprocessing free.
+pub const DefaultSyncOverlapSecs: i64 = 120i64
+
+/// Bounds pagination so a misbehaving relay cannot loop
+/// forever (Go: store.DefaultMaxPages).
+pub const DefaultSyncMaxPages: u64 = 1000u64
+
+/// Per-request page cap for session syncs (Go: session Sync's
+/// Syncer.PageSize).
+pub const SyncPageSize: u64 = 500u64
+
+/// The lower bound a paged sync pass reads from: the cursor
+/// minus the overlap, clamped at zero (Go: applyOverlap).
+priv fn sync_since_secs(cursor: i64, overlap: i64) -> i64 {
+    if overlap <= 0i64 || cursor <= overlap {
+        return 0i64
+    }
+    cursor - overlap
+}
+
+/// Whether a fetched wrap may be stored under a scope: the
+/// author must name the scope address (a zero-address scope
+/// skips the check) and the id must recompute (Go:
+/// Syncer.accept, minus signature verification, which stays
+/// off as in Go).
+priv fn sync_accepts(address: nostr.PubKey, evt: nostr.Event) -> bool {
+    if address != nostr.ZeroPK && evt.pubkey != address {
+        return false
+    }
+    evt.check_id()
+}
+
+/// Whether a paged pass stops after a page, or continues with
+/// the next until bound (Go: Sync's termination conditions).
+priv enum SyncPageNext {
+    Stop,
+    Continue(i64),
+}
+
+priv fn sync_page_next(count: u64, page_min: i64, since: i64, until: i64, last_until: i64, pages: u64, page_size: u64, stop_on_short: bool) -> SyncPageNext {
+    if count == 0u64 {
+        return .Stop
+    }
+    // A short page ends a complete-read pass (state planes);
+    // only safe when PageSize is at or below the smallest
+    // relay cap in the set (Go: StopOnShortPage).
+    if stop_on_short && page_size != 0u64 && count < page_size {
+        return .Stop
+    }
+    // One unbounded request is the whole pass.
+    if page_size == 0u64 {
+        return .Stop
+    }
+    // Complete once the window's lower bound is reached, or
+    // once it stops moving (a full same-timestamp page the
+    // relay cannot split further). Comparing against the
+    // previous bound keeps relays with their own caps from
+    // truncating the pass.
+    if page_min <= since || (pages > 1u64 && until != 0i64 && page_min >= last_until) {
+        return .Stop
+    }
+    .Continue(page_min)
 }
 
 priv fn fold_scope_wraps(mut s: Session, scope: PlaneScope, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
@@ -51,45 +123,100 @@ priv fn fold_scope_wraps(mut s: Session, scope: PlaneScope, now: concord.wire.Mi
     emitted
 }
 
-priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, scopes: Vec<PlaneScope>, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+/// One scope's paged fetch+store pass (Go: store.Syncer.Sync).
+/// Walks backward from no upper bound with until windows of
+/// `page_size` (0 = one unbounded request), storing accepted
+/// wraps per page and advancing the cursor only forward to
+/// the newest seen. Returns (newly stored, cursor after the
+/// pass, whether advancing the cursor failed). A failed fetch
+/// folds to an empty page and ends the pass with whatever
+/// earlier pages landed (Blood's standing sync tolerance;
+/// Go returns the error instead).
+priv fn sync_scope_pages(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, scope: PlaneScope, timeout_ms: u64, page_size: u64, stop_on_short: bool) -> (u64, nostr.Timestamp, bool) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
+    let cursor: nostr.Timestamp = try { concord.store.Store.cursor(store_scope.clone())? } catch {
+        _ => nostr.Timestamp { secs: 0i64 },
+    }
+    let since = sync_since_secs(cursor.secs, DefaultSyncOverlapSecs)
+    let stored = 0u64
+    let max_seen = cursor
+    let until = nostr.Timestamp { secs: 0i64 }
+    let last_until = nostr.Timestamp { secs: 0i64 }
+    let pages = 0u64
+    while pages < DefaultSyncMaxPages {
+        pages += 1u64
+        let filter = wrap_filter(scope.address, nostr.Timestamp { secs: since })
+        if until.secs != 0i64 {
+            filter.until = until
+        }
+        if page_size != 0u64 {
+            filter.limit = page_size.to_i64()
+        }
+        let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+            _ => []
+        }
+        let accepted: Vec<concord.store.Event> = []
+        let page_min = nostr.Timestamp { secs: 0i64 }
+        let page_max = nostr.Timestamp { secs: 0i64 }
+        let first = true
+        for w in wraps.clone() {
+            if sync_accepts(scope.address, w.clone()) {
+                accepted.push(concord.store.Event { scope: store_scope.clone(), event: w.clone() })
+                if first || w.created_at.secs < page_min.secs {
+                    page_min = w.created_at
+                }
+                if first || w.created_at.secs > page_max.secs {
+                    page_max = w.created_at
+                }
+                first = false
+            }
+        }
+        let count = accepted.len()
+        if count == 0u64 {
+            break
+        }
+        let added: u64 = try { concord.store.Store.put_new(accepted)? } catch {
+            _ => 0u64,
+        }
+        stored += added
+        if page_max.secs > max_seen.secs {
+            max_seen = page_max
+        }
+        match sync_page_next(count, page_min.secs, since, until.secs, last_until.secs, pages, page_size, stop_on_short) {
+            .Stop => break,
+            .Continue(next_until) => {
+                // Go: lastUntil and until both become this
+                // page's minimum, so the next decision compares
+                // against the bound that produced this page.
+                last_until = nostr.Timestamp { secs: next_until }
+                until = nostr.Timestamp { secs: next_until }
+            }
+        }
+    }
+    let cursor_failed = false
+    if max_seen.secs > cursor.secs {
+        let advanced: bool = try { concord.store.Store.set_cursor(store_scope.clone(), max_seen)?; true } catch {
+            _ => false,
+        }
+        if !advanced {
+            cursor_failed = true
+        }
+    }
+    (stored, max_seen, cursor_failed)
+}
+
+priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, scopes: Vec<PlaneScope>, timeout_ms: u64, now: concord.wire.Millis, page_size: u64, stop_on_short: bool) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
     let total_stored = 0u64
     let max_cursor = nostr.Timestamp { secs: 0i64 }
     for scope in scopes.clone() {
-        let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
-        let cursor: nostr.Timestamp = try { concord.store.Store.cursor(store_scope.clone())? } catch {
-            _ => nostr.Timestamp { secs: 0i64 }
+        let (stored, scope_cursor, cursor_failed) = sync_scope_pages(mut s, mut pool, relays.clone(), config.clone(), scope.clone(), timeout_ms, page_size, stop_on_short)
+        total_stored += stored
+        if cursor_failed {
+            emitted.push(error_event(s.community_id, "sync".clone(), "advance cursor failed".clone()))
         }
-        let filter = wrap_filter(scope.address, cursor)
-        let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
-            _ => []
-        }
-        let events: Vec<concord.store.Event> = []
-        let newest = cursor
-        for w in wraps.clone() {
-            if w.pubkey == scope.address {
-                events.push(concord.store.Event { scope: store_scope.clone(), event: w.clone() })
-                if w.created_at.secs > newest.secs {
-                    newest = w.created_at
-                }
-            }
-        }
-        if events.len() != 0u64 {
-            let stored: u64 = try { concord.store.Store.put_new(events)? } catch {
-                _ => 0u64
-            }
-            total_stored += stored
-        }
-        if newest.secs > cursor.secs {
-            let advanced: bool = try { concord.store.Store.set_cursor(store_scope.clone(), newest)?; true } catch {
-                _ => false
-            }
-            if !advanced {
-                emitted.push(error_event(s.community_id, "sync".clone(), "advance cursor failed".clone()))
-            }
-        }
-        if newest.secs > max_cursor.secs {
-            max_cursor = newest
+        if scope_cursor.secs > max_cursor.secs {
+            max_cursor = scope_cursor
         }
         // Fold everything stored for this plane (idempotent:
         // already-folded wraps are skipped by apply_opened).
@@ -127,13 +254,18 @@ priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<
 }
 
 /// One differential sync pass over every plane (Go: Sync).
+/// Pages at SyncPageSize without the short-page stop: chat
+/// history is cached and trimmed, so the conservative pager
+/// walks until the window's bound stops moving.
 pub fn Session.sync(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let scopes = s.scopes()?
-    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now)
+    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now, SyncPageSize, false)
 }
 
 /// A sync pass over the state planes only, skipping chat
-/// (Go: SyncState).
+/// (Go: SyncState). The state planes are complete reads, so
+/// the pass stops on the first short page: a plane that fits
+/// in one page costs one request.
 pub fn Session.sync_state(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let all = s.scopes()?
     let scopes: Vec<PlaneScope> = []
@@ -142,7 +274,7 @@ pub fn Session.sync_state(mut s: Session, mut pool: nostr.transport.Pool, relays
             scopes.push(sc.clone())
         }
     }
-    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now)
+    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now, SyncPageSize, true)
 }
 
 /// One differential sync for a single channel's chat plane
@@ -156,7 +288,10 @@ pub fn Session.sync_channel(mut s: Session, mut pool: nostr.transport.Pool, rela
     for w in writer_scopes(s.clone(), channel_id, primary) {
         scopes.push(w.clone())
     }
-    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now)
+    // One unbounded request per scope (page_size 0), as before;
+    // Go's SyncChannel caps its single request at 200 in its
+    // separate path, which the unified Blood path does not.
+    sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now, 0u64, false)
 }
 
 /// One Run pump step: subscribe if not yet subscribed, poll

@@ -136,3 +136,87 @@ test "run once subscribes and polls empty" {
         }
     }
 }
+
+// Scripted paging drives: replay (count, page-min) page
+// sequences from Go's pkg/store sync tests through the same
+// decision + bound state machine the fetch loop uses.
+priv fn sp_drive(counts: Vec<u64>, mins: Vec<i64>, since: i64, page_size: u64, stop_on_short: bool) -> u64 {
+    let until = 0i64
+    let last_until = 0i64
+    let pages = 0u64
+    let i = 0u64
+    while i < counts.len() {
+        pages += 1u64
+        match sync_page_next(counts[i], mins[i], since, until, last_until, pages, page_size, stop_on_short) {
+            .Stop => return pages,
+            .Continue(next_until) => {
+                last_until = next_until
+                until = next_until
+            }
+        }
+        i += 1u64
+    }
+    pages
+}
+
+test "sync paging decisions match Go syncer vectors" {
+    // TestSyncPaginationHasNoGaps (PageSize 2, 7 events,
+    // exclusive until): short last page does not stop the
+    // pass; the empty boundary page does.
+    assert sp_drive([2u64, 2u64, 2u64, 1u64, 0u64], [6i64, 4i64, 2i64, 1i64, 0i64], 0i64, 2u64, false) == 5u64
+    // Inclusive until: the repeated boundary page stops on
+    // the stuck bound.
+    assert sp_drive([2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 1u64], [6i64, 5i64, 4i64, 3i64, 2i64, 1i64, 1i64], 0i64, 2u64, false) == 7u64
+    // TestSyncPaginationRespectsRelayCap (PageSize 100, relay
+    // cap 3, stop off): short pages keep paging, no gaps.
+    assert sp_drive([3u64, 3u64, 3u64, 1u64, 0u64], [8i64, 5i64, 2i64, 1i64, 0i64], 0i64, 100u64, false) == 5u64
+    // TestSyncStopsOnShortPage (PageSize 5, stop on): full
+    // page then a short page ends the pass.
+    assert sp_drive([5u64, 2u64], [3i64, 1i64], 0i64, 5u64, true) == 2u64
+    // TestSyncShortPageStopsUnderRelayCap (the documented
+    // trade-off): a capped relay's short page stops the pass.
+    assert sp_drive([3u64, 3u64, 3u64, 1u64], [8i64, 5i64, 2i64, 1i64], 0i64, 100u64, true) == 1u64
+    // PageSize 0 is one unbounded request; an empty first
+    // page ends any pass immediately.
+    assert sp_drive([7u64, 7u64], [1i64, 1i64], 0i64, 0u64, false) == 1u64
+    assert sp_drive([0u64], [0i64], 0i64, 500u64, true) == 1u64
+    // Reaching the since bound (cursor minus overlap) stops.
+    assert sp_drive([2u64, 2u64, 2u64], [900i64, 885i64, 880i64], 880i64, 500u64, false) == 3u64
+}
+
+test "sync since clamps the overlap window at zero" {
+    assert sync_since_secs(1000i64, DefaultSyncOverlapSecs) == 880i64
+    assert sync_since_secs(121i64, DefaultSyncOverlapSecs) == 1i64
+    assert sync_since_secs(120i64, DefaultSyncOverlapSecs) == 0i64
+    assert sync_since_secs(100i64, DefaultSyncOverlapSecs) == 0i64
+    assert sync_since_secs(0i64, DefaultSyncOverlapSecs) == 0i64
+}
+
+priv fn sp_event(sk: nostr.SecretKey, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = nostr.KindGiftWrap
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.id = e.get_id()
+    e
+}
+
+test "sync accepts only scope-authored intact wraps" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let alice = syn_key(7u8)
+        let bob = syn_key(8u8)
+        let alice_pub = alice.public_key()
+        let good = sp_event(alice, "m".clone(), 100i64)
+        assert sync_accepts(alice_pub, good.clone())
+        // A foreign author names another scope.
+        assert !sync_accepts(alice_pub, sp_event(bob, "m".clone(), 100i64))
+        // A tampered body no longer recomputes to its id.
+        let tampered = sp_event(alice, "m".clone(), 100i64)
+        tampered.content = "evil".clone()
+        assert !sync_accepts(alice_pub, tampered.clone())
+        // A zero-address scope skips the author check only.
+        assert sync_accepts(nostr.ZeroPK, good.clone())
+        assert !sync_accepts(nostr.ZeroPK, tampered.clone())
+    }
+}

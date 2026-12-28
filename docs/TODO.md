@@ -129,12 +129,15 @@ are this repo's gate (see AGENTS.md).
       (binary v2 + legacy JSON decode) — all ported, `storetest`
       conformance suite green against both implementations.
       Pruner/RumorLookup/BlobAt are separate extension services
-      (SQLite only, as in Go). Deferred: `Syncer` — its
-      channel-based `Fetcher` has no Blood counterpart yet
-      (nostr-blood transport is sans-I/O pump/poll state machines,
-      still stabilizing); it lands with the client transport
-      composition. `Unwrap` likewise deferred (no trait objects;
-      concrete delegating wrappers in the client phase).
+      (SQLite only, as in Go). The `Syncer` paging landed with
+      the client transport composition (`client/sync.blood`:
+      per-scope sequential fallback over `Pool.fetch` — since
+      from cursor minus the 120s overlap, 500-per-page until
+      windows walked backward, short-page stop for state
+      planes, author/id acceptance; batch coalescing waits on
+      a multi-filter Pool fetch in nostr-blood). `Unwrap`
+      likewise deferred (no trait objects; concrete delegating
+      wrappers in the client phase).
 - [x] SQLite store on `sql.sqlite`/`bsqlite` (native files), incl.
       schema migration (v1/v2 → v3: rumor column, rumor_id backfill,
       expires_at legacy classification), history trim, expiry purge,
@@ -305,7 +308,8 @@ are this repo's gate (see AGENTS.md).
       Expired/trim maintenance landed too
       (`client/maintenance.blood`: PurgeExpired and
       TrimChannelHistory over chat scopes, wired into every
-      sync pass; the store Syncer paging rides later).
+      sync pass; the Syncer paging landed in the same
+      composition, see Phase 4).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so
