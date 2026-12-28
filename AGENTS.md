@@ -59,9 +59,11 @@ suites define correctness. This repository depends on `../nostr-blood`
   persistence story (OPFS via a JS host shim) is a later phase — see
   `docs/TODO.md`. Keep the `store` boundary driver-agnostic: `MemStore` for
   tests, SQLite store for production.
-- **`av/` is undecided.** ../concord-go's separate `av` module uses
-  LiveKit/Pion WebRTC + Opus, for which Blood has no equivalent package.
-  Do not start an `av` port until the decision in `docs/TODO.md` is made.
+- **`av/` is dropped (decided 2026-12-28, `docs/TODO.md` Phase 7).**
+  ../concord-go's separate `av` module uses LiveKit/Pion WebRTC + Opus,
+  for which Blood has no equivalent package; voice is frontend-provided
+  (GUI/blooder) and the SFU token broker stays. Do not start an `av`
+  port unless that decision is revisited.
 
 ## Verify before finishing
 
@@ -119,5 +121,10 @@ and Vac await Phase 5). Phase 4 done: `store` boundary as a
 service + layers (MemStore, SQLite on sql.sqlite incl. migrations,
 trim/purge, blob ranges), codec, storetest suite green on both
 backends; Syncer deferred (needs the transport Fetcher). Phase 5
-next. `docs/TODO.md` holds the order of work and the `av`
-decision gate.
+foundation done: `pkg/community` wire layer (edition, access,
+roles, locators, planes, entities, channel, banlist, registry,
+media incl. manual arbitrary-nonce AES-GCM, timer, history); the
+fold (Roster/Fold/State, Roles v2, compaction/refounding) is
+next, and `invite`/`join`/`pins`/`discover`, voice KeysFor/Room,
+and rekey RollAccess unblock on it. `docs/TODO.md` holds the
+order of work (the `av` gate is decided: no headless bot).

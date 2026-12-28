@@ -1,0 +1,49 @@
+// Banlist. Ported from ../concord-go/pkg/community/banlist.go:
+// the vsk 4 entity content, one Community-wide replaced-entire
+// list of lowercase-hex pubkeys (CORD-04 §4).
+namespace concord.community
+
+/// The practical ceiling derived from the NIP-44 envelope; a
+/// larger edit must be refused by the writer (CORD-04 §4).
+pub const MaxBanlistNpubs: u64 = 500u64
+
+/// The vsk 4 entity content (Go: Banlist).
+@derive(Eq)
+pub struct Banlist {
+    pub members: Vec<nostr.PubKey>,
+}
+
+/// Whether a pubkey is banned by this list (Go: Banlist.Banned).
+pub fn Banlist.banned(b: Banlist, pk: nostr.PubKey) -> bool {
+    for m in b.members {
+        if m == pk { return true }
+    }
+    false
+}
+
+/// Parses the replaced-entire npub list (Go: DecodeBanlist).
+/// Duplicates collapse, preserving first-seen order.
+pub fn decode_banlist(text: str) -> Banlist fails { Error } {
+    let .Some(elems) = scan_array(text) else { fail .InvalidBanlist }
+    let hexes: Vec<str> = []
+    for elem in elems {
+        let .Some(s) = decode_str(elem) else { fail .InvalidBanlist }
+        hexes.push(s)
+    }
+    if hexes.len() > MaxBanlistNpubs { fail .BanlistTooLarge }
+    let members: Vec<nostr.PubKey> = []
+    for s in hexes {
+        let .Some(id) = parse_hex32(s) else { fail .InvalidBanlist }
+        let pk = nostr.PubKey { bytes: id }
+        if !members.contains(pk) { members.push(pk) }
+    }
+    Banlist { members: members }
+}
+
+/// Renders the list for an edition content (Go: Banlist.Encode).
+pub fn Banlist.encode(b: Banlist) -> str fails { Error } {
+    if b.members.len() > MaxBanlistNpubs { fail .BanlistTooLarge }
+    let parts: Vec<str> = []
+    for m in b.members { parts.push(m.hex()) }
+    render_string_array(parts)
+}

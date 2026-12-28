@@ -1,0 +1,42 @@
+// Permission parsing vectors (Go: roles.go ParsePermissions and
+// permissions_test.go's parsing cases).
+namespace concord.community
+
+test "parse permissions string form" {
+    assert parse_permissions_str("0")? == 0u64
+    assert parse_permissions_str("8192")? == 8192u64
+    assert parse_permissions_str("18446744073709551615")? == std.u64.MAX
+    let overflow: bool = try { parse_permissions_str("18446744073709551616")?; false } catch { Error.InvalidPermissions => true, _ => ? }
+    assert overflow
+    let negative: bool = try { parse_permissions_str("-1")?; false } catch { Error.InvalidPermissions => true, _ => ? }
+    assert negative
+    let junk: bool = try { parse_permissions_str("12x")?; false } catch { Error.InvalidPermissions => true, _ => ? }
+    assert junk
+    let empty: bool = try { parse_permissions_str("")?; false } catch { Error.InvalidPermissions => true, _ => ? }
+    assert empty
+}
+
+test "parse permissions raw forms" {
+    assert parse_permissions_raw("\"8192\"")? == 8192u64
+    assert parse_permissions_raw("8192")? == 8192u64
+    assert parse_permissions_raw("0")? == 0u64
+    let fractional: bool = try { parse_permissions_raw("1.5")?; false } catch { Error.InvalidPermissions => true, _ => ? }
+    assert fractional
+    let negative: bool = try { parse_permissions_raw("-1")?; false } catch { Error.InvalidPermissions => true, _ => ? }
+    assert negative
+    let null_form: bool = try { parse_permissions_raw("null")?; false } catch { Error.InvalidPermissions => true, _ => ? }
+    assert null_form
+}
+
+test "permission masks" {
+    // Channel-decided bits only: bits 5 and 13..26.
+    assert OverwriteMask & PermManageRoles == 0u64
+    assert OverwriteMask & PermManageMessages == PermManageMessages
+    assert OverwriteMask & PermViewChannel == PermViewChannel
+    assert OverwriteMask & PermModerateMembers == PermModerateMembers
+    assert OverwriteMask & PermChangeNickname == 0u64
+    assert EveryoneDefaultPerms & PermViewChannel == PermViewChannel
+    assert EveryoneDefaultPerms & PermBan == 0u64
+    assert StaffBits & PermBan == PermBan
+    assert StaffBits & PermViewChannel == 0u64
+}

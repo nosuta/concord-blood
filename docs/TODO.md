@@ -84,11 +84,12 @@ are this repo's gate (see AGENTS.md).
       over `nostr.KeySigner`. Communitylist is a raw-preserving
       JSON scanner + canonical renderer (sorted keys), byte-stable
       round-trips.
-- [ ] `pkg/invite`, `pkg/join`: deferred — invite needs
+- [ ] `pkg/invite`, `pkg/join`: deferred in Phase 2 — invite needs
       `community.CommunityID`/`MediaPointer` (Phase 5) and
       `ckdf.Derive32` (Phase 3); join needs `community.CommunityID`
-      (Phase 5). Revisit once those land; their remaining logic
-      (giftwrap/wire-based) ports mechanically then.
+      (Phase 5). The Phase 5 foundation has since landed (see
+      below), so both are unblocked; their remaining logic
+      (giftwrap/wire-based) ports mechanically next.
 
 ## Phase 3 — Crypto-dependent packages
 
@@ -133,9 +134,31 @@ are this repo's gate (see AGENTS.md).
 
 ## Phase 5 — Community fold + client facade
 
-- [ ] `pkg/community`: community state, channels, roles, permissions,
-      compaction/refounding seed paths (CORD-02/06), disappearing
-      messages. Port fold vectors before the fold itself.
+- [x] `pkg/community` foundation (the wire layer the fold
+      consumes): `edition` (3308 rumors, marked hashes, vac,
+      `VerifyEdition`), `access` (identity/community id, split
+      control material), `roles` (permission bits/masks, Role/Grant
+      views, permission parsing, grant/banlist locators),
+      `locators` (CORD-02 A.6 coordinates, scope hashes, writer
+      cert digest), `plane` (PlaneKeys, Control/Guestbook/Chat +
+      channel access/writer/wrap-owner derivations, `ChannelSecret`
+      — unblocks voice KeysFor), `entities` (Metadata/MediaPointer
+      and ChannelMetadata codecs with raw-Extra round-trips),
+      `channel` definitions/rumors, `banlist`, `registry` codec,
+      `media` (AES-256-GCM implemented directly over an AES block
+      in `media_gcm.blood`: Blood's std GCM accepts only 12-byte
+      nonces, the media convention is 16-byte; Vector's golden
+      vectors pin it), `timer` notices, `history` planes. Golden
+      vectors: A.6 coordinates, Vector media cts, channel/metadata
+      codecs from the Go tests.
+- [ ] `pkg/community` fold: Roster (v1 + Roles v2), Fold chain
+      acceptance/authority, State projection (channels/categories/
+      ACLs/syncs/writers, permissions resolution), guestbook,
+      sealed channels, compaction/refounding seed paths
+      (CORD-02/06), disappearing messages. Port fold vectors
+      before the fold itself. `invite`/`join`/`pins`/`discover`
+      and the deferred voice KeysFor/Room + rekey RollAccess ride
+      on this.
 - [ ] `client`: `Client` facade, session, event bus, warm-open caches
       (persisted fold snapshot, opened rumors, latest watermark).
       Server-streaming equivalents become scoped Blood tasks; drop the
@@ -155,22 +178,18 @@ are this repo's gate (see AGENTS.md).
 - [ ] GUI integration path: consumed via ../blooder handlers (same role
       concord-go played through godash). No direct GUI dependency here.
 
-## Phase 7 — `av` decision gate (blocks nothing else; decide before Phase 5 ends)
+## Phase 7 — `av` decision (decided 2026-12-28)
 
-`../concord-go/av` is a separate Go module: headless CORD-07 bot on
-LiveKit server-sdk + Pion WebRTC + Opus. Blood has no WebRTC/LiveKit
-equivalent. Options:
-
-- [ ] **(A) Keep `av` in Go**, tied to the Go concord-go engine (the bot
-      then does not benefit from concord-blood; two engines to maintain).
-- [ ] **(B) Rewrite `av` in Blood over FFI** (e.g. libdatachannel +
-      libopus via `c_sources`/`extern service`): largest single chunk,
-      needs its own spike (DTLS/SRTP/opus encode) before estimating.
-- [ ] **(C) Drop the headless bot** from the Blood stack; voice is
-      frontend-provided (GUI/blooder), broker stays (Phase 6).
-
-Recommendation to evaluate: A short-term, C only if a Blood-native bot
-becomes a product requirement.
+Decision: **(C) Drop the headless bot from the Blood stack.** Voice is
+frontend-provided (GUI/blooder); the blind SFU token broker stays
+(Phase 6 `cmd/concord-broker`). `../concord-go/av` (a separate Go
+module: headless CORD-07 bot on LiveKit server-sdk + Pion WebRTC +
+Opus, tied to the Go engine) is not ported — Blood has no
+WebRTC/LiveKit equivalent and no Blood-native bot is a product
+requirement. Revisit only if that changes; a port would start with an
+FFI spike (libdatachannel + libopus via `c_sources`/`extern service`,
+DTLS/SRTP/opus encode) before any estimate, as previously scoped
+under option (B).
 
 ## Phase 8 — Interop & parity
 
@@ -184,7 +203,6 @@ becomes a product requirement.
 
 ## Open questions
 
-- `av`: A / B / C above.
 - `fracdex`: port the algorithm or find a Blood-native equivalent?
 - Web store: OPFS shimming ownership (here vs blooder web host)?
 - Which Go client test subsets are must-pass v1 vs follow-up?

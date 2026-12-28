@@ -1,0 +1,197 @@
+// Planes and plane key derivations. Ported from
+// ../concord-go/pkg/community/plane.go (plus ChannelAccessKeys,
+// ChannelWriterKeys, and WrapOwnerKeys from locators.go).
+//
+// The Control, Guestbook, and Chat planes each address a stream
+// group key derived from the Community's roots. PlaneKeys carries
+// the read view every member holds plus, where the plane allows,
+// the wrap signer.
+namespace concord.community
+
+/// The three CORD-02 planes.
+pub const PlaneControl: u64 = 0u64
+pub const PlaneGuestbook: u64 = 1u64
+pub const PlaneChat: u64 = 2u64
+
+/// Plane key labels (CORD-02 A.1/A.6, frozen).
+pub const LabelControl: str = "concord/control"
+pub const LabelControlSigner: str = "concord/control-signer"
+pub const LabelGuestbook: str = "concord/guestbook"
+pub const LabelChannel: str = "concord/channel"
+
+/// Per-epoch key material for one plane: a read view every member
+/// holds plus the wrap signer (held only where the plane allows;
+/// None for a read-only view) (Go: PlaneKeys).
+pub struct PlaneKeys {
+    pub address: nostr.PubKey,
+    pub conv_key: [u8; 32],
+    pub write_key: Option<nostr.SecretKey>,
+}
+
+priv fn copy_secret(sk: nostr.SecretKey) -> nostr.SecretKey {
+    // The sanctioned copy-out point for key material is bytes().
+    nostr.SecretKey.from_slice(sk.bytes()) ?? nostr.SecretKey.zero()
+}
+
+priv fn plane_keys_from(key: concord.ckdf.GroupKey) -> PlaneKeys {
+    PlaneKeys {
+        address: key.public_key,
+        conv_key: key.conv_key,
+        write_key: .Some(copy_secret(key.secret_key)),
+    }
+}
+
+/// The read-only stream key set of this plane view (Go:
+/// PlaneKeys.ReadView).
+pub fn PlaneKeys.read_view(p: PlaneKeys) -> concord.stream.KeySet {
+    concord.stream.KeySet {
+        public_key: p.address,
+        secret_key: nostr.SecretKey.zero(),
+        conv_key: p.conv_key,
+    }
+}
+
+/// The full stream key set; fails when no write key is held
+/// (Go: PlaneKeys.KeySet).
+pub fn PlaneKeys.key_set(p: PlaneKeys) -> concord.stream.KeySet fails { Error } {
+    match p.write_key {
+        .Some(sk) => concord.stream.KeySet {
+            public_key: p.address,
+            secret_key: copy_secret(sk),
+            conv_key: p.conv_key,
+        },
+        .None => fail .ReadOnly,
+    }
+}
+
+/// The seal kind a plane's wraps MUST use (CORD-02 §5): plaintext
+/// only for Control, encrypted everywhere else (Go: Plane.SealKind).
+pub fn plane_seal_kind(plane: u64) -> nostr.Kind fails { Error } {
+    match plane {
+        PlaneControl => concord.giftwrap.KindSealPlaintext,
+        PlaneGuestbook => concord.giftwrap.KindSealEncrypted,
+        PlaneChat => concord.giftwrap.KindSealEncrypted,
+        _ => fail .InvalidPlane,
+    }
+}
+
+/// The CORD-09 Join Inbox keypair for the Community's current epoch
+/// (CORD-09 §2): group_key("concord/join-inbox", control_root,
+/// community_id, root_epoch) (Go: JoinInboxKeys). Needs the
+/// staff-held control_root.
+pub fn join_inbox_keys(a: Access) -> PlaneKeys needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    a.identity.validate()?
+    match a.control_root {
+        .Some(root) => {
+            if a.legacy { fail .NoControlRoot }
+            let key = derive_group_key(LabelJoinInbox, root, a.identity.id, .Some(a.root_epoch))?
+            if key.public_key != nostr.ZeroPK {
+                // Validate the access control key too, as Go does.
+                a.validate()?
+            }
+            plane_keys_from(key)
+        }
+        .None => fail .NoControlRoot,
+    }
+}
+
+/// The split Control Plane (CORD-02 §5): the signer keypair from
+/// the staff-held control_root and the read conversation key from
+/// the community_root. The address is the staff-only signer's
+/// pubkey (held as control_pk in invites, never derived by
+/// members); the read key only encrypts (Go: ControlKeys).
+pub fn control_keys(a: Access) -> PlaneKeys needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    if a.legacy { fail .LegacyAccess }
+    a.validate()?
+    let read = derive_group_key(LabelControl, a.community_root, a.identity.id, .Some(a.root_epoch))?
+    let keys = PlaneKeys { address: a.control_pk, conv_key: read.conv_key, write_key: .None }
+    match a.control_root {
+        .Some(root) => {
+            let signer = derive_group_key(LabelControlSigner, root, a.identity.id, .Some(a.root_epoch))?
+            if signer.public_key != a.control_pk { fail .ControlKey }
+            keys.write_key = .Some(copy_secret(signer.secret_key))
+        }
+        .None => {}
+    }
+    keys
+}
+
+/// The pre-split Control Plane: one group_key from the
+/// community_root is both address+signer and encryption key
+/// (CORD-02 §5) (Go: LegacyControlKeys).
+pub fn legacy_control_keys(a: Access) -> PlaneKeys needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    if !a.legacy { fail .InvalidAccess }
+    let key = derive_group_key(LabelControl, a.community_root, a.identity.id, .Some(a.root_epoch))?
+    plane_keys_from(key)
+}
+
+/// The Guestbook Plane (member-writable, CORD-02 §5) (Go:
+/// GuestbookKeys).
+pub fn guestbook_keys(a: Access) -> PlaneKeys needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    a.identity.validate()?
+    let key = derive_group_key(LabelGuestbook, a.community_root, a.identity.id, .Some(a.root_epoch))?
+    plane_keys_from(key)
+}
+
+/// A CORD-03 channel definition's key-bearing view (Go: Channel).
+/// `key` is the independent secret of a Private Channel; None for
+/// Public.
+pub struct Channel {
+    pub id: [u8; 32],
+    pub private: bool,
+    pub key: Option<[u8; 32]>,
+    pub epoch: u64,
+}
+
+/// Selects the (secret, epoch) pair that addresses a Channel's
+/// planes (CORD-03 §1): the independent key for a Private Channel,
+/// the community_root for a Public one. Voice Keys (CORD-07 §1)
+/// reuse the same pair (Go: ChannelSecret).
+pub fn channel_secret(a: Access, ch: Channel) -> ([u8; 32], u64) needs { nostr.Shim } fails { Error } {
+    a.identity.validate()?
+    if ch.private {
+        match ch.key {
+            .Some(key) => (key, ch.epoch),
+            .None => fail .InvalidChannelKey,
+        }
+    } else {
+        (a.community_root, a.root_epoch)
+    }
+}
+
+/// The Chat Plane of a Channel (CORD-03 §1) (Go: ChatKeys).
+pub fn chat_keys(a: Access, ch: Channel) -> PlaneKeys needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let (secret, epoch) = channel_secret(a, ch)?
+    let key = derive_group_key(LabelChannel, secret, ch.id, .Some(epoch))?
+    plane_keys_from(key)
+}
+
+/// A Channel's access plane (CORD-03 §5): the plane every member
+/// can address, where key deliveries wait at per-recipient
+/// locators (Go: ChannelAccessKeys).
+pub fn channel_access_keys(a: Access, ch: Channel) -> PlaneKeys needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let (secret, epoch) = channel_secret(a, ch)?
+    let key = derive_group_key(LabelChannelAccess, secret, ch.id, .Some(epoch))?
+    plane_keys_from(key)
+}
+
+/// A restricted Channel's writer address for one writer epoch
+/// (CORD-03 §1): posting moves there while the ledger names it,
+/// and only writers hold this secret (Go: ChannelWriterKeys).
+pub fn channel_writer_keys(writer_secret: [u8; 32], ch: Channel, writer_epoch: u64) -> PlaneKeys needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let key = derive_group_key(LabelChannelWriter, writer_secret, ch.id, .Some(writer_epoch))?
+    plane_keys_from(key)
+}
+
+/// An author's own wrap `p` key (CORD-01 §Deletions): deterministic
+/// from the author's secret and (stream address, rumor id), so any
+/// client of theirs can delete their giftwraps from any device
+/// (Go: WrapOwnerKeys).
+pub fn wrap_owner_keys(author_secret: nostr.SecretKey, stream_address: nostr.PubKey, rumor_id: [u8; 32]) -> PlaneKeys needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let data: Vec<u8> = []
+    for x in stream_address.bytes { data.push(x) }
+    for x in rumor_id { data.push(x) }
+    let id = std.crypto.sha256(data)
+    let key = derive_group_key(LabelWrapOwner, author_secret.bytes(), id, .None)?
+    plane_keys_from(key)
+}

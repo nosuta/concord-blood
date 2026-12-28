@@ -1,0 +1,342 @@
+// Entity contents: Community metadata and Channel metadata.
+// Ported from ../concord-go/pkg/community/entities.go.
+//
+// Metadata is the vsk 0 content; ChannelMetadata is the folded
+// view of the vsk 2 content. Unknown top-level Channel fields ride
+// through verbatim in `extra`, and unknown `custom` entries in
+// `custom`, so an editor never strips another client's metadata
+// (CORD-02 §6).
+namespace concord.community
+
+/// Size ceilings for metadata fields (Go: MaxMetadataName and
+/// friends). Lengths are byte lengths (Go: len(string)).
+pub const MaxMetadataName: u64 = 64u64
+pub const MaxMetadataDesc: u64 = 10000u64
+pub const MaxMetadataTopic: u64 = 1024u64
+
+/// An encrypted-blob pointer {url, key, nonce, hash}, carried
+/// verbatim (Go: MediaPointer).
+@derive(Eq)
+pub struct MediaPointer {
+    pub url: str,
+    pub key: str,
+    pub nonce: str,
+    pub hash: str,
+}
+
+/// The vsk 0 entity content (CORD-02 §6, CORD-08 §1) (Go:
+/// Metadata). `custom` rides through verbatim under the "custom"
+/// key; other unknown fields are dropped on decode, as Go does.
+@derive(Eq)
+pub struct Metadata {
+    pub name: str,
+    pub description: str,
+    pub relays: Vec<str>,
+    pub icon: Option<MediaPointer>,
+    pub banner: Option<MediaPointer>,
+    /// The CORD-08 disappearing-messages timer in seconds; 0 is off.
+    pub message_expiration: u64,
+    pub custom: Map<str, str>,
+}
+
+/// An empty Metadata (Go zero value).
+pub fn Metadata.new() -> Metadata {
+    Metadata {
+        name: "".clone(),
+        description: "".clone(),
+        relays: [],
+        icon: .None,
+        banner: .None,
+        message_expiration: 0u64,
+        custom: Map.new(),
+    }
+}
+
+priv fn media_pointer_json(p: MediaPointer) -> str {
+    "{\"url\":${quote_str(p.url)},\"key\":${quote_str(p.key)},\"nonce\":${quote_str(p.nonce)},\"hash\":${quote_str(p.hash)}}"
+}
+
+/// Validates and renders the vsk 0 content (Go: Metadata.Encode).
+pub fn Metadata.encode(m: Metadata) -> str fails { Error } {
+    if m.name.len() == 0u64 || m.name.len() > MaxMetadataName { fail .InvalidMetadata }
+    if m.description.len() > MaxMetadataDesc { fail .InvalidMetadata }
+    let out = "{"
+    out.push(quote_str("name"))
+    out.push(":")
+    out.push(quote_str(m.name))
+    if m.description.len() > 0u64 {
+        out.push(",")
+        out.push(quote_str("description"))
+        out.push(":")
+        out.push(quote_str(m.description))
+    }
+    if m.relays.len() > 0u64 {
+        out.push(",")
+        out.push(quote_str("relays"))
+        out.push(":")
+        out.push(render_string_array(m.relays.clone()))
+    }
+    match m.icon {
+        .Some(p) => {
+            out.push(",")
+            out.push(quote_str("icon"))
+            out.push(":")
+            out.push(media_pointer_json(p.clone()))
+        }
+        .None => {}
+    }
+    match m.banner {
+        .Some(p) => {
+            out.push(",")
+            out.push(quote_str("banner"))
+            out.push(":")
+            out.push(media_pointer_json(p.clone()))
+        }
+        .None => {}
+    }
+    if m.message_expiration != 0u64 {
+        out.push(",")
+        out.push(quote_str("message_expiration"))
+        out.push(":${m.message_expiration}")
+    }
+    if m.custom.len() > 0u64 {
+        out.push(",")
+        out.push(quote_str("custom"))
+        out.push(":")
+        out.push(render_object(m.custom.clone()))
+    }
+    out.push("}")
+    out
+}
+
+priv fn string_field(fields: Map<str, str>, key: str, fallback: str, err: Error) -> str fails { Error } {
+    match field_raw(fields, key) {
+        .None => fallback.clone(),
+        .Some(raw) => {
+            if raw == "null" { return fallback.clone() }
+            let .Some(s) = decode_str(raw) else { fail err }
+            s
+        }
+    }
+}
+
+priv fn bool_field(fields: Map<str, str>, key: str, err: Error) -> bool fails { Error } {
+    match field_raw(fields, key) {
+        .None => false,
+        .Some(raw) => {
+            if raw == "true" {
+                true
+            } else if raw == "false" || raw == "null" {
+                false
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
+priv fn object_field(fields: Map<str, str>, key: str, err: Error) -> Map<str, str> fails { Error } {
+    match field_raw(fields, key) {
+        .None => Map.new(),
+        .Some(raw) => {
+            if raw == "null" { return Map.new() }
+            let .Some(obj) = scan_object(raw) else { fail err }
+            obj
+        }
+    }
+}
+
+priv fn string_array_field(fields: Map<str, str>, key: str, err: Error) -> Vec<str> fails { Error } {
+    match field_raw(fields, key) {
+        .None => [],
+        .Some(raw) => {
+            if raw == "null" { return [] }
+            let .Some(elems) = scan_array(raw) else { fail err }
+            let out: Vec<str> = []
+            for elem in elems {
+                let .Some(s) = decode_str(elem) else { fail err }
+                out.push(s)
+            }
+            out
+        }
+    }
+}
+
+priv fn media_pointer_field(fields: Map<str, str>, key: str) -> Option<MediaPointer> fails { Error } {
+    match field_raw(fields, key) {
+        .None => .None,
+        .Some(raw) => {
+            if raw == "null" { return .None }
+            let .Some(obj) = scan_object(raw) else { fail .InvalidMetadata }
+            .Some(MediaPointer {
+                url: string_field(obj.clone(), "url", "", .InvalidMetadata)?,
+                key: string_field(obj.clone(), "key", "", .InvalidMetadata)?,
+                nonce: string_field(obj.clone(), "nonce", "", .InvalidMetadata)?,
+                hash: string_field(obj.clone(), "hash", "", .InvalidMetadata)?,
+            })
+        }
+    }
+}
+
+/// Parses and validates the vsk 0 content (Go: DecodeMetadata).
+pub fn decode_metadata(text: str) -> Metadata fails { Error } {
+    let .Some(raw) = scan_object(text) else { fail .InvalidMetadata }
+    let name = string_field(raw.clone(), "name", "".clone(), .InvalidMetadata)?
+    if name.len() == 0u64 || name.len() > MaxMetadataName { fail .InvalidMetadata }
+    let description = string_field(raw.clone(), "description", "".clone(), .InvalidMetadata)?
+    if description.len() > MaxMetadataDesc { fail .InvalidMetadata }
+    let expiration: u64 = match field_raw(raw.clone(), "message_expiration") {
+        .None => 0u64,
+        .Some(raw_value) => {
+            if raw_value == "null" {
+                0u64
+            } else {
+                let .Some(n) = decode_u64(raw_value) else { fail .InvalidMetadata }
+                n
+            }
+        }
+    }
+    Metadata {
+        name: name,
+        description: description,
+        relays: string_array_field(raw.clone(), "relays", .InvalidMetadata)?,
+        icon: media_pointer_field(raw.clone(), "icon")?,
+        banner: media_pointer_field(raw.clone(), "banner")?,
+        message_expiration: expiration,
+        custom: object_field(raw.clone(), "custom", .InvalidMetadata)?,
+    }
+}
+
+// ---- Channel metadata (vsk 2) ----
+
+/// The folded view of a Channel definition (Go: ChannelMetadata).
+/// channel_id is the edition's eid, not a content field; callers
+/// bind it after decode. `extra` carries every top-level field
+/// this revision does not interpret (view, topic, position,
+/// category, …) verbatim, so editors round-trip them (CORD-02 §6).
+pub struct ChannelMetadata {
+    pub channel_id: [u8; 32],
+    pub name: str,
+    pub private: bool,
+    pub deleted: bool,
+    pub custom: Map<str, str>,
+    pub extra: Map<str, str>,
+    /// Sealed form (CORD-03 §2): a Private Channel's metadata
+    /// carried encrypted under the Channel key; opening it is the
+    /// fold's job (a later slice).
+    pub sealed: str,
+    pub sealed_epoch: u64,
+    pub sealed_prev: Option<[u8; 32]>,
+    pub creator: Option<[u8; 32]>,
+    pub public_until: i64,
+}
+
+/// The top-level names the channel definition codec interprets; an
+/// Extra map can never shadow one of them (Go:
+/// channelDefinitionFields).
+priv fn is_channel_known_field(name: str) -> bool {
+    name == "name" || name == "private" || name == "deleted" || name == "custom"
+}
+
+/// Parses the vsk 2 content (Go: DecodeChannelMetadata).
+pub fn decode_channel_metadata(text: str) -> ChannelMetadata fails { Error } {
+    let .Some(raw) = scan_object(text) else { fail .InvalidChannelDefinition }
+    let name = string_field(raw.clone(), "name", "".clone(), .InvalidChannelDefinition)?
+    if name.len() == 0u64 || name.len() > MaxMetadataName { fail .InvalidChannelDefinition }
+    ChannelMetadata {
+        channel_id: [0u8; 32],
+        name: name,
+        private: bool_field(raw.clone(), "private", .InvalidChannelDefinition)?,
+        deleted: bool_field(raw.clone(), "deleted", .InvalidChannelDefinition)?,
+        custom: object_field(raw.clone(), "custom", .InvalidChannelDefinition)?,
+        extra: without_keys(raw.clone(), ["name".clone(), "private".clone(), "deleted".clone(), "custom".clone()]),
+        sealed: "".clone(),
+        sealed_epoch: 0u64,
+        sealed_prev: .None,
+        creator: .None,
+        public_until: 0i64,
+    }
+}
+
+/// Whether `s` is a CORD-04 §3 rank key: 1..32 bytes over
+/// 0-9A-Za-z, never ending in "0" (Go: ValidRankKey).
+pub fn valid_rank_key(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 32u64 { return false }
+    let b: [u8] = s
+    if b[b.len() - 1u64] == 48u8 { return false }
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// The CORD-03 §2 presentation hint the metadata carries ("chat"
+/// when absent, or when the stored value is not a non-empty
+/// string) (Go: ChannelMetadata.View).
+pub fn ChannelMetadata.view(m: ChannelMetadata) -> str {
+    match field_raw(m.extra.clone(), "view") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => if s.len() == 0u64 { "chat".clone() } else { s },
+                .None => "chat".clone(),
+            }
+        }
+        .None => "chat".clone(),
+    }
+}
+
+/// The protocol `category` field (CORD-03 §2); a malformed id
+/// reads as uncategorized (zero) (Go: ChannelMetadata.CategoryID).
+pub fn ChannelMetadata.category_id(m: ChannelMetadata) -> [u8; 32] {
+    match field_raw(m.extra.clone(), "category") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => parse_hex32_either_case(s) ?? [0u8; 32],
+                .None => [0u8; 32],
+            }
+        }
+        .None => [0u8; 32],
+    }
+}
+
+/// The rank-key `position` field (CORD-03 §2); a value that is not
+/// a rank key reads as absent (empty) (Go:
+/// ChannelMetadata.Position).
+pub fn ChannelMetadata.position(m: ChannelMetadata) -> str {
+    match field_raw(m.extra.clone(), "position") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => if valid_rank_key(s.clone()) { s } else { "".clone() },
+                .None => "".clone(),
+            }
+        }
+        .None => "".clone(),
+    }
+}
+
+/// The `topic` field (CORD-03 §2): a value of another type, empty,
+/// or past MaxMetadataTopic reads as absent (Go:
+/// ChannelMetadata.Topic).
+pub fn ChannelMetadata.topic(m: ChannelMetadata) -> str {
+    match field_raw(m.extra.clone(), "topic") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => if s.len() == 0u64 || s.len() > MaxMetadataTopic { "".clone() } else { s },
+                .None => "".clone(),
+            }
+        }
+        .None => "".clone(),
+    }
+}
+
+/// `view`, mapping the legacy `"voice": true` form to "voice" as
+/// CORD-03 §2 requires (Go: ChannelMetadata.ViewKind).
+pub fn ChannelMetadata.view_kind(m: ChannelMetadata) -> str {
+    let v = m.view()
+    if v == "forum" || v == "voice" { return v }
+    match field_raw(m.extra.clone(), "voice") {
+        .Some(raw) => if raw == "true" { "voice".clone() } else { "chat".clone() },
+        .None => "chat".clone(),
+    }
+}

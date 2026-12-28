@@ -1,9 +1,0 @@
-// Community fold. Ported from ../concord-go/pkg/community/ in Phase 5
-// (see docs/TODO.md). Scaffold only (Phase 0): no protocol logic yet.
-namespace concord.community
-
-pub fn scaffold_marker() -> str { "concord.community" }
-
-test "scaffold marker" {
-    assert scaffold_marker() == "concord.community"
-}

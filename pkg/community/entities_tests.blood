@@ -1,0 +1,126 @@
+// Ported from ../concord-go/pkg/community/timer_test.go
+// (TestMetadataMessageExpirationRoundTrip) and entity-accessor
+// behavior in entities.go.
+namespace concord.community
+
+priv fn entities_repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "metadata message expiration round trip" {
+    let meta = Metadata {
+        name: "Vector".clone(),
+        description: "hi".clone(),
+        relays: [],
+        icon: .None,
+        banner: .None,
+        message_expiration: 2592000u64,
+        custom: Map.new(),
+    }
+    let encoded = meta.encode()?
+    // The protocol field must be spelled exactly.
+    assert encoded == "{\"name\":\"Vector\",\"description\":\"hi\",\"message_expiration\":2592000}"
+    let decoded = decode_metadata(encoded.clone())?
+    assert decoded.name == "Vector"
+    assert decoded.description == "hi"
+    assert decoded.message_expiration == 2592000u64
+}
+
+test "metadata relays icon and custom round trip" {
+    let meta = Metadata {
+        name: "Vector".clone(),
+        description: "".clone(),
+        relays: ["wss://r.example".clone()],
+        icon: .Some(MediaPointer {
+            url: "https://blob.example/x".clone(),
+            key: "aa".clone(),
+            nonce: "bb".clone(),
+            hash: "cc".clone(),
+        }),
+        banner: .None,
+        message_expiration: 0u64,
+        custom: Map.new(),
+    }
+    let mut_meta = meta.clone()
+    mut_meta.custom.insert("armada.order".clone(), "{\"position\":3}".clone())
+    let encoded = mut_meta.encode()?
+    let decoded = decode_metadata(encoded)?
+    assert decoded.relays.len() == 1u64 && decoded.relays[0u64] == "wss://r.example"
+    match decoded.icon {
+        .Some(p) => {
+            assert p.url == "https://blob.example/x"
+            assert p.hash == "cc"
+        }
+        .None => { assert false },
+    }
+    match decoded.custom.get_view("armada.order") {
+        .Some(raw) => assert raw == "{\"position\":3}",
+        .None => { assert false },
+    }
+}
+
+test "metadata validation" {
+    let empty_name: bool = try { Metadata.new().encode()?; false } catch { Error.InvalidMetadata => true, _ => ? }
+    assert empty_name
+    let long_name = Metadata {
+        name: entities_repeat("x", 65u64),
+        description: "".clone(),
+        relays: [],
+        icon: .None,
+        banner: .None,
+        message_expiration: 0u64,
+        custom: Map.new(),
+    }
+    let long_rejected: bool = try { long_name.encode()?; false } catch { Error.InvalidMetadata => true, _ => ? }
+    assert long_rejected
+    let garbage: bool = try { decode_metadata("not json")?; false } catch { Error.InvalidMetadata => true, _ => ? }
+    assert garbage
+    let no_name: bool = try { decode_metadata("{\"description\":\"hi\"}")?; false } catch { Error.InvalidMetadata => true, _ => ? }
+    assert no_name
+}
+
+test "channel metadata accessors" {
+    let text = "{\"name\":\"discussions\",\"private\":false,\"view\":\"forum\",\"topic\":\"Release notes\",\"position\":\"a1\",\"category\":\"5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C\",\"voice\":true}"
+    let meta = decode_channel_metadata(text)?
+    assert meta.view() == "forum"
+    assert meta.view_kind() == "forum"
+    assert meta.topic() == "Release notes"
+    assert meta.position() == "a1"
+    assert meta.category_id() == [0x5cu8; 32]
+    assert !meta.private
+    assert !meta.deleted
+}
+
+test "channel metadata accessor fallbacks" {
+    // Legacy "voice": true maps to the voice view.
+    let legacy = decode_channel_metadata("{\"name\":\"lounge\",\"voice\":true}")?
+    assert legacy.view() == "chat"
+    assert legacy.view_kind() == "voice"
+    assert legacy.topic() == ""
+    assert legacy.position() == ""
+
+    // A rank key ending in "0" and a non-hex category read absent.
+    let bad = decode_channel_metadata("{\"name\":\"x\",\"position\":\"a0\",\"category\":\"zz\"}")?
+    assert bad.position() == ""
+    assert bad.category_id() == [0u8; 32]
+
+    // An over-long topic reads as absent.
+    let long_topic_text = "{\"name\":\"x\",\"topic\":\"${entities_repeat("t", 1025u64)}\"}"
+    let long_topic = decode_channel_metadata(long_topic_text)?
+    assert long_topic.topic() == ""
+
+    // A non-string view reads as chat.
+    let numeric_view = decode_channel_metadata("{\"name\":\"x\",\"view\":42}")?
+    assert numeric_view.view() == "chat"
+}
+
+test "channel metadata validation" {
+    let no_name: bool = try { decode_channel_metadata("{\"private\":true}")?; false } catch { Error.InvalidChannelDefinition => true, _ => ? }
+    assert no_name
+    let bad_private: bool = try { decode_channel_metadata("{\"name\":\"x\",\"private\":\"yes\"}")?; false } catch { Error.InvalidChannelDefinition => true, _ => ? }
+    assert bad_private
+    let garbage: bool = try { decode_channel_metadata("[]")?; false } catch { Error.InvalidChannelDefinition => true, _ => ? }
+    assert garbage
+}

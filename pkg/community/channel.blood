@@ -1,0 +1,115 @@
+// Channel definitions. Ported from
+// ../concord-go/pkg/community/channel.go (the sealed form lives
+// with the fold in a later slice).
+//
+// A ChannelDefinition is the full content of a vsk 2 edition:
+// every edit restates the whole definition, so a rename or
+// visibility flip is a convergent versioned edition rather than a
+// new Channel (CORD-03 §2).
+namespace concord.community
+
+/// Mints the random 32-byte channel_id a new Channel is created
+/// with (CORD-03 §2). The id never changes across visibility
+/// conversions (Go: NewChannelID).
+pub fn new_channel_id() -> [u8; 32] needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let id = random32()?
+    if eq32(id, [0u8; 32]) { fail .InvalidId }
+    id
+}
+
+/// Mints the independent secret of a newly privatised Channel
+/// (CORD-03 §2) (Go: NewChannelKey).
+pub fn new_channel_key() -> [u8; 32] needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let key = random32()?
+    if eq32(key, [0u8; 32]) { fail .InvalidId }
+    key
+}
+
+/// The full vsk 2 definition content. `extra` carries top-level
+/// fields this revision does not interpret (view, topic, position,
+/// category, and whatever a later revision adds) verbatim; encode
+/// appends them so an editor cannot strip another client's
+/// metadata (CORD-02 §6). Known fields are ignored here: the typed
+/// fields are the authority (Go: ChannelDefinition).
+@derive(Eq)
+pub struct ChannelDefinition {
+    pub name: str,
+    pub private: bool,
+    pub deleted: bool,
+    pub custom: Map<str, str>,
+    pub extra: Map<str, str>,
+}
+
+/// A named public ChannelDefinition with empty custom/extra maps.
+pub fn ChannelDefinition.new(name: str) -> ChannelDefinition {
+    ChannelDefinition {
+        name: name.clone(),
+        private: false,
+        deleted: false,
+        custom: Map.new(),
+        extra: Map.new(),
+    }
+}
+
+/// Validates and renders the entity content (Go:
+/// ChannelDefinition.Encode). Unknown Extra fields append after
+/// the known ones in sorted order, so two encodes of one state
+/// agree byte for byte; a malformed raw value is refused (Go's
+/// json.Valid check, approximated by the raw scanner).
+pub fn ChannelDefinition.encode(d: ChannelDefinition) -> str fails { Error } {
+    if d.name.len() == 0u64 || d.name.len() > MaxMetadataName { fail .InvalidChannelDefinition }
+    let out = "{"
+    out.push(quote_str("name"))
+    out.push(":")
+    out.push(quote_str(d.name))
+    out.push(",")
+    out.push(quote_str("private"))
+    out.push(":")
+    out.push(if d.private { "true".clone() } else { "false".clone() })
+    if d.deleted {
+        out.push(",")
+        out.push(quote_str("deleted"))
+        out.push(":true")
+    }
+    if d.custom.len() > 0u64 {
+        out.push(",")
+        out.push(quote_str("custom"))
+        out.push(":")
+        out.push(render_object(d.custom.clone()))
+    }
+    for k in sorted_keys(d.extra.clone()) {
+        if is_channel_known_field(k.clone()) { continue }
+        let raw = field_raw(d.extra.clone(), k.clone()) ?? "".clone()
+        if !valid_json_text(raw.clone()) { fail .InvalidChannelDefinition }
+        out.push(",")
+        out.push(quote_str(k))
+        out.push(":")
+        out.push(raw)
+    }
+    out.push("}")
+    out
+}
+
+/// Builds the relay-ready vsk 2 edition rumor for a definition
+/// change (Go: ChannelRumor). The caller seals it plaintext on
+/// the Control Plane; the owner needs no vac, a MANAGE_CHANNELS
+/// holder cites their Grant.
+pub fn channel_rumor(actor: nostr.PubKey, channel_id: [u8; 32], version: u64, prev: Option<[u8; 32]>, def: ChannelDefinition, vac: Option<Vac>, created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let content = bytes_of(def.encode()?)
+    edition_rumor(actor, VskChannel, channel_id, version, prev, content, vac, created_at)?
+}
+
+/// The Roles v2 form (CORD-04 §1): every Control edition in a
+/// switched Community is marked, including Channel metadata
+/// (Go: ChannelRumorMarked).
+pub fn channel_rumor_marked(actor: nostr.PubKey, channel_id: [u8; 32], version: u64, prev: Option<[u8; 32]>, def: ChannelDefinition, vac: Option<Vac>, eb: [u8; 32], created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let content = bytes_of(def.encode()?)
+    edition_rumor_marked(actor, VskChannel, channel_id, version, prev, content, vac, eb, created_at)?
+}
+
+/// The epoch a privatisation mints at: the first is epoch 1 and
+/// each later one climbs (with Go's u64 wrap at the unreachable
+/// maximum) (Go: NextChannelEpoch).
+pub fn next_channel_epoch(current: u64) -> u64 {
+    if current == std.u64.MAX { 0u64 } else { current + 1u64 }
+}

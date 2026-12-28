@@ -1,0 +1,149 @@
+// Ported from ../concord-go/pkg/community/channel_test.go
+// (the definition codec tests; the lifecycle test folds through
+// State and lands with the fold slice).
+namespace concord.community
+
+test "channel definition encode" {
+    let empty_rejected: bool = try { ChannelDefinition.new("".clone()).encode()?; false } catch { Error.InvalidChannelDefinition => true, _ => ? }
+    assert empty_rejected
+
+    let long_text = ""
+    for _ in 0..65u64 { long_text.push("x") }
+    let long_rejected: bool = try { ChannelDefinition.new(long_text).encode()?; false } catch { Error.InvalidChannelDefinition => true, _ => ? }
+    assert long_rejected
+
+    let public_def = ChannelDefinition.new("general".clone())
+    assert public_def.encode()? == "{\"name\":\"general\",\"private\":false}"
+
+    let deleted_def = ChannelDefinition {
+        name: "secret".clone(),
+        private: true,
+        deleted: true,
+        custom: Map.new(),
+        extra: Map.new(),
+    }
+    assert deleted_def.encode()? == "{\"name\":\"secret\",\"private\":true,\"deleted\":true}"
+
+    assert next_channel_epoch(0u64) == 1u64
+    assert next_channel_epoch(1u64) == 2u64
+}
+
+test "new channel id and key are non-zero" {
+    provide { std.sys.Random.Live } {
+        let id = new_channel_id()?
+        assert id != [0u8; 32]
+        let key = new_channel_key()?
+        assert key != [0u8; 32]
+    }
+}
+
+test "channel definition round trips unknown fields" {
+    // CORD-02 §6: fields this revision does not interpret must
+    // survive a re-encode.
+    let content = "{\"name\":\"discussions\",\"private\":false,\"view\":\"forum\",\"topic\":\"Release notes\",\"cursor\":42,\"custom\":{\"armada.order\":{\"position\":3}}}"
+    let meta = decode_channel_metadata(content)?
+    match field_raw(meta.extra.clone(), "view") {
+        .Some(raw) => assert raw == "\"forum\"",
+        .None => { assert false },
+    }
+    match field_raw(meta.extra.clone(), "topic") {
+        .Some(raw) => assert raw == "\"Release notes\"",
+        .None => { assert false },
+    }
+    match field_raw(meta.extra.clone(), "cursor") {
+        .Some(raw) => assert raw == "42",
+        .None => { assert false },
+    }
+    match field_raw(meta.extra.clone(), "name") {
+        .Some(_) => { assert false },
+        .None => {}
+    }
+    match meta.custom.get_view("armada.order") {
+        .Some(raw) => assert raw == "{\"position\":3}",
+        .None => { assert false },
+    }
+
+    // Restate with the folded Extra/Custom carried across.
+    let def = ChannelDefinition {
+        name: "renamed".clone(),
+        private: meta.private,
+        deleted: false,
+        custom: meta.custom.clone(),
+        extra: meta.extra.clone(),
+    }
+    let renamed = decode_channel_metadata(def.encode()?)?
+    assert renamed.name == "renamed"
+    assert renamed.view() == "forum"
+    assert renamed.topic() == "Release notes"
+    match renamed.custom.get_view("armada.order") {
+        .Some(raw) => assert raw == "{\"position\":3}",
+        .None => { assert false },
+    }
+}
+
+test "channel definition extra cannot shadow known fields" {
+    let extra: Map<str, str> = Map.new()
+    extra.insert("name".clone(), "\"evil\"".clone())
+    extra.insert("private".clone(), "true".clone())
+    extra.insert("custom".clone(), "{\"x\":1}".clone())
+    extra.insert("view".clone(), "\"forum\"".clone())
+    let def = ChannelDefinition {
+        name: "general".clone(),
+        private: false,
+        deleted: false,
+        custom: Map.new(),
+        extra: extra,
+    }
+    let meta = decode_channel_metadata(def.encode()?)?
+    assert meta.name == "general"
+    assert !meta.private
+    assert meta.custom.len() == 0u64
+    match field_raw(meta.extra.clone(), "view") {
+        .Some(raw) => assert raw == "\"forum\"",
+        .None => { assert false },
+    }
+
+    // Unknown fields encode in sorted order (deterministic).
+    let extra2: Map<str, str> = Map.new()
+    extra2.insert("b".clone(), "1".clone())
+    extra2.insert("a".clone(), "2".clone())
+    let def2 = ChannelDefinition {
+        name: "x".clone(),
+        private: false,
+        deleted: false,
+        custom: Map.new(),
+        extra: extra2,
+    }
+    let first = def2.encode()?
+    let second = def2.encode()?
+    assert first == second
+    assert first == "{\"name\":\"x\",\"private\":false,\"a\":2,\"b\":1}"
+
+    // A malformed raw extra value is refused.
+    let bad_extra: Map<str, str> = Map.new()
+    bad_extra.insert("view".clone(), "{".clone())
+    let bad_def = ChannelDefinition {
+        name: "x".clone(),
+        private: false,
+        deleted: false,
+        custom: Map.new(),
+        extra: bad_extra,
+    }
+    let rejected: bool = try { bad_def.encode()?; false } catch { Error.InvalidChannelDefinition => true, _ => ? }
+    assert rejected
+}
+
+test "channel rumor shape" {
+    let actor = nostr.PubKey { bytes: [0x42u8; 32] }
+    let channel_id: [u8; 32] = [0x5cu8; 32]
+    let def = ChannelDefinition.new("general".clone())
+    let rumor = channel_rumor(actor, channel_id, 1u64, .None, def, .None, nostr.Timestamp { secs: 1i64 })?
+    assert rumor.check_id()
+    let (edition, _hash) = verify_edition(rumor.clone())?
+    assert edition.vsk == VskChannel
+    assert edition.eid == channel_id
+    assert edition.version == 1u64
+    let meta = decode_channel_metadata(str_of(edition.content))?
+    assert meta.name == "general"
+    assert !meta.private
+}

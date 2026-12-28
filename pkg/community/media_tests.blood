@@ -1,0 +1,106 @@
+// Ported from ../concord-go/pkg/community/media_test.go:
+// AES-256-GCM with 12- and 16-byte nonces, plus Vector's golden
+// attachment vectors.
+namespace concord.community
+
+priv fn media_key_bytes() -> Vec<u8> {
+    let key: Vec<u8> = []
+    let i = 0u64
+    while i < 32u64 {
+        key.push(i.to_u8())
+        i += 1u64
+    }
+    key
+}
+
+priv fn media_nonce_bytes(n: u64) -> Vec<u8> {
+    let nonce: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        nonce.push((i + 1u64).to_u8())
+        i += 1u64
+    }
+    nonce
+}
+
+priv fn media_seal(key: Vec<u8>, nonce: Vec<u8>, plain: Vec<u8>) -> Vec<u8> {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { k[i] = key[i] }
+    gcm_seal(k, nonce, plain)
+}
+
+priv fn media_plain_head() -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 1u8, 2u8, 3u8]
+}
+
+test "decrypt media accepts 12 and 16 byte nonces" {
+    let key = media_key_bytes()
+    let plain = media_plain_head()
+    let hash = hex32(std.crypto.sha256(plain))
+    let nonce_sizes: Vec<u64> = [12u64, 16u64]
+    for nonce_size in nonce_sizes {
+        let nonce = media_nonce_bytes(nonce_size)
+        let blob = media_seal(key.clone(), nonce.clone(), plain.clone())
+        let got = decrypt_media(blob.clone(), std.enc.hex_str(key), std.enc.hex_str(nonce), hash.clone())?
+        assert got == plain
+
+        // A client that hashes the ciphertext still verifies.
+        let cipher_hash = hex32(std.crypto.sha256(blob.clone()))
+        let got2 = decrypt_media(blob.clone(), std.enc.hex_str(key), std.enc.hex_str(nonce), cipher_hash)?
+        assert got2 == plain
+
+        // A hash mismatch must fail closed.
+        let bad_hash: bool = try { decrypt_media(blob.clone(), std.enc.hex_str(key), std.enc.hex_str(nonce), "00")?; false } catch { Error.MediaDecrypt => true, _ => ? }
+        assert bad_hash
+
+        // A wrong key must fail closed.
+        let wrong = [0u8; 32]
+        let wrong_view: [u8] = wrong
+        let bad_key: bool = try { decrypt_media(blob.clone(), std.enc.hex_str(wrong_view), std.enc.hex_str(nonce), hash.clone())?; false } catch { Error.MediaDecrypt => true, _ => ? }
+        assert bad_key
+    }
+}
+
+test "encrypt media uses 16 byte nonce" {
+    provide { std.sys.Random.Live } {
+        let plain: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 1u8, 2u8, 3u8]
+        let (blob, key, nonce, hash) = encrypt_media(plain.clone())?
+        let raw_nonce = nostr.hex_decode(nonce.clone())?
+        assert raw_nonce.len() == MediaNonceLen
+        let got = decrypt_media(blob, key, nonce, hash)?
+        assert got == plain
+    }
+}
+
+test "decrypt media vector vectors" {
+    // Ciphertexts pinned by Vector's attachment tests: key
+    // 0x00..0x1f, nonce a0..af, plaintext of n bytes of (i*7+3).
+    let key_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let nonce_hex = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+    let cases: Vec<(u64, str)> = [
+        (0u64, "022f841c702b66b0bec8111f67de221d"),
+        (1u64, "292017643f9281af327f9487e3df3e3d7c"),
+        (16u64, "29a932a407ebe042f8dc56e1ba4ae8fc890ce0e3fa7321a07ba4f5bedc8e26e7"),
+    ]
+    for (n, ct_hex) in cases {
+        let plain: Vec<u8> = []
+        let i = 0u64
+        while i < n {
+            plain.push(((i * 7u64 + 3u64) % 256u64).to_u8())
+            i += 1u64
+        }
+        let blob = nostr.hex_decode(ct_hex)?
+        let hash = hex32(std.crypto.sha256(plain.clone()))
+        let got = decrypt_media(blob, key_hex.clone(), nonce_hex.clone(), hash)?
+        assert got == plain
+    }
+}
+
+test "media hash matches forms" {
+    let blob: Vec<u8> = [1u8, 2u8, 3u8]
+    let sum = std.crypto.sha256(blob)
+    assert media_digest_matches("", sum)
+    assert media_hash_matches(hex32(sum), blob)
+    // Uppercase hex compares equal-fold.
+    assert media_digest_matches("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", [0xaau8; 32])
+}

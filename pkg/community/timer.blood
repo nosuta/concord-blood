@@ -1,0 +1,50 @@
+// Disappearing-messages timer notices. Ported from
+// ../concord-go/pkg/community/timer.go (CORD-08 §4): the
+// informational Chat rumor staff post after changing the
+// Community's timer. It never carries an expiration itself.
+namespace concord.community
+
+/// The Chat-plane rumour staff post after changing the timer.
+pub const KindTimerNotice: nostr.Kind = nostr.Kind { v: 1740u16 }
+
+/// The tag that carries the timer in seconds; "0" means off.
+pub const TagTimer: str = "timer"
+
+/// Builds the timer notice for one Channel: channel/epoch bound,
+/// ms-stamped, empty content (Go: TimerNoticeRumor).
+pub fn timer_notice_rumor(actor: nostr.PubKey, channel_id: [u8; 32], epoch: u64, timer_seconds: u64, at: concord.wire.Millis) -> nostr.Event fails { Error } {
+    if at.v < 0i64 { fail .Timestamp }
+    let rumor = nostr.Event {
+        id: nostr.ZeroID,
+        pubkey: actor,
+        created_at: nostr.Timestamp { secs: at.v / 1000i64 },
+        kind: KindTimerNotice,
+        tags: nostr.Tags { items: [
+            nostr.Tag { items: ["channel", hex32(channel_id)] },
+            nostr.Tag { items: ["epoch", concord.wire.tag_number(epoch)] },
+            nostr.Tag { items: [TagTimer.clone(), concord.wire.tag_number(timer_seconds)] },
+            concord.wire.ms(at),
+        ] },
+        content: "".clone(),
+        sig: nostr.ZeroSig,
+    }
+    let out = rumor.clone()
+    out.id = out.get_id()
+    out
+}
+
+/// Reads the timer-seconds value from a timer notice (Go:
+/// TimerOf).
+pub fn timer_of(rumor: nostr.Event) -> Option<u64> {
+    for tag in rumor.tags.items {
+        if tag.items.len() != 2u64 || tag.items[0u64] != TagTimer { continue }
+        let value: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[1u64].clone())?) } catch {
+            _ => .None,
+        }
+        match value {
+            .Some(n) => return .Some(n),
+            .None => {}
+        }
+    }
+    .None
+}

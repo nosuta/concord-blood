@@ -1,0 +1,35 @@
+// Ported from ../concord-go/pkg/community/derive_golden_test.go:
+// the frozen CORD-02 A.6 coordinate derivations, cross-checked
+// against vector-core's golden vectors.
+namespace concord.community
+
+test "coordinate golden vectors" {
+    let cid: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        cid[i] = (255u64 - i).to_u8()
+        i += 1u64
+    }
+    let member = nostr.PubKey { bytes: [0x11u8; 32] }
+    assert hex32(grant_locator(cid, member)) == "fd2f88cc7f1eb8d7d862c91dc22afe700c358d1845158b3f353b769ce4898e35"
+    assert hex32(banlist_locator(cid)) == "88089214afae6d3c412fd817ada44d6df4d485a53565646471e74476397693c9"
+    assert hex32(invite_registry_locator(cid, member)) == "f4ae29994165767bac23e8dce630f81b926d2c8aa150e5cbf0bdf75865e8379a"
+}
+
+test "locators bind their inputs" {
+    let cid: [u8; 32] = [0xaau8; 32]
+    let alt: [u8; 32] = [0xbbu8; 32]
+    let member = nostr.PubKey { bytes: [0x11u8; 32] }
+    let other = nostr.PubKey { bytes: [0x22u8; 32] }
+    assert everyone_locator(cid) != everyone_locator(alt)
+    assert edition_binding(cid) != everyone_locator(cid)
+    assert grant_locator(cid, member) != grant_locator(cid, other)
+    assert sync_locator(cid, member.bytes) != writers_locator(cid, member.bytes)
+    assert tenure_locator(cid, member, other) != tenure_locator(cid, other, member)
+    assert acl_locator(cid, alt, AclRole, member.bytes) != acl_locator(cid, alt, AclMember, member.bytes)
+    assert writer_scope(member.bytes) != certifier_scope(member.bytes)
+    assert writer_scope(member.bytes) != history_scope(member.bytes)
+    // The digest changes with the writer epoch and writer.
+    assert writer_cert_digest(cid, alt, 1u64, member) != writer_cert_digest(cid, alt, 2u64, member)
+    assert writer_cert_digest(cid, alt, 1u64, member) != writer_cert_digest(cid, alt, 1u64, other)
+}

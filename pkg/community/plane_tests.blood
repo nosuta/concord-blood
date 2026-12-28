@@ -1,0 +1,103 @@
+// Plane derivation vectors (Go: plane.go exercised through the
+// community tests there).
+namespace concord.community
+
+priv fn plane_owner_key() -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 1u8
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "control keys split view" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let access = new_access(plane_owner_key().public_key())?
+        let staff = control_keys(access.clone())?
+        let member_access = access.member_view()
+        let member = control_keys(member_access.clone())?
+        // Same read conversation key and staff address; only the
+        // staff view holds the write key.
+        assert staff.address == access.control_pk
+        assert member.address == access.control_pk
+        assert staff.conv_key == member.conv_key
+        match staff.write_key {
+            .Some(sk) => assert sk.public_key() == access.control_pk,
+            .None => { assert false },
+        }
+        assert member.write_key is .None
+        let staff_set = staff.key_set()?
+        assert staff_set.public_key == access.control_pk
+        let member_rejected: bool = try { member.key_set()?; false } catch { Error.ReadOnly => true, _ => ? }
+        assert member_rejected
+        // The read view never writes.
+        assert !member.read_view().can_write()
+    }
+}
+
+test "guestbook and join inbox keys" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let access = new_access(plane_owner_key().public_key())?
+        let g1 = guestbook_keys(access.clone())?
+        let g2 = guestbook_keys(access.clone())?
+        assert g1.address == g2.address
+        assert g1.conv_key == g2.conv_key
+
+        let inbox = join_inbox_keys(access.clone())?
+        assert inbox.address != g1.address
+        // A member view holds no control root: no inbox keys.
+        let member_rejected: bool = try { join_inbox_keys(access.member_view())?; false } catch { Error.NoControlRoot => true, _ => ? }
+        assert member_rejected
+    }
+}
+
+test "channel secret selection and chat keys" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let access = new_access(plane_owner_key().public_key())?
+        let public_ch = Channel { id: [0x5cu8; 32], private: false, key: .None, epoch: 0u64 }
+        let (secret, epoch) = channel_secret(access.clone(), public_ch.clone())?
+        assert secret == access.community_root
+        assert epoch == access.root_epoch
+
+        let private_ch = Channel { id: [0x5cu8; 32], private: true, key: .Some([0x77u8; 32]), epoch: 3u64 }
+        let (secret2, epoch2) = channel_secret(access.clone(), private_ch.clone())?
+        assert secret2 == [0x77u8; 32]
+        assert epoch2 == 3u64
+
+        let keyless = Channel { id: [0x5cu8; 32], private: true, key: .None, epoch: 1u64 }
+        let keyless_rejected: bool = try { channel_secret(access.clone(), keyless)?; false } catch { Error.InvalidChannelKey => true, _ => ? }
+        assert keyless_rejected
+
+        let chat1 = chat_keys(access.clone(), public_ch.clone())?
+        let chat2 = chat_keys(access.clone(), public_ch.clone())?
+        assert chat1.address == chat2.address
+        let rotated = Channel { id: [0x5cu8; 32], private: true, key: .Some([0x77u8; 32]), epoch: 4u64 }
+        let chat3 = chat_keys(access.clone(), rotated)?
+        assert chat3.address != chat1.address
+
+        // Writer and access planes derive from the same secret pair.
+        let access_plane = channel_access_keys(access.clone(), public_ch.clone())?
+        assert access_plane.address != chat1.address
+        let writer_plane = channel_writer_keys([0x99u8; 32], public_ch.clone(), 1u64)?
+        assert writer_plane.address != chat1.address
+        assert writer_plane.address != access_plane.address
+    }
+}
+
+test "plane seal kinds" {
+    assert plane_seal_kind(PlaneControl)? == concord.giftwrap.KindSealPlaintext
+    assert plane_seal_kind(PlaneChat)? == concord.giftwrap.KindSealEncrypted
+    assert plane_seal_kind(PlaneGuestbook)? == concord.giftwrap.KindSealEncrypted
+    let rejected: bool = try { plane_seal_kind(99u64)?; false } catch { Error.InvalidPlane => true, _ => ? }
+    assert rejected
+}
+
+test "wrap owner keys deterministic" {
+    provide { nostr.Shim } {
+        let addr = nostr.PubKey { bytes: [0x42u8; 32] }
+        let rumor_id: [u8; 32] = [0x01u8; 32]
+        let k1 = wrap_owner_keys(plane_owner_key(), addr, rumor_id)?
+        let k2 = wrap_owner_keys(plane_owner_key(), addr, rumor_id)?
+        assert k1.address == k2.address
+        let other = wrap_owner_keys(plane_owner_key(), addr, [0x02u8; 32])?
+        assert other.address != k1.address
+    }
+}

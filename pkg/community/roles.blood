@@ -1,0 +1,144 @@
+// Roles and permissions. Ported from
+// ../concord-go/pkg/community/roles.go.
+//
+// Permission bits are frozen by CORD-04 §3; retired bits are never
+// reused. Role and Grant are the vsk 1 / vsk 3 entity views; the
+// roster that folds them lands with the fold.
+namespace concord.community
+
+/// Permission bits (CORD-04 §3). Bits 13..26 are the channel
+/// permissions; per-channel overwrites may carry only OverwriteMask.
+pub const PermManageRoles: u64 = 1u64 << 0u64
+pub const PermManageChannels: u64 = 1u64 << 1u64
+pub const PermManageMetadata: u64 = 1u64 << 2u64
+pub const PermKick: u64 = 1u64 << 3u64
+pub const PermBan: u64 = 1u64 << 4u64
+pub const PermManageMessages: u64 = 1u64 << 5u64
+pub const PermCreateInvite: u64 = 1u64 << 6u64
+pub const PermViewAuditLog: u64 = 1u64 << 8u64
+pub const PermMentionEveryone: u64 = 1u64 << 9u64
+pub const PermPinMessages: u64 = 1u64 << 11u64
+pub const PermViewChannel: u64 = 1u64 << 13u64
+pub const PermSendMessages: u64 = 1u64 << 14u64
+pub const PermSendInThreads: u64 = 1u64 << 15u64
+pub const PermAttachFiles: u64 = 1u64 << 16u64
+pub const PermAddReactions: u64 = 1u64 << 17u64
+pub const PermReadMessageHist: u64 = 1u64 << 18u64
+pub const PermConnect: u64 = 1u64 << 19u64
+pub const PermSpeak: u64 = 1u64 << 20u64
+pub const PermVideo: u64 = 1u64 << 21u64
+pub const PermPrioritySpeaker: u64 = 1u64 << 22u64
+pub const PermMuteMembers: u64 = 1u64 << 23u64
+pub const PermDeafenMembers: u64 = 1u64 << 24u64
+pub const PermMoveMembers: u64 = 1u64 << 25u64
+pub const PermModerateMembers: u64 = 1u64 << 26u64
+pub const PermManageNicknames: u64 = 1u64 << 28u64
+pub const PermChangeNickname: u64 = 1u64 << 29u64
+
+/// The bits a channel overwrite may carry (CORD-04 §8): MANAGE_MESSAGES
+/// plus the channel permissions, bits 13 to 26 (Go: OverwriteMask).
+pub const OverwriteMask: u64 = PermManageMessages | PermViewChannel | PermSendMessages | PermSendInThreads | PermAttachFiles | PermAddReactions | PermReadMessageHist | PermConnect | PermSpeak | PermVideo | PermPrioritySpeaker | PermMuteMembers | PermDeafenMembers | PermMoveMembers | PermModerateMembers
+
+/// What the switching edition's @everyone holds (CORD-04 §3): the
+/// chat and voice basics every member starts with (Go:
+/// EveryoneDefaultPerms).
+pub const EveryoneDefaultPerms: u64 = PermViewChannel | PermSendMessages | PermSendInThreads | PermAttachFiles | PermAddReactions | PermReadMessageHist | PermConnect | PermSpeak | PermVideo | PermChangeNickname
+
+/// The normative bits whose actions land as Control editions; their
+/// holders (plus the owner) are staff (CORD-04 §3) (Go: StaffBits).
+pub const StaffBits: u64 = PermManageRoles | PermManageChannels | PermManageMetadata | PermBan | PermCreateInvite | PermPinMessages
+
+/// A v1 Role: a named permission bundle at a position. On Roles v2
+/// the same view is projected from a vsk 13 Role: rank_key is the
+/// authority order (lower is higher) and position its ordinal among
+/// the current Roles (Go: Role).
+@derive(Eq)
+pub struct Role {
+    pub role_id: [u8; 32],
+    pub name: str,
+    pub position: u32,
+    pub permissions: u64,
+    pub scope_server: bool,
+    /// Valid when scope_server is false.
+    pub scope_chan: [u8; 32],
+    pub color: u32,
+    /// Roles v2 fields (CORD-04 §2). Empty on a legacy vsk 1 Role.
+    pub rank_key: str,
+    pub display: bool,
+    pub mentionable: bool,
+    pub deleted: bool,
+}
+
+/// A Grant: a member's roles, optionally carrying the staff write
+/// key as pairwise ciphertext (delivery, never authority) (Go:
+/// Grant, vsk 3).
+@derive(Eq)
+pub struct Grant {
+    pub member: nostr.PubKey,
+    pub role_ids: Vec<[u8; 32]>,
+    pub control_wrap: Vec<u8>,
+}
+
+/// Parses the decimal string form of a permission set (normative,
+/// CORD-04 §3) (Go: ParsePermissions, string case). A leading '+'
+/// is accepted, as strconv.ParseUint accepts it; overflow is not.
+pub fn parse_permissions_str(s: str) -> u64 fails { Error } {
+    let b: [u8] = s
+    let start = if b.len() > 0u64 && b[0u64] == 43u8 { 1u64 } else { 0u64 }
+    if start >= b.len() { fail .InvalidPermissions }
+    let n: u64 = 0u64
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { fail .InvalidPermissions }
+        let d = (c - 48u8).to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { fail .InvalidPermissions }
+        n = n * 10u64 + d
+        i += 1u64
+    }
+    n
+}
+
+/// Parses a permission set from its JSON content form: the decimal
+/// string (normative) or a bare whole number (legacy) (Go:
+/// ParsePermissions). The bare-number case follows Go's float64
+/// path, precision loss above 2^53 included.
+pub fn parse_permissions_raw(raw: str) -> u64 fails { Error } {
+    let b: [u8] = raw
+    if b.len() > 0u64 && b[0u64] == 34u8 {
+        let .Some(s) = decode_str(raw) else { fail .InvalidPermissions }
+        return parse_permissions_str(s)?
+    }
+    let value: Option<f64> = try { .Some(std.json.decode<f64>(raw)?) } catch {
+        _ => .None,
+    }
+    let .Some(n) = value else { fail .InvalidPermissions }
+    if n < 0.0 || n != std.f64.trunc(n) || n > 18446744073709551615.0 { fail .InvalidPermissions }
+    n.to_u64()
+}
+
+/// A non-stream coordinate: the raw 32-byte HKDF output for a label,
+/// never normalized into a pubkey (CORD-02 A.6) (Go:
+/// coordinateLocator). The inputs are fixed-width ids, so the
+/// derivation cannot fail; on the unreachable error the zero
+/// coordinate answers, as Go does.
+pub fn coordinate_locator(label: str, secret: [u8; 32], id: [u8; 32]) -> [u8; 32] {
+    let s: [u8] = secret
+    let i: [u8] = id
+    let out: Option<[u8; 32]> = try { .Some(concord.ckdf.derive32(s, i, label, .None)?) } catch {
+        _ => .None,
+    }
+    out ?? [0u8; 32]
+}
+
+/// A member's Grant coordinate (CORD-02 A.6: "concord/grant",
+/// secret = community_id, id = member_xonly) (Go: GrantLocator).
+pub fn grant_locator(community_id: [u8; 32], member: nostr.PubKey) -> [u8; 32] {
+    coordinate_locator("concord/grant", community_id, member.bytes)
+}
+
+/// The singleton Banlist coordinate (CORD-04 §4) (Go:
+/// BanlistLocator).
+pub fn banlist_locator(community_id: [u8; 32]) -> [u8; 32] {
+    coordinate_locator("concord/banlist", community_id, [0u8; 32])
+}

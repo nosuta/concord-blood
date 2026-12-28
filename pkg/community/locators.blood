@@ -1,0 +1,144 @@
+// Entity coordinates. Ported from
+// ../concord-go/pkg/community/locators.go.
+//
+// Every derivation below is frozen by CORD-02 Appendix A.6 and
+// bound to the community_id alone, so a fresh joiner derives the
+// same addresses as a founding member. The plane derivations that
+// also live in Go's locators.go (ChannelAccessKeys,
+// ChannelWriterKeys, WrapOwnerKeys) are in plane.blood here, with
+// the Channel and PlaneKeys types they return.
+namespace concord.community
+
+/// The @everyone Role coordinate label (CORD-02 A.6).
+pub const LabelEveryone: str = "concord/everyone"
+
+/// The per-(scope, kind, target) overwrite coordinate label.
+pub const LabelAcl: str = "concord/acl"
+
+/// The Channel-sync coordinate label.
+pub const LabelSync: str = "concord/sync"
+
+/// The Writers ledger coordinate label.
+pub const LabelWriters: str = "concord/writers"
+
+/// The per-(member, sealer) Tenure coordinate label.
+pub const LabelTenure: str = "concord/tenure"
+
+/// What a marked edition names in `eb` to bind itself to its
+/// Community (CORD-04 §1).
+pub const LabelEditionBinding: str = "concord/edition-binding"
+
+/// A Channel's access plane, where key deliveries ride (CORD-03 §5).
+pub const LabelChannelAccess: str = "concord/channel-access"
+
+/// A restricted Channel's writer address and wrap signer (CORD-03 §1).
+pub const LabelChannelWriter: str = "concord/channel-writer"
+
+/// Derives the deterministic `p` key of an author's own wrap
+/// (CORD-01 §Deletions).
+pub const LabelWrapOwner: str = "concord/wrap-owner"
+
+/// Derives the CORD-09 Join Inbox keypair from the staff-held
+/// control_root, bound to the Community and its root epoch.
+pub const LabelJoinInbox: str = "concord/join-inbox"
+
+/// The @everyone coordinate (CORD-04 §2): the one coordinate that
+/// holds @everyone alone (Go: EveryoneLocator).
+pub fn everyone_locator(community_id: [u8; 32]) -> [u8; 32] {
+    coordinate_locator(LabelEveryone, community_id, [0u8; 32])
+}
+
+/// The value a marked edition carries in `eb` (CORD-04 §1); a reader
+/// refuses a marked edition bound to another Community (Go:
+/// EditionBinding).
+pub fn edition_binding(community_id: [u8; 32]) -> [u8; 32] {
+    coordinate_locator(LabelEditionBinding, community_id, [0u8; 32])
+}
+
+/// What an overwrite targets (CORD-04 §8). The kind is hashed with
+/// the target bytes, so a Role and a member that share 32 bytes
+/// never share an overwrite (Go: ACLTargetKind).
+pub const AclEveryone: str = "everyone"
+pub const AclRole: str = "role"
+pub const AclMember: str = "member"
+
+/// One overwrite's coordinate (CORD-02 A.6):
+/// id = SHA-256(scope ‖ SHA-256(utf8(kind) ‖ target)), then the
+/// concord/acl HKDF under the community_id. For kind "everyone"
+/// callers pass EveryoneLocator(community_id) as the target, never
+/// zeroes (Go: ACLLocator).
+pub fn acl_locator(community_id: [u8; 32], scope: [u8; 32], kind: str, target: [u8; 32]) -> [u8; 32] {
+    let inner_data: Vec<u8> = []
+    let kind_bytes: [u8] = kind
+    for x in kind_bytes { inner_data.push(x) }
+    for x in target { inner_data.push(x) }
+    let inner = std.crypto.sha256(inner_data)
+    let id_data: Vec<u8> = []
+    for x in scope { id_data.push(x) }
+    for x in inner { id_data.push(x) }
+    let id = std.crypto.sha256(id_data)
+    coordinate_locator(LabelAcl, community_id, id)
+}
+
+/// A Channel's sync coordinate (CORD-04 §8) (Go: SyncLocator).
+pub fn sync_locator(community_id: [u8; 32], channel_id: [u8; 32]) -> [u8; 32] {
+    coordinate_locator(LabelSync, community_id, channel_id)
+}
+
+/// A restricted Channel's Writers ledger coordinate (CORD-03 §1)
+/// (Go: WritersLocator).
+pub fn writers_locator(community_id: [u8; 32], channel_id: [u8; 32]) -> [u8; 32] {
+    coordinate_locator(LabelWriters, community_id, channel_id)
+}
+
+/// A member's Tenure coordinate from one sealer (CORD-04 §9)
+/// (Go: TenureLocator).
+pub fn tenure_locator(community_id: [u8; 32], member: nostr.PubKey, sealer: nostr.PubKey) -> [u8; 32] {
+    let pair: Vec<u8> = []
+    for x in member.bytes { pair.push(x) }
+    for x in sealer.bytes { pair.push(x) }
+    let id = std.crypto.sha256(pair)
+    coordinate_locator(LabelTenure, community_id, id)
+}
+
+/// The CORD-02 A.7 scope hashes: sha256(utf8(string) ‖ channel_id).
+/// They bind a delivered blob to the Channel it was minted for
+/// (Go: scopeHash).
+priv fn scope_hash(label: str, channel_id: [u8; 32]) -> [u8; 32] {
+    let data: Vec<u8> = []
+    let label_bytes: [u8] = label
+    for x in label_bytes { data.push(x) }
+    for x in channel_id { data.push(x) }
+    std.crypto.sha256(data)
+}
+
+/// Binds a restricted Channel's writer-key deliveries (CORD-03 §1)
+/// (Go: WriterScope).
+pub fn writer_scope(channel_id: [u8; 32]) -> [u8; 32] {
+    scope_hash("concord/writer-scope", channel_id)
+}
+
+/// Binds a restricted Channel's certifier-secret deliveries
+/// (CORD-03 §1) (Go: CertifierScope).
+pub fn certifier_scope(channel_id: [u8; 32]) -> [u8; 32] {
+    scope_hash("concord/certifier-scope", channel_id)
+}
+
+/// Binds a Channel's read-only history deliveries (CORD-03 §5)
+/// (Go: HistoryScope).
+pub fn history_scope(channel_id: [u8; 32]) -> [u8; 32] {
+    scope_hash("concord/history-scope", channel_id)
+}
+
+/// The digest a writer certificate signs (CORD-03 §1) (Go:
+/// WriterCertDigest).
+pub fn writer_cert_digest(community_id: [u8; 32], channel_id: [u8; 32], writer_epoch: u64, writer: nostr.PubKey) -> [u8; 32] {
+    let data: Vec<u8> = []
+    let label: [u8] = "concord/writer-cert"
+    for x in label { data.push(x) }
+    for x in community_id { data.push(x) }
+    for x in channel_id { data.push(x) }
+    for x in be64_bytes(writer_epoch) { data.push(x) }
+    for x in writer.bytes { data.push(x) }
+    std.crypto.sha256(data)
+}

@@ -1,0 +1,135 @@
+// Community access material. Ported from
+// ../concord-go/pkg/community/access.go.
+//
+// The Identity binds a Community to its owner and owner salt; the
+// Access carries the key roots a member's view is derived from. The
+// split control material (a staff-held control_root deriving the
+// control signer) is post-Playground; a legacy Access holds none.
+namespace concord.community
+
+/// A Community's identity: its id, owner, and owner salt
+/// (Go: Identity).
+@derive(Eq)
+pub struct Identity {
+    pub id: [u8; 32],
+    pub owner: nostr.PubKey,
+    pub owner_salt: [u8; 32],
+}
+
+/// The Community id: SHA-256("concord/community" ‖ owner ‖ salt)
+/// (Go: CommunityID).
+pub fn community_id(owner: nostr.PubKey, salt: [u8; 32]) -> [u8; 32] {
+    let data: Vec<u8> = []
+    let label: [u8] = "concord/community"
+    for x in label { data.push(x) }
+    for x in owner.bytes { data.push(x) }
+    for x in salt { data.push(x) }
+    std.crypto.sha256(data)
+}
+
+/// Reports whether the identity is well-formed and its id derives
+/// from the owner and salt (Go: Identity.Validate). The owner must
+/// be a valid curve point, as Go's PubKeyFromHex enforces.
+pub fn Identity.validate(identity: Identity) -> () needs { nostr.Shim } fails { Error } {
+    let owner_ok: bool = try {
+        let _pk = nostr.PubKey.from_hex_checked(identity.owner.hex())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !owner_ok { fail .Identity }
+    if !eq32(identity.id, community_id(identity.owner, identity.owner_salt)) { fail .Identity }
+}
+
+/// One member's view of a Community's key roots (Go: Access).
+@derive(Eq)
+pub struct Access {
+    pub identity: Identity,
+    pub community_root: [u8; 32],
+    pub root_epoch: u64,
+    pub control_pk: nostr.PubKey,
+    /// The staff-held control root; None on a member view and on a
+    /// legacy (pre-split) Community.
+    pub control_root: Option<[u8; 32]>,
+    pub legacy: bool,
+}
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let v = std.sys.Random.bytes(32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+/// Derives a stream group key under a label (Go: derive). Shared by
+/// the plane derivations in plane.blood.
+pub fn derive_group_key(label: str, root: [u8; 32], id: [u8; 32], epoch: Option<u64>) -> concord.ckdf.GroupKey needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let r: [u8] = root
+    let i: [u8] = id
+    concord.ckdf.new_group_key(label, r, i, epoch)?
+}
+
+/// Mints fresh access material for a new Community owned by `owner`
+/// (Go: NewAccess): a random salt, community root, and control root;
+/// the control signer pubkey is derived at root epoch 0.
+pub fn new_access(owner: nostr.PubKey) -> Access needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let owner_ok: bool = try {
+        let _pk = nostr.PubKey.from_hex_checked(owner.hex())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !owner_ok { fail .Identity }
+    let salt = random32()?
+    let root = random32()?
+    let control = random32()?
+    let identity = Identity { id: community_id(owner, salt), owner: owner, owner_salt: salt }
+    let identity_id = identity.id
+    let access = Access {
+        identity: identity,
+        community_root: root,
+        root_epoch: 0u64,
+        control_pk: nostr.ZeroPK,
+        control_root: .Some(control),
+        legacy: false,
+    }
+    let key = derive_group_key("concord/control-signer", control, identity_id, .Some(0u64))?
+    access.control_pk = key.public_key
+    access
+}
+
+/// The member view of this access: the control root is dropped
+/// (Go: Access.MemberView).
+pub fn Access.member_view(a: Access) -> Access {
+    let out = a.clone()
+    out.control_root = .None
+    out
+}
+
+/// Reports whether this access material is self-consistent
+/// (Go: Access.Validate).
+pub fn Access.validate(a: Access) -> () needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    a.identity.validate()?
+    if a.legacy {
+        match a.control_root {
+            .Some(_) => fail .ControlKey,
+            .None => {}
+        }
+        if a.control_pk != nostr.ZeroPK { fail .ControlKey }
+        return ()
+    }
+    let pk_ok: bool = try {
+        let _pk = nostr.PubKey.from_hex_checked(a.control_pk.hex())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !pk_ok { fail .ControlKey }
+    match a.control_root {
+        .Some(root) => {
+            let key = derive_group_key("concord/control-signer", root, a.identity.id, .Some(a.root_epoch))?
+            if key.public_key != a.control_pk { fail .ControlKey }
+        }
+        .None => {}
+    }
+}

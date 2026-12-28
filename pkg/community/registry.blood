@@ -1,0 +1,112 @@
+// Invite-link Registry. Ported from
+// ../concord-go/pkg/community/registry.go (codec and locator; the
+// Fold aggregation over creators lands with the fold).
+//
+// The vsk 8 entity content (CORD-05 §5): the live links'
+// coordinates only, never tokens, URLs, or signing secrets — a
+// JSON array of link_signer pubkey hex.
+namespace concord.community
+
+/// Binds each creator's Invite-link Registry coordinate
+/// (CORD-02 A.6): secret = community_id, id = creator_xonly, no
+/// epoch (Go: LabelInviteLinks).
+pub const LabelInviteLinks: str = "concord/invite-links"
+
+/// Bounds one creator's registry so a hostile edition cannot
+/// force unbounded allocation (Go: MaxRegistryLinks).
+pub const MaxRegistryLinks: u64 = 1024u64
+
+/// The vsk 8 entity content: the deduplicated, sorted live link
+/// signers (Go: InviteRegistry).
+@derive(Eq)
+pub struct InviteRegistry {
+    pub link_signers: Vec<nostr.PubKey>,
+}
+
+/// A creator's registry coordinate: the edition eid that binds a
+/// registry to its author (CORD-02 A.6) (Go:
+/// InviteRegistryLocator).
+pub fn invite_registry_locator(community_id: [u8; 32], creator: nostr.PubKey) -> [u8; 32] {
+    coordinate_locator(LabelInviteLinks, community_id, creator.bytes)
+}
+
+/// Parses and validates a vsk 8 content, deduplicating
+/// coordinates and preserving their sorted order (Go:
+/// DecodeInviteRegistry).
+pub fn decode_invite_registry(text: str) -> InviteRegistry fails { Error } {
+    let .Some(elems) = scan_array(text) else { fail .InvalidRegistry }
+    let hexes: Vec<str> = []
+    for elem in elems {
+        let .Some(s) = decode_str(elem) else { fail .InvalidRegistry }
+        hexes.push(s)
+    }
+    if hexes.len() > MaxRegistryLinks { fail .InvalidRegistry }
+    let links: Vec<nostr.PubKey> = []
+    for s in hexes {
+        let .Some(id) = parse_hex32(s) else { fail .InvalidRegistry }
+        let pk = nostr.PubKey { bytes: id }
+        if !links.contains(pk) { links.push(pk) }
+    }
+    // Insertion sort by byte order (Go: sort by idLess).
+    let i = 1u64
+    while i < links.len() {
+        let key = links[i]
+        let j = i
+        while j > 0u64 && id_less(key.bytes, links[j - 1u64].bytes) {
+            links[j] = links[j - 1u64]
+            j -= 1u64
+        }
+        links[j] = key
+        i += 1u64
+    }
+    InviteRegistry { link_signers: links }
+}
+
+/// Renders a registry content: the canonical, deduped, sorted
+/// JSON array of link_signer hex strings (Go:
+/// EncodeInviteRegistry). Each signer must be a valid pubkey
+/// point, as Go's PubKeyFromHex check enforces.
+pub fn encode_invite_registry(links: Vec<nostr.PubKey>) -> str needs { nostr.Shim } fails { Error } {
+    if links.len() > MaxRegistryLinks { fail .InvalidRegistry }
+    let unique: Vec<nostr.PubKey> = []
+    for pk in links.clone() {
+        let ok: bool = try {
+            let _checked = nostr.PubKey.from_hex_checked(pk.hex())?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok { fail .InvalidRegistry }
+        if !unique.contains(pk) { unique.push(pk) }
+    }
+    let hexes: Vec<str> = []
+    for pk in unique { hexes.push(pk.hex()) }
+    let i = 1u64
+    while i < hexes.len() {
+        let key = hexes[i].clone()
+        let j = i
+        while j > 0u64 && hexes[j - 1u64] > key {
+            hexes[j] = hexes[j - 1u64].clone()
+            j -= 1u64
+        }
+        hexes[j] = key
+        i += 1u64
+    }
+    render_string_array(hexes)
+}
+
+/// Builds the relay-ready vsk 8 edition rumor extending a
+/// creator's registry chain (Go: RegistryRumor). The caller seals
+/// it plaintext on the Control Plane.
+pub fn registry_rumor(community_id: [u8; 32], creator: nostr.PubKey, version: u64, prev: Option<[u8; 32]>, links: Vec<nostr.PubKey>, vac: Option<Vac>, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    let content = bytes_of(encode_invite_registry(links)?)
+    let eid = invite_registry_locator(community_id, creator)
+    edition_rumor(creator, VskInviteRegistry, eid, version, prev, content, vac, created_at)?
+}
+
+/// One live link signer paired with the account whose signed
+/// Registry lists it (CORD-05 §5) (Go: ActiveInviteLink).
+pub struct ActiveInviteLink {
+    pub creator: nostr.PubKey,
+    pub signer: nostr.PubKey,
+}

@@ -1,0 +1,28 @@
+// History plane vectors (Go: history.go decode rules).
+namespace concord.community
+
+test "published history decodes valid entries and skips malformed" {
+    provide { nostr.Shim } {
+        // 0x11 repeated is a valid group secret scalar.
+        let secret_hex = "1111111111111111111111111111111111111111111111111111111111111111"
+        let text = "{\"name\":\"general\",\"history\":[[3,\"${secret_hex}\"],[\"bad\"],[2,\"zz\"],[9007199254740993,\"${secret_hex}\"],[4,\"${secret_hex}\"],[null,\"${secret_hex}\"]]}"
+        let meta = decode_channel_metadata(text)?
+        let planes = published_history(meta)
+        assert planes.len() == 2u64
+        assert planes[0u64].epoch == 3u64
+        assert planes[1u64].epoch == 4u64
+        let secret: [u8] = [0x11u8; 32]
+        let group = concord.ckdf.group_key_from_secret(secret)?
+        assert planes[0u64].address == group.public_key
+        assert planes[0u64].conv_key == group.conv_key
+    }
+}
+
+test "published history absent or malformed field" {
+    provide { nostr.Shim } {
+        let meta = decode_channel_metadata("{\"name\":\"general\"}")?
+        assert published_history(meta).len() == 0u64
+        let malformed = decode_channel_metadata("{\"name\":\"general\",\"history\":42}")?
+        assert published_history(malformed).len() == 0u64
+    }
+}

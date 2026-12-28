@@ -1,0 +1,36 @@
+// Ported from ../concord-go/pkg/community/registry_test.go
+// (TestInviteRegistryLocatorAndCodec; the fold/aggregate test
+// lands with the fold slice).
+namespace concord.community
+
+priv fn registry_pubkey(seed: u8) -> nostr.PubKey needs { nostr.Shim } {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = seed
+    let sk = nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+    sk.public_key()
+}
+
+test "invite registry locator and codec" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let access = new_access(registry_pubkey(1u8))?
+        let creator = registry_pubkey(2u8)
+        let other = registry_pubkey(3u8)
+        assert invite_registry_locator(access.identity.id, creator) != invite_registry_locator(access.identity.id, other)
+
+        let links: Vec<nostr.PubKey> = [registry_pubkey(4u8), registry_pubkey(5u8)]
+        // Reversed + duplicated input canonicalizes to sorted dedup.
+        let content = encode_invite_registry([links[1u64], links[0u64], links[1u64]])?
+        let reg = decode_invite_registry(content)?
+        assert reg.link_signers.len() == 2u64
+        assert reg.link_signers[0u64].hex() < reg.link_signers[1u64].hex()
+        assert reg.link_signers[0u64] == links[0u64] || reg.link_signers[0u64] == links[1u64]
+
+        let bad_hex: bool = try { decode_invite_registry("[\"zz\"]")?; false } catch { Error.InvalidRegistry => true, _ => ? }
+        assert bad_hex
+
+        let wide: Vec<nostr.PubKey> = []
+        for _ in 0..1025u64 { wide.push(creator) }
+        let too_wide: bool = try { encode_invite_registry(wide)?; false } catch { Error.InvalidRegistry => true, _ => ? }
+        assert too_wide
+    }
+}

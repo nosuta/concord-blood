@@ -1,0 +1,198 @@
+// Edition wire vectors (Go edition.go exercised through
+// fold_test.go and channel_test.go there; the fold itself lands
+// in a later slice, so these pin the rumor build/parse/hash layer).
+namespace concord.community
+
+priv fn edition_test_actor() -> nostr.PubKey {
+    nostr.PubKey { bytes: [0x42u8; 32] }
+}
+
+priv fn edition_test_rumor(tags: Vec<nostr.Tag>, content: str) -> nostr.Event {
+    let rumor = nostr.Event {
+        id: nostr.ZeroID,
+        pubkey: edition_test_actor(),
+        created_at: nostr.Timestamp { secs: 1700000000i64 },
+        kind: EditionKind,
+        tags: nostr.Tags { items: tags.clone() },
+        content: content.clone(),
+        sig: nostr.ZeroSig,
+    }
+    let out = rumor.clone()
+    out.id = out.get_id()
+    out
+}
+
+priv fn edition_tag(name: str, value: str) -> nostr.Tag {
+    nostr.Tag { items: [name.clone(), value.clone()] }
+}
+
+test "edition rumor round trip" {
+    let actor = edition_test_actor()
+    let eid: [u8; 32] = [0x5cu8; 32]
+    let content: [u8] = "{\"name\":\"general\",\"private\":false}"
+    let rumor = edition_rumor(actor, VskChannel, eid, 1u64, .None, content, .None, nostr.Timestamp { secs: 100i64 })?
+    assert rumor.kind == EditionKind
+    assert rumor.check_id()
+    assert rumor.tags.items.len() == 3u64
+    let (edition, hash) = verify_edition(rumor)?
+    assert edition.vsk == VskChannel
+    assert edition.eid == eid
+    assert edition.version == 1u64
+    assert edition.prev is .None
+    assert !edition.marked
+    assert edition.eb is .None
+    assert hash == edition_hash(eid, 1u64, .None, content)
+
+    // A chained edition cites the predecessor hash in `ep`.
+    let rumor2 = edition_rumor(actor, VskChannel, eid, 2u64, .Some(hash), content, .None, nostr.Timestamp { secs: 101i64 })?
+    let (edition2, hash2) = verify_edition(rumor2)?
+    match edition2.prev {
+        .Some(p) => assert p == hash,
+        .None => { assert false },
+    }
+    assert hash2 != hash
+}
+
+test "edition rumor validation" {
+    let actor = edition_test_actor()
+    let eid: [u8; 32] = [0x5cu8; 32]
+    let content: [u8] = "{}"
+    let zero_version: bool = try { edition_rumor(actor, VskChannel, eid, 0u64, .None, content, .None, nostr.Timestamp { secs: 1i64 })?; false } catch { Error.Version => true, _ => ? }
+    assert zero_version
+    let negative_ts: bool = try { edition_rumor(actor, VskChannel, eid, 1u64, .None, content, .None, nostr.Timestamp { secs: -1i64 })?; false } catch { Error.Timestamp => true, _ => ? }
+    assert negative_ts
+}
+
+test "marked edition round trip" {
+    let actor = edition_test_actor()
+    let eid: [u8; 32] = [0x01u8; 32]
+    let eb: [u8; 32] = [0x02u8; 32]
+    let content: [u8] = "{\"name\":\"x\"}"
+    let rumor = edition_rumor_marked(actor, VskRoleV2, eid, 3u64, .None, content, .None, eb, nostr.Timestamp { secs: 7i64 })?
+    assert rumor.tags.items.len() == 5u64
+    let (edition, hash) = verify_edition(rumor)?
+    assert edition.marked
+    match edition.eb {
+        .Some(binding) => assert binding == eb,
+        .None => { assert false },
+    }
+    assert hash == marked_edition_hash(eid, 3u64, .None, content, actor)
+    assert hash != edition_hash(eid, 3u64, .None, content)
+}
+
+test "vac citation round trip" {
+    let actor = edition_test_actor()
+    let eid: [u8; 32] = [0x03u8; 32]
+    let vac = Vac { grant_eid: [0x04u8; 32], version: 9u64, hash: [0x05u8; 32] }
+    let rumor = edition_rumor(actor, VskBanlist, eid, 1u64, .None, "[]", .Some(vac.clone()), nostr.Timestamp { secs: 3i64 })?
+    let (edition, _hash) = verify_edition(rumor)?
+    match edition.vac {
+        .Some(cited) => assert cited == vac,
+        .None => { assert false },
+    }
+}
+
+test "parse edition tag discipline" {
+    let eid_hex = "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+    let base: Vec<nostr.Tag> = [
+        edition_tag("vsk", "2"),
+        edition_tag("eid", eid_hex),
+        edition_tag("ev", "1"),
+    ]
+
+    // Well-formed, with an unknown tag riding through.
+    let with_unknown = base.clone()
+    with_unknown.push(edition_tag("future", "anything"))
+    let (edition, _h) = verify_edition(edition_test_rumor(with_unknown, "{}"))?
+    assert edition.vsk == 2u64
+
+    // Uppercase hex ids read (either case, CORD-04 §1).
+    let upper: Vec<nostr.Tag> = [
+        edition_tag("vsk", "2"),
+        edition_tag("eid", "5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C"),
+        edition_tag("ev", "1"),
+    ]
+    let (edition_upper, _h2) = verify_edition(edition_test_rumor(upper, "{}"))?
+    assert edition_upper.eid == [0x5cu8; 32]
+
+    // Duplicate known tag.
+    let dup = base.clone()
+    dup.push(edition_tag("eid", eid_hex))
+    let dup_rejected: bool = try { verify_edition(edition_test_rumor(dup, "{}"))?; false } catch { Error.EditionTag => true, _ => ? }
+    assert dup_rejected
+
+    // Missing ev.
+    let missing: Vec<nostr.Tag> = [edition_tag("vsk", "2"), edition_tag("eid", eid_hex)]
+    let missing_rejected: bool = try { verify_edition(edition_test_rumor(missing, "{}"))?; false } catch { Error.EditionTag => true, _ => ? }
+    assert missing_rejected
+
+    // Non-canonical ev reads as ErrVersion.
+    let bad_ev: Vec<nostr.Tag> = [edition_tag("vsk", "2"), edition_tag("eid", eid_hex), edition_tag("ev", "01")]
+    let bad_ev_rejected: bool = try { verify_edition(edition_test_rumor(bad_ev, "{}"))?; false } catch { Error.Version => true, _ => ? }
+    assert bad_ev_rejected
+
+    // Negative vsk.
+    let negative: Vec<nostr.Tag> = [edition_tag("vsk", "-1"), edition_tag("eid", eid_hex), edition_tag("ev", "1")]
+    let negative_rejected: bool = try { verify_edition(edition_test_rumor(negative, "{}"))?; false } catch { Error.EditionTag => true, _ => ? }
+    assert negative_rejected
+}
+
+test "parse edition marked discipline" {
+    let eid_hex = "0101010101010101010101010101010101010101010101010101010101010101"
+    let eb_hex = "0202020202020202020202020202020202020202020202020202020202020202"
+    let base: Vec<nostr.Tag> = [
+        edition_tag("vsk", "13"),
+        edition_tag("eid", eid_hex),
+        edition_tag("ev", "1"),
+    ]
+
+    // eh "2" with no eb is refused.
+    let no_eb = base.clone()
+    no_eb.push(edition_tag("eh", "2"))
+    let no_eb_rejected: bool = try { verify_edition(edition_test_rumor(no_eb, "{}"))?; false } catch { Error.EditionTag => true, _ => ? }
+    assert no_eb_rejected
+
+    // eh other than "2" is refused.
+    let bad_eh = base.clone()
+    bad_eh.push(edition_tag("eh", "3"))
+    bad_eh.push(edition_tag("eb", eb_hex))
+    let bad_eh_rejected: bool = try { verify_edition(edition_test_rumor(bad_eh, "{}"))?; false } catch { Error.EditionTag => true, _ => ? }
+    assert bad_eh_rejected
+
+    // eb without eh rides unmarked and the eb is ignored.
+    let lone_eb = base.clone()
+    lone_eb.push(edition_tag("eb", eb_hex))
+    let (edition, _h) = verify_edition(edition_test_rumor(lone_eb, "{}"))?
+    assert !edition.marked
+    assert edition.eb is .None
+}
+
+test "malformed vac reads as absent" {
+    let eid_hex = "0101010101010101010101010101010101010101010101010101010101010101"
+    let tags: Vec<nostr.Tag> = [
+        edition_tag("vsk", "4"),
+        edition_tag("eid", eid_hex),
+        edition_tag("ev", "1"),
+        nostr.Tag { items: ["vac".clone(), "not-hex".clone()] },
+    ]
+    let (edition, _h) = verify_edition(edition_test_rumor(tags, "[]"))?
+    assert edition.vac is .None
+}
+
+test "not an edition and bad id" {
+    let mut_rumor = edition_test_rumor([edition_tag("vsk", "2")], "{}")
+    mut_rumor.kind = nostr.Kind { v: 1u16 }
+    mut_rumor.id = mut_rumor.get_id()
+    let kind_rejected: bool = try { verify_edition(mut_rumor)?; false } catch { Error.NotEdition => true, _ => ? }
+    assert kind_rejected
+
+    let bad_id = edition_test_rumor([
+        edition_tag("vsk", "2"),
+        edition_tag("eid", "0101010101010101010101010101010101010101010101010101010101010101"),
+        edition_tag("ev", "1"),
+    ], "{}")
+    let tampered = bad_id.clone()
+    tampered.content = "{\"name\":\"evil\"}".clone()
+    let id_rejected: bool = try { verify_edition(tampered)?; false } catch { Error.Unverified => true, _ => ? }
+    assert id_rejected
+}

@@ -1,0 +1,398 @@
+// Community editions. Ported from ../concord-go/pkg/community/edition.go
+// (plus VerifyEdition from fold.go).
+//
+// An edition is one entity's versioned state change on the Control
+// Plane: a kind-3308 rumor naming its entity kind (vsk), entity id
+// (eid), version (ev), chain predecessor (ep), optional authority
+// citation (vac), and — for marked editions — the binding marker
+// (eh "2" + eb). The fold itself (Fold/Roster/State) lands in a
+// follow-up slice; this file is the wire layer it consumes.
+namespace concord.community
+
+/// Community failures (Go: ErrIdentity, ErrControlKey, ErrEditionTag,
+/// ErrNotEdition, ErrEditionHash, ErrVersion, ErrTimestamp,
+/// ErrUnverified, ErrChannelDefinition, ErrChannelDeleted,
+/// ErrBanlistTooLarge, ErrRegistry, ErrReadOnly, ErrNoControlRoot,
+/// and the plain validation errors of the entity codecs, each folded
+/// into the nearest variant).
+@derive(Eq, Show)
+pub enum Error {
+    Identity,
+    ControlKey,
+    NoControlRoot,
+    ReadOnly,
+    InvalidAccess,
+    LegacyAccess,
+    EditionTag,
+    NotEdition,
+    EditionHash,
+    Version,
+    Timestamp,
+    Unverified,
+    InvalidMetadata,
+    InvalidChannelDefinition,
+    ChannelDeleted,
+    InvalidChannelKey,
+    InvalidId,
+    InvalidBanlist,
+    BanlistTooLarge,
+    InvalidRegistry,
+    InvalidPermissions,
+    MediaDecrypt,
+    InvalidPlane,
+}
+
+/// The Control Plane edition rumor kind (CORD-04 §1).
+pub const EditionKind: nostr.Kind = nostr.Kind { v: 3308u16 }
+
+/// Entity kinds (CORD-02 Appendix B; vsk 13..18 are the November 2026
+/// revision, marked in every Community).
+pub const VskMetadata: u64 = 0u64
+pub const VskRole: u64 = 1u64
+pub const VskChannel: u64 = 2u64
+pub const VskGrant: u64 = 3u64
+pub const VskBanlist: u64 = 4u64
+pub const VskInviteRegistry: u64 = 8u64
+pub const VskDissolved: u64 = 10u64
+pub const VskPinList: u64 = 11u64
+pub const VskRoleV2: u64 = 13u64
+pub const VskAcl: u64 = 14u64
+pub const VskCategory: u64 = 15u64
+pub const VskTenure: u64 = 16u64
+pub const VskSync: u64 = 17u64
+pub const VskWriters: u64 = 18u64
+
+/// The authority citation: ["vac", grant_eid, version, hash]
+/// (CORD-04 §1). Absent on an edition when the owner acts.
+@derive(Eq)
+pub struct Vac {
+    pub grant_eid: [u8; 32],
+    pub version: u64,
+    pub hash: [u8; 32],
+}
+
+/// The citation as its tag (Go: Vac.Tag).
+pub fn Vac.tag(v: Vac) -> nostr.Tag {
+    nostr.Tag { items: ["vac", hex32(v.grant_eid), concord.wire.tag_number(v.version), hex32(v.hash)] }
+}
+
+/// A parsed kind-3308 rumor: one entity's versioned state change.
+/// `rumor` is the verified rumor with its id checked (Go: Edition).
+@derive(Eq)
+pub struct Edition {
+    pub rumor: nostr.Event,
+    pub vsk: u64,
+    pub eid: [u8; 32],
+    pub version: u64,
+    /// The predecessor edition hash; None on the first edition.
+    pub prev: Option<[u8; 32]>,
+    /// The exact rumor content bytes (hashed verbatim).
+    pub content: Vec<u8>,
+    /// Authority citation; None when the owner acts.
+    pub vac: Option<Vac>,
+    /// Marked (Roles v2, CORD-04 §1): the edition carries ["eh","2"]
+    /// and its hash covers the signer.
+    pub marked: bool,
+    /// The edition binding this edition names; never Some unless
+    /// marked.
+    pub eb: Option<[u8; 32]>,
+}
+
+/// Lowercase hex of a 32-byte id (Go: hex32).
+pub fn hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+/// Strict lowercase 64-char hex (Go: parseHex32).
+priv fn parse_hex32(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64u64 { return .None }
+    let b: [u8] = s
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return .None }
+    }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = decoded[i] }
+    .Some(out)
+}
+
+/// 64-char hex in either case (CORD-04 §1: written lowercase, read in
+/// either case) (Go: parseHex32EitherCase).
+priv fn parse_hex32_either_case(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64u64 { return .None }
+    let b: [u8] = s
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return .None }
+    }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = decoded[i] }
+    .Some(out)
+}
+
+priv fn content_str(content: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in content { out.push_byte(c) }
+    bytes_to_owned_str(out)
+}
+
+/// Big-endian u64 bytes (shared with the locators in this package).
+priv fn be64_bytes(v: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let shift = 56i64
+    while shift >= 0i64 {
+        out[((56i64 - shift) / 8i64).to_u64()] = ((v >> shift.to_u64()) & 0xffu64).to_u8()
+        shift -= 8i64
+    }
+    out
+}
+
+// ---- Building edition rumors (Go: EditionRumor, EditionRumorMarked) ----
+
+/// Assembles a relay-ready 3308 edition rumor: sub-kind, entity id,
+/// version, chain citation, optional authority citation, content,
+/// and the computed id (Go: EditionRumor). The caller seals it on
+/// the Control Plane (CORD-04 §1).
+pub fn edition_rumor(actor: nostr.PubKey, vsk: u64, eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: [u8], vac: Option<Vac>, created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    edition_rumor_impl(actor, vsk, eid, version, prev, content, vac, .None, created_at)?
+}
+
+/// Assembles a marked edition rumor (CORD-04 §1): the same fields
+/// plus ["eh","2"] and ["eb", edition_binding] (Go:
+/// EditionRumorMarked).
+pub fn edition_rumor_marked(actor: nostr.PubKey, vsk: u64, eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: [u8], vac: Option<Vac>, eb: [u8; 32], created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    edition_rumor_impl(actor, vsk, eid, version, prev, content, vac, .Some(eb), created_at)?
+}
+
+priv fn edition_rumor_impl(actor: nostr.PubKey, vsk: u64, eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: [u8], vac: Option<Vac>, eb: Option<[u8; 32]>, created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    if version == 0u64 { fail .Version }
+    if created_at.secs < 0i64 { fail .Timestamp }
+    let tags: Vec<nostr.Tag> = [
+        nostr.Tag { items: ["vsk", concord.wire.tag_number(vsk)] },
+        nostr.Tag { items: ["eid", hex32(eid)] },
+        nostr.Tag { items: ["ev", concord.wire.tag_number(version)] },
+    ]
+    match prev {
+        .Some(p) => tags.push(nostr.Tag { items: ["ep", hex32(p)] }),
+        .None => {}
+    }
+    match vac {
+        .Some(v) => tags.push(v.tag()),
+        .None => {}
+    }
+    match eb {
+        .Some(binding) => {
+            tags.push(nostr.Tag { items: ["eh", "2"] })
+            tags.push(nostr.Tag { items: ["eb", hex32(binding)] })
+        }
+        .None => {}
+    }
+    let rumor = nostr.Event {
+        id: nostr.ZeroID,
+        pubkey: actor,
+        created_at: created_at,
+        kind: EditionKind,
+        tags: nostr.Tags { items: tags },
+        content: content_str(content),
+        sig: nostr.ZeroSig,
+    }
+    let mut_rumor = rumor.clone()
+    mut_rumor.id = mut_rumor.get_id()
+    mut_rumor
+}
+
+// ---- Edition identity hashes (CORD-04 §1) ----
+
+/// The domain-separated hash label frozen by CORD-04 §1.
+pub const EditionLabel: str = "vector-community/v1/edition"
+
+/// Appended raw (no length prefix) with the signer's 32-byte key to
+/// a marked edition's signing bytes (CORD-02 A.7).
+pub const EditionSignerLabel: str = "concord/edition-signer"
+
+priv fn edition_signing_bytes(eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in be64_bytes(EditionLabel.len()) { out.push(x) }
+    let label: [u8] = EditionLabel
+    for x in label { out.push(x) }
+    for x in eid { out.push(x) }
+    for x in be64_bytes(version) { out.push(x) }
+    match prev {
+        .Some(p) => {
+            out.push(0x01u8)
+            for x in p { out.push(x) }
+        }
+        .None => {
+            for _ in 0..33u64 { out.push(0u8) }
+        }
+    }
+    for x in be64_bytes(content.len()) { out.push(x) }
+    for x in content { out.push(x) }
+    out
+}
+
+/// The length-prefixed, domain-separated edition hash:
+/// len64(label) ‖ label ‖ entity_id ‖ version_be ‖ prev_flag ‖
+/// prev? ‖ len64(content) ‖ content (Go: EditionHash).
+pub fn edition_hash(eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: [u8]) -> [u8; 32] {
+    std.crypto.sha256(edition_signing_bytes(eid, version, prev, content))
+}
+
+/// A marked edition's identity (CORD-04 §1): the unmarked signing
+/// bytes, then the raw label and the signer's key (Go:
+/// MarkedEditionHash).
+pub fn marked_edition_hash(eid: [u8; 32], version: u64, prev: Option<[u8; 32]>, content: [u8], signer: nostr.PubKey) -> [u8; 32] {
+    let bytes = edition_signing_bytes(eid, version, prev, content)
+    let label: [u8] = EditionSignerLabel
+    for x in label { bytes.push(x) }
+    for x in signer.bytes { bytes.push(x) }
+    std.crypto.sha256(bytes)
+}
+
+// ---- Parsing (Go: parseEdition, VerifyEdition) ----
+
+priv fn parse_atoi(s: str) -> Option<i64> {
+    // strconv.Atoi semantics: optional sign, digits, no spaces.
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    let negative = false
+    let start = 0u64
+    if b[0u64] == 45u8 {
+        negative = true
+        start = 1u64
+    } else if b[0u64] == 43u8 {
+        start = 1u64
+    }
+    if start >= b.len() { return .None }
+    let mag: u64 = 0u64
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if mag > (std.u64.MAX - d) / 10u64 { return .None }
+        mag = mag * 10u64 + d
+        i += 1u64
+    }
+    if negative {
+        if mag == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+        if mag > 9223372036854775808u64 { return .None }
+        return .Some(-(mag.to_i64()))
+    }
+    if mag > std.i64.MAX.to_u64() { return .None }
+    .Some(mag.to_i64())
+}
+
+/// Reads the authority citation leniently: a vac with fewer than
+/// four values, a non-hex id or hash, or a non-canonical version
+/// reads as absent (CORD-04 §1) (Go: parseVacLenient).
+priv fn parse_vac_lenient(tag: nostr.Tag) -> Option<Vac> {
+    if tag.items.len() != 4u64 { return .None }
+    let .Some(eid) = parse_hex32_either_case(tag.items[1u64].clone()) else { return .None }
+    let version: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[2u64].clone())?) } catch {
+        _ => .None,
+    }
+    let .Some(v) = version else { return .None }
+    let .Some(hash) = parse_hex32_either_case(tag.items[3u64].clone()) else { return .None }
+    .Some(Vac { grant_eid: eid, version: v, hash: hash })
+}
+
+/// Reads an edition's tags under the CORD-04 §1 rules (Go:
+/// parseEdition). Unknown tags ride through; the seven known tags
+/// may appear at most once; a malformed vac reads as absent.
+pub fn parse_edition(rumor: nostr.Event) -> Edition fails { Error } {
+    if rumor.kind != EditionKind { fail .NotEdition }
+    let edition = Edition {
+        rumor: rumor.clone(),
+        vsk: 0u64,
+        eid: [0u8; 32],
+        version: 0u64,
+        prev: .None,
+        content: bytes_of(rumor.content),
+        vac: .None,
+        marked: false,
+        eb: .None,
+    }
+    let vsk_set = false
+    let eid_set = false
+    let ev_set = false
+    let known: Vec<str> = []
+    for tag in rumor.tags.items {
+        if tag.items.len() == 0u64 { continue }
+        let name = tag.items[0u64].clone()
+        let is_known = name == "vsk" || name == "eid" || name == "ev" || name == "ep" || name == "vac" || name == "eh" || name == "eb"
+        if !is_known { continue }
+        if tag.items.len() < 2u64 { fail .EditionTag }
+        if known.contains(name.clone()) { fail .EditionTag }
+        known.push(name.clone())
+        let value = tag.items[1u64].clone()
+        match name {
+            "vsk" => {
+                let .Some(n) = parse_atoi(value) else { fail .EditionTag }
+                if n < 0i64 { fail .EditionTag }
+                edition.vsk = n.to_u64()
+                vsk_set = true
+            }
+            "eid" => {
+                let .Some(id) = parse_hex32_either_case(value) else { fail .EditionTag }
+                edition.eid = id
+                eid_set = true
+            }
+            "ev" => {
+                let v: Option<u64> = try { .Some(concord.wire.parse_tag_number(value.clone())?) } catch {
+                    _ => .None,
+                }
+                let .Some(n) = v else { fail .Version }
+                edition.version = n
+                ev_set = true
+            }
+            "ep" => {
+                let .Some(id) = parse_hex32_either_case(value) else { fail .EditionTag }
+                edition.prev = .Some(id)
+            }
+            "vac" => {
+                match parse_vac_lenient(tag.clone()) {
+                    .Some(vac) => edition.vac = .Some(vac),
+                    .None => {}
+                }
+            }
+            "eh" => {
+                if value != "2" { fail .EditionTag }
+                edition.marked = true
+            }
+            "eb" => {
+                let .Some(id) = parse_hex32_either_case(value) else { fail .EditionTag }
+                edition.eb = .Some(id)
+            }
+            _ => {}
+        }
+    }
+    if !vsk_set || !eid_set || !ev_set { fail .EditionTag }
+    if edition.marked && edition.eb is .None { fail .EditionTag }
+    if !edition.marked { edition.eb = .None }
+    edition
+}
+
+/// Checks a rumor into an Edition: kind, tags, and id integrity.
+/// The signature lives on the plaintext seal, not the rumor, so
+/// only the id is checked here (CORD-04 §1) (Go: VerifyEdition).
+pub fn verify_edition(rumor: nostr.Event) -> (Edition, [u8; 32]) fails { Error } {
+    if !rumor.check_id() { fail .Unverified }
+    let edition = parse_edition(rumor.clone())?
+    if edition.marked {
+        let hash = marked_edition_hash(edition.eid, edition.version, edition.prev, edition.content, edition.rumor.pubkey)
+        return (edition, hash)
+    }
+    let content: [u8] = edition.content
+    let hash = edition_hash(edition.eid, edition.version, edition.prev, content)
+    (edition, hash)
+}

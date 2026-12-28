@@ -1,0 +1,42 @@
+// Ported from ../concord-go/pkg/community/access_test.go.
+namespace concord.community
+
+priv fn access_owner_key() -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 1u8
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "community id and access round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = access_owner_key().public_key()
+        let access = new_access(owner)?
+        access.validate()?
+        access.member_view().validate()?
+        assert access.identity.id == community_id(owner, access.identity.owner_salt)
+        assert access.member_view().control_root is .None
+    }
+}
+
+test "legacy validation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = access_owner_key().public_key()
+        let access = new_access(owner)?
+        let legacy = access.clone()
+        legacy.legacy = true
+        let rejected: bool = try { legacy.validate()?; false } catch { Error.ControlKey => true, _ => ? }
+        assert rejected
+        legacy.control_root = .None
+        legacy.control_pk = nostr.ZeroPK
+        legacy.validate()?
+    }
+}
+
+test "identity mismatch rejected" {
+    provide { nostr.Shim } {
+        let owner = access_owner_key().public_key()
+        let bogus = Identity { id: [9u8; 32], owner: owner, owner_salt: [7u8; 32] }
+        let rejected: bool = try { bogus.validate()?; false } catch { Error.Identity => true, _ => ? }
+        assert rejected
+    }
+}

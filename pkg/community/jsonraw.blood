@@ -1,0 +1,280 @@
+// Raw-preserving JSON helpers shared by the entity codecs in this
+// package (Go: map[string]json.RawMessage unmarshal plus
+// encoding/json map rendering). Ported in spirit from
+// concord.communitylist's scanner: unknown fields must round-trip
+// verbatim (CORD-02 §6), so decoders keep raw field texts and the
+// renderers emit them back with sorted keys, as Go does.
+namespace concord.community
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn str_of(bytes: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in bytes { out.push_byte(c) }
+    bytes_to_owned_str(out)
+}
+
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn skip_ws(b: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_string_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    let i = start + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c < 0x20u8 { return .None }
+        if c == 34u8 { return .Some(i + 1u64) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_value_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    if start >= b.len() { return .None }
+    let c = b[start]
+    if c == 34u8 { return scan_string_end(b, start) }
+    if c == 123u8 || c == 91u8 {
+        let depth = 0i64
+        let i = start
+        while i < b.len() {
+            let ch = b[i]
+            if ch == 34u8 {
+                let .Some(next) = scan_string_end(b, i) else { return .None }
+                i = next
+                continue
+            }
+            if ch == 123u8 || ch == 91u8 { depth += 1i64 }
+            if ch == 125u8 || ch == 93u8 {
+                depth -= 1i64
+                if depth == 0i64 { return .Some(i + 1u64) }
+                if depth < 0i64 { return .None }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == start { return .None }
+    .Some(i)
+}
+
+priv fn at_end(b: Vec<u8>, i: u64) -> bool {
+    skip_ws(b, i) >= b.len()
+}
+
+/// Whether `text` is exactly one JSON value (Go: json.Valid).
+priv fn valid_json_text(text: str) -> bool {
+    let b = bytes_of(text)
+    let start = skip_ws(b, 0u64)
+    let .Some(end) = scan_value_end(b, start) else { return false }
+    at_end(b, end)
+}
+
+/// Parses a JSON object into raw field texts (duplicate keys
+/// last-wins, trailing garbage rejected).
+priv fn scan_object(text: str) -> Option<Map<str, str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 123u8 { return .None }
+    let out: Map<str, str> = Map.new()
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 125u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() || b[pos] != 34u8 { return .None }
+        let .Some(key_end) = scan_string_end(b, pos) else { return .None }
+        let key_raw = slice_str(text, pos, key_end)
+        let .Some(key) = decode_str(key_raw) else { return .None }
+        pos = skip_ws(b, key_end)
+        if pos >= b.len() || b[pos] != 58u8 { return .None }
+        let vstart = skip_ws(b, pos + 1u64)
+        let .Some(vend) = scan_value_end(b, vstart) else { return .None }
+        out.insert(key, slice_str(text, vstart, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 125u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+/// Splits a JSON array into raw element texts.
+priv fn scan_array(text: str) -> Option<Vec<str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 91u8 { return .None }
+    let out: Vec<str> = []
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 93u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() { return .None }
+        let .Some(vend) = scan_value_end(b, pos) else { return .None }
+        out.push(slice_str(text, pos, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 93u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn decode_str(raw: str) -> Option<str> {
+    try { .Some(std.json.decode<str>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn decode_u64(raw: str) -> Option<u64> {
+    try { .Some(std.json.decode<u64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+/// The raw text of a field, cloned out of the map.
+priv fn field_raw(fields: Map<str, str>, key: str) -> Option<str> {
+    match fields.get_view(key) {
+        .Some(view) => .Some(view.to_owned()),
+        .None => .None,
+    }
+}
+
+/// A copy of `fields` without the known keys (Go: extras).
+priv fn without_keys(fields: Map<str, str>, known: Vec<str>) -> Map<str, str> {
+    let out = fields.clone()
+    for k in known {
+        let _removed = out.remove(k)
+    }
+    out
+}
+
+priv fn quote_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn sorted_keys(fields: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in fields.keys_view() { keys.push(k.clone()) }
+    // Insertion sort (byte order; field counts are small).
+    let i = 1u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let j = i
+        while j > 0u64 && keys[j - 1u64] > key {
+            keys[j] = keys[j - 1u64].clone()
+            j -= 1u64
+        }
+        keys[j] = key
+        i += 1u64
+    }
+    keys
+}
+
+/// Renders a raw field map as canonical JSON (Go: encoding/json
+/// sorts map keys).
+priv fn render_object(fields: Map<str, str>) -> str {
+    let out = "{"
+    let first = true
+    for k in sorted_keys(fields) {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(k))
+        out.push(":")
+        match fields.get_view(k) {
+            .Some(raw) => out.push(raw),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Renders a string array as JSON.
+priv fn render_string_array(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for s in items {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(s))
+    }
+    out.push("]")
+    out
+}
+
+/// Byte-order comparison of two 32-byte ids (Go: idLess over
+/// bytes.Compare).
+priv fn id_less(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eq32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}

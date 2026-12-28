@@ -1,0 +1,54 @@
+// Banlist codec vectors (Go: banlist.go exercised through
+// fold/state tests there).
+namespace concord.community
+
+priv fn banlist_pk(seed: u8) -> nostr.PubKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = seed
+    nostr.PubKey { bytes: bytes }
+}
+
+test "banlist encode decode" {
+    let list = Banlist { members: [banlist_pk(1u8), banlist_pk(2u8)] }
+    let encoded = list.encode()?
+    let decoded = decode_banlist(encoded)?
+    assert decoded.members.len() == 2u64
+    assert decoded.banned(banlist_pk(1u8))
+    assert decoded.banned(banlist_pk(2u8))
+    assert !decoded.banned(banlist_pk(3u8))
+}
+
+test "banlist dedups and validates" {
+    let hex1 = banlist_pk(1u8).hex()
+    let text = "[\"${hex1}\",\"${hex1}\"]"
+    let decoded = decode_banlist(text)?
+    assert decoded.members.len() == 1u64
+
+    let upper: bool = try { decode_banlist("[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]")?; false } catch { Error.InvalidBanlist => true, _ => ? }
+    assert upper
+    let garbage: bool = try { decode_banlist("{\"a\":1}")?; false } catch { Error.InvalidBanlist => true, _ => ? }
+    assert garbage
+}
+
+test "banlist size cap" {
+    let members: Vec<nostr.PubKey> = []
+    for _ in 0..501u64 { members.push(banlist_pk(1u8)) }
+    let wide = Banlist { members: members.clone() }
+    let too_large: bool = try { wide.encode()?; false } catch { Error.BanlistTooLarge => true, _ => ? }
+    assert too_large
+
+    let hex1 = banlist_pk(1u8).hex()
+    let text = "["
+    let first = true
+    for _ in 0..501u64 {
+        if first {
+            first = false
+        } else {
+            text.push(",")
+        }
+        text.push("\"${hex1}\"")
+    }
+    text.push("]")
+    let decode_too_large: bool = try { decode_banlist(text)?; false } catch { Error.BanlistTooLarge => true, _ => ? }
+    assert decode_too_large
+}

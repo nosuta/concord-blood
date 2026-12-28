@@ -1,0 +1,32 @@
+// Ported from ../concord-go/pkg/community/timer_test.go
+// (TestTimerNoticeRumor).
+namespace concord.community
+
+priv fn timer_test_actor() -> nostr.PubKey needs { nostr.Shim } {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 3u8
+    let sk = nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+    sk.public_key()
+}
+
+test "timer notice rumor" {
+    provide { nostr.Shim } {
+        let channel_id: [u8; 32] = [0u8; 32]
+        channel_id[0u64] = 7u8
+        let at = concord.wire.Millis { v: 1700000000123i64 }
+        let rumor = timer_notice_rumor(timer_test_actor(), channel_id, 4u64, 2592000u64, at)?
+        assert rumor.kind == KindTimerNotice
+        assert rumor.check_id()
+        assert rumor.tags.items.len() == 4u64
+        match timer_of(rumor.clone()) {
+            .Some(t) => assert t == 2592000u64,
+            .None => { assert false },
+        }
+        let ms = concord.wire.parse_ms(rumor.clone())?
+        assert ms == at
+        assert timer_of(nostr.Event.new()) is .None
+
+        let negative: bool = try { timer_notice_rumor(timer_test_actor(), channel_id, 4u64, 1u64, concord.wire.Millis { v: -1i64 })?; false } catch { Error.Timestamp => true, _ => ? }
+        assert negative
+    }
+}
