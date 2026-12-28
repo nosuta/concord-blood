@@ -1,0 +1,51 @@
+// Invite join rendering. Ported from
+// ../concord-go/pkg/invite/join.go.
+namespace concord.invite
+
+/// The Guestbook join/leave rumor kind (CORD-02 §5)
+/// (Go: community.KindJoinLeave; the guestbook fold lands with
+/// Phase 5, so the constant lives here for now).
+pub const KindJoinLeave: nostr.Kind = nostr.Kind { v: 3306u16 }
+
+/// Enforces the bundle's optional expiry. now_millis and expires_at
+/// are both unix milliseconds; a zero expires_at never expires
+/// (CORD-05 §1) (Go: Bundle.CanJoin).
+pub fn Bundle.can_join(b: Bundle, now_millis: i64) -> () fails { Error } {
+    b.validate()?
+    if b.expires_at != 0i64 && now_millis >= b.expires_at {
+        fail .Expired
+    }
+}
+
+/// Renders the optional Guestbook Join tag echoing the bundle's
+/// creator and label (CORD-05 §1):
+/// ["invite", creator npub hex, label]. A bundle naming no creator
+/// yields no tag (Go: Bundle.Attribution).
+pub fn Bundle.attribution(b: Bundle) -> Option<nostr.Tag> {
+    match b.creator.clone() {
+        .Some(pk) => .Some(nostr.Tag { items: ["invite".clone(), pk.hex(), b.label.clone()] }),
+        .None => .None,
+    }
+}
+
+/// Builds the self-signed Guestbook Join an accepting joiner
+/// publishes, echoing the invite's attribution so per-link counts
+/// are possible (CORD-02 §5, CORD-05 §1) (Go: JoinRumor). The
+/// member key's pubkey derivation needs the Shim.
+pub fn join_rumor(b: Bundle, member: nostr.SecretKey, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim } fails { Error } {
+    b.validate()?
+    if at.v < 0i64 { fail .Bundle }
+    let tags: Vec<nostr.Tag> = [concord.wire.ms(at)]
+    match b.attribution() {
+        .Some(tag) => tags.push(tag),
+        .None => {}
+    }
+    let rumor = nostr.Event.new()
+    rumor.kind = KindJoinLeave
+    rumor.pubkey = member.public_key()
+    rumor.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    rumor.content = "join".clone()
+    rumor.tags = nostr.Tags { items: tags }
+    rumor.id = rumor.get_id()
+    rumor
+}

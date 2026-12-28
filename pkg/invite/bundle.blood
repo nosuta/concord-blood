@@ -1,0 +1,704 @@
+// Invite bundle. Ported from ../concord-go/pkg/invite/invite.go
+// (the Bundle type, its JSON shape, validation, token sealing, and
+// the bundle/revocation events). The Direct Invite and invite-list
+// layers land in follow-up slices.
+namespace concord.invite
+
+/// The bundle-key derivation label (CORD-02 A.6, frozen)
+/// (Go: LabelInviteKey).
+pub const LabelInviteKey: str = "concord/invite-key"
+
+/// Bundle vsk sub-kinds (CORD-02 Appendix B): a live bundle and a
+/// revocation tombstone (Go: VSKInvite, VSKInviteRevoked).
+pub const VskInvite: u64 = 6u64
+pub const VskInviteRevoked: u64 = 9u64
+
+/// Practical bounds; a bundle is attacker-crafted input reached by
+/// following a link, so a client MUST bound it before allocating
+/// (CORD-05 §1) (Go: MaxInvite*).
+pub const MaxInviteChannels: u64 = 256u64
+pub const MaxInviteRelays: u64 = 10u64
+pub const MaxInviteName: u64 = 64u64
+pub const MaxInviteLabel: u64 = 128u64
+pub const MaxInviteURL: u64 = 2048u64
+pub const MaxInviteIcon: u64 = 1024u64
+pub const MaxInviteDescription: u64 = 500u64
+
+/// One granted channel in a bundle (Go: Channel).
+@derive(Eq)
+pub struct Channel {
+    pub id: [u8; 32],
+    pub key: [u8; 32],
+    pub epoch: u64,
+    pub name: str,
+}
+
+/// The CommunityInvite of CORD-05 §1: everything a joiner needs,
+/// minus the link token (Go: Bundle). `hints` are the relay hints
+/// the shareable link carried; they are not part of the bundle's
+/// protocol JSON.
+@derive(Eq)
+pub struct Bundle {
+    pub community_id: [u8; 32],
+    pub owner: nostr.PubKey,
+    pub owner_salt: [u8; 32],
+    pub community_root: [u8; 32],
+    pub root_epoch: u64,
+    /// The Control Plane signer pubkey; None marks a legacy,
+    /// pre-split community.
+    pub control_pk: Option<nostr.PubKey>,
+    pub channels: Vec<Channel>,
+    pub relays: Vec<str>,
+    pub name: str,
+    pub icon: Option<concord.community.MediaPointer>,
+    pub banner: Option<concord.community.MediaPointer>,
+    pub description: str,
+    /// Unix-ms deadline; 0 never expires.
+    pub expires_at: i64,
+    pub creator: Option<nostr.PubKey>,
+    pub label: str,
+    pub hints: Vec<str>,
+}
+
+// ---- Raw JSON scanning (the bundle document shape) ----
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn skip_ws(b: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_string_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    let i = start + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c < 0x20u8 { return .None }
+        if c == 34u8 { return .Some(i + 1u64) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_value_end(b: Vec<u8>, start: u64) -> Option<u64> {
+    if start >= b.len() { return .None }
+    let c = b[start]
+    if c == 34u8 { return scan_string_end(b, start) }
+    if c == 123u8 || c == 91u8 {
+        let depth = 0i64
+        let i = start
+        while i < b.len() {
+            let ch = b[i]
+            if ch == 34u8 {
+                let .Some(next) = scan_string_end(b, i) else { return .None }
+                i = next
+                continue
+            }
+            if ch == 123u8 || ch == 91u8 { depth += 1i64 }
+            if ch == 125u8 || ch == 93u8 {
+                depth -= 1i64
+                if depth == 0i64 { return .Some(i + 1u64) }
+                if depth < 0i64 { return .None }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == start { return .None }
+    .Some(i)
+}
+
+priv fn at_end(b: Vec<u8>, i: u64) -> bool {
+    skip_ws(b, i) >= b.len()
+}
+
+/// Parses a JSON object into raw field texts (duplicate keys
+/// last-wins, trailing garbage rejected).
+priv fn scan_object(text: str) -> Option<Map<str, str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 123u8 { return .None }
+    let out: Map<str, str> = Map.new()
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 125u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() || b[pos] != 34u8 { return .None }
+        let .Some(key_end) = scan_string_end(b, pos) else { return .None }
+        let key_raw = slice_str(text, pos, key_end)
+        let .Some(key) = decode_str(key_raw) else { return .None }
+        pos = skip_ws(b, key_end)
+        if pos >= b.len() || b[pos] != 58u8 { return .None }
+        let vstart = skip_ws(b, pos + 1u64)
+        let .Some(vend) = scan_value_end(b, vstart) else { return .None }
+        out.insert(key, slice_str(text, vstart, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 125u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+/// Splits a JSON array into raw element texts.
+priv fn scan_array(text: str) -> Option<Vec<str>> {
+    let b = bytes_of(text)
+    let pos = skip_ws(b, 0u64)
+    if pos >= b.len() || b[pos] != 91u8 { return .None }
+    let out: Vec<str> = []
+    pos = skip_ws(b, pos + 1u64)
+    if pos < b.len() && b[pos] == 93u8 {
+        if at_end(b, pos + 1u64) { return .Some(out) }
+        return .None
+    }
+    while true {
+        pos = skip_ws(b, pos)
+        if pos >= b.len() { return .None }
+        let .Some(vend) = scan_value_end(b, pos) else { return .None }
+        out.push(slice_str(text, pos, vend))
+        pos = skip_ws(b, vend)
+        if pos < b.len() && b[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < b.len() && b[pos] == 93u8 {
+            if at_end(b, pos + 1u64) { return .Some(out) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn decode_str(raw: str) -> Option<str> {
+    try { .Some(std.json.decode<str>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn decode_u64(raw: str) -> Option<u64> {
+    try { .Some(std.json.decode<u64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+priv fn decode_i64(raw: str) -> Option<i64> {
+    try { .Some(std.json.decode<i64>(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+/// The raw text of a field, cloned out of the map.
+priv fn field_raw(fields: Map<str, str>, key: str) -> Option<str> {
+    match fields.get_view(key) {
+        .Some(view) => .Some(view.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn quote_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn hex_of(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+/// Strict 64-char lowercase hex (Go: parseHex32).
+priv fn parse_hex32(s: str) -> [u8; 32] fails { Error } {
+    if s.len() != 64u64 { fail .Bundle }
+    let b: [u8] = s
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { fail .Bundle }
+    }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => fail .Bundle,
+    }
+    if decoded.len() != 32u64 { fail .Bundle }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = decoded[i] }
+    out
+}
+
+priv fn string_field(fields: Map<str, str>, key: str) -> str fails { Error } {
+    match field_raw(fields, key) {
+        .None => "".clone(),
+        .Some(raw) => {
+            if raw == "null" { return "".clone() }
+            let .Some(s) = decode_str(raw) else { fail .Bundle }
+            s
+        }
+    }
+}
+
+priv fn u64_field(fields: Map<str, str>, key: str) -> u64 fails { Error } {
+    match field_raw(fields, key) {
+        .None => 0u64,
+        .Some(raw) => {
+            if raw == "null" { return 0u64 }
+            let .Some(n) = decode_u64(raw) else { fail .Bundle }
+            n
+        }
+    }
+}
+
+priv fn i64_field(fields: Map<str, str>, key: str) -> i64 fails { Error } {
+    match field_raw(fields, key) {
+        .None => 0i64,
+        .Some(raw) => {
+            if raw == "null" { return 0i64 }
+            let .Some(n) = decode_i64(raw) else { fail .Bundle }
+            n
+        }
+    }
+}
+
+priv fn pubkey_field(fields: Map<str, str>, key: str) -> Option<nostr.PubKey> needs { nostr.Shim } fails { Error } {
+    match field_raw(fields, key) {
+        .None => .None,
+        .Some(raw) => {
+            if raw == "null" { return .None }
+            let .Some(text) = decode_str(raw) else { fail .Bundle }
+            if text.len() == 0u64 { return .None }
+            let pk: nostr.PubKey = try { nostr.PubKey.from_hex_checked(text)? } catch {
+                _ => fail .Bundle,
+            }
+            .Some(pk)
+        }
+    }
+}
+
+priv fn media_pointer_parse(fields: Map<str, str>, key: str) -> Option<concord.community.MediaPointer> fails { Error } {
+    match field_raw(fields, key) {
+        .None => .None,
+        .Some(raw) => {
+            if raw == "null" { return .None }
+            let .Some(obj) = scan_object(raw) else { fail .Bundle }
+            .Some(concord.community.MediaPointer {
+                url: string_field(obj.clone(), "url")?,
+                key: string_field(obj.clone(), "key")?,
+                nonce: string_field(obj.clone(), "nonce")?,
+                hash: string_field(obj.clone(), "hash")?,
+            })
+        }
+    }
+}
+
+priv fn media_pointer_json(p: concord.community.MediaPointer) -> str {
+    "{\"url\":${quote_str(p.url.clone())},\"key\":${quote_str(p.key.clone())},\"nonce\":${quote_str(p.nonce.clone())},\"hash\":${quote_str(p.hash.clone())}}"
+}
+
+// ---- Bundle JSON (Go: Bundle.MarshalJSON / UnmarshalJSON) ----
+
+/// Renders the bundle with the exact hex/field names of CORD-05.
+/// `name` is always emitted, even empty: peers read it as a string
+/// and crash on an absent field (Go: MarshalJSON).
+pub fn Bundle.encode(b: Bundle) -> str {
+    let out = "{"
+    out.push(quote_str("community_id"))
+    out.push(":")
+    out.push(quote_str(hex_of(b.community_id)))
+    out.push(",")
+    out.push(quote_str("owner"))
+    out.push(":")
+    out.push(quote_str(b.owner.hex()))
+    out.push(",")
+    out.push(quote_str("owner_salt"))
+    out.push(":")
+    out.push(quote_str(hex_of(b.owner_salt)))
+    out.push(",")
+    out.push(quote_str("community_root"))
+    out.push(":")
+    out.push(quote_str(hex_of(b.community_root)))
+    out.push(",")
+    out.push(quote_str("root_epoch"))
+    out.push(":${b.root_epoch}")
+    match b.control_pk.clone() {
+        .Some(pk) => {
+            out.push(",")
+            out.push(quote_str("control_pk"))
+            out.push(":")
+            out.push(quote_str(pk.hex()))
+        }
+        .None => {}
+    }
+    if b.channels.len() != 0u64 {
+        out.push(",")
+        out.push(quote_str("channels"))
+        out.push(":[")
+        let first = true
+        for ch in b.channels.clone() {
+            if first {
+                first = false
+            } else {
+                out.push(",")
+            }
+            out.push("{\"id\":")
+            out.push(quote_str(hex_of(ch.id)))
+            out.push(",\"key\":")
+            out.push(quote_str(hex_of(ch.key)))
+            out.push(",\"epoch\":${ch.epoch}")
+            if ch.name.len() != 0u64 {
+                out.push(",\"name\":")
+                out.push(quote_str(ch.name.clone()))
+            }
+            out.push("}")
+        }
+        out.push("]")
+    }
+    if b.relays.len() != 0u64 {
+        out.push(",")
+        out.push(quote_str("relays"))
+        out.push(":[")
+        let first = true
+        for relay in b.relays.clone() {
+            if first {
+                first = false
+            } else {
+                out.push(",")
+            }
+            out.push(quote_str(relay))
+        }
+        out.push("]")
+    }
+    out.push(",")
+    out.push(quote_str("name"))
+    out.push(":")
+    out.push(quote_str(b.name.clone()))
+    match b.icon.clone() {
+        .Some(p) => {
+            out.push(",")
+            out.push(quote_str("icon"))
+            out.push(":")
+            out.push(media_pointer_json(p))
+        }
+        .None => {}
+    }
+    match b.banner.clone() {
+        .Some(p) => {
+            out.push(",")
+            out.push(quote_str("banner"))
+            out.push(":")
+            out.push(media_pointer_json(p))
+        }
+        .None => {}
+    }
+    if b.description.len() != 0u64 {
+        out.push(",")
+        out.push(quote_str("description"))
+        out.push(":")
+        out.push(quote_str(b.description.clone()))
+    }
+    if b.expires_at != 0i64 {
+        out.push(",")
+        out.push(quote_str("expires_at"))
+        out.push(":${b.expires_at}")
+    }
+    match b.creator.clone() {
+        .Some(pk) => {
+            out.push(",")
+            out.push(quote_str("creator_npub"))
+            out.push(":")
+            out.push(quote_str(pk.hex()))
+        }
+        .None => {}
+    }
+    if b.label.len() != 0u64 {
+        out.push(",")
+        out.push(quote_str("label"))
+        out.push(":")
+        out.push(quote_str(b.label.clone()))
+    }
+    out.push("}")
+    out
+}
+
+/// Parses a bundle, refusing non-canonical hex (Go: UnmarshalJSON).
+pub fn parse_bundle(text: str) -> Bundle needs { nostr.Shim } fails { Error } {
+    let .Some(fields) = scan_object(text) else { fail .Bundle }
+    let community_id = match field_raw(fields.clone(), "community_id") {
+        .Some(raw) => {
+            let .Some(s) = decode_str(raw) else { fail .Bundle }
+            parse_hex32(s)?
+        }
+        .None => fail .Bundle,
+    }
+    let owner_salt = match field_raw(fields.clone(), "owner_salt") {
+        .Some(raw) => {
+            let .Some(s) = decode_str(raw) else { fail .Bundle }
+            parse_hex32(s)?
+        }
+        .None => fail .Bundle,
+    }
+    let community_root = match field_raw(fields.clone(), "community_root") {
+        .Some(raw) => {
+            let .Some(s) = decode_str(raw) else { fail .Bundle }
+            parse_hex32(s)?
+        }
+        .None => fail .Bundle,
+    }
+    let owner = match pubkey_field(fields.clone(), "owner")? {
+        .Some(pk) => pk,
+        .None => nostr.ZeroPK,
+    }
+    let channels: Vec<Channel> = []
+    match field_raw(fields.clone(), "channels") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .Bundle }
+                for item in items {
+                    let .Some(obj) = scan_object(item) else { fail .Bundle }
+                    let id = match field_raw(obj.clone(), "id") {
+                        .Some(id_raw) => {
+                            let .Some(s) = decode_str(id_raw) else { fail .Bundle }
+                            parse_hex32(s)?
+                        }
+                        .None => fail .Bundle,
+                    }
+                    let key = match field_raw(obj.clone(), "key") {
+                        .Some(key_raw) => {
+                            let .Some(s) = decode_str(key_raw) else { fail .Bundle }
+                            parse_hex32(s)?
+                        }
+                        .None => fail .Bundle,
+                    }
+                    channels.push(Channel {
+                        id: id,
+                        key: key,
+                        epoch: u64_field(obj.clone(), "epoch")?,
+                        name: string_field(obj, "name")?,
+                    })
+                }
+            }
+        }
+        .None => {}
+    }
+    let relays: Vec<str> = []
+    match field_raw(fields.clone(), "relays") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .Bundle }
+                for item in items {
+                    let .Some(s) = decode_str(item) else { fail .Bundle }
+                    relays.push(s)
+                }
+            }
+        }
+        .None => {}
+    }
+    Bundle {
+        community_id: community_id,
+        owner: owner,
+        owner_salt: owner_salt,
+        community_root: community_root,
+        root_epoch: u64_field(fields.clone(), "root_epoch")?,
+        control_pk: pubkey_field(fields.clone(), "control_pk")?,
+        channels: channels,
+        relays: relays,
+        name: string_field(fields.clone(), "name")?,
+        icon: media_pointer_parse(fields.clone(), "icon")?,
+        banner: media_pointer_parse(fields.clone(), "banner")?,
+        description: string_field(fields.clone(), "description")?,
+        expires_at: i64_field(fields.clone(), "expires_at")?,
+        creator: pubkey_field(fields.clone(), "creator_npub")?,
+        label: string_field(fields.clone(), "label")?,
+        hints: [],
+    }
+}
+
+// ---- Sanitize / Validate (Go: Sanitize, Validate) ----
+
+/// Truncates the relay set to the community cap (CORD-05 §1) and
+/// the description preview to its byte cap. It never errors: a
+/// hostile link must degrade, not crash the client (Go: Sanitize).
+pub fn Bundle.sanitize(b: Bundle) -> Bundle {
+    let out = b.clone()
+    if out.relays.len() > MaxInviteRelays {
+        let kept: Vec<str> = []
+        for i in 0..MaxInviteRelays { kept.push(out.relays[i].clone()) }
+        out.relays = kept
+    }
+    out.description = cap_invite_description(out.description.clone())
+    out
+}
+
+/// Truncates a description to MaxInviteDescription bytes on a UTF-8
+/// code-point boundary (Go: capInviteDescription).
+priv fn cap_invite_description(s: str) -> str {
+    if s.len() <= MaxInviteDescription { return s.clone() }
+    let b = bytes_of(s.clone())
+    let end = MaxInviteDescription
+    while end > 0u64 && (b[end] & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Enforces the bundle's self-certification and structural bounds.
+/// The owner proof is the only trust anchor: community_id MUST
+/// reproduce from (owner, owner_salt) (Go: Validate).
+pub fn Bundle.validate(b: Bundle) -> () fails { Error } {
+    if b.owner == nostr.ZeroPK { fail .Bundle }
+    if concord.community.community_id(b.owner, b.owner_salt) != b.community_id {
+        fail .Bundle
+    }
+    if b.channels.len() > MaxInviteChannels { fail .Bundle }
+    if b.relays.len() > MaxInviteRelays { fail .Bundle }
+    if b.name.len() > MaxInviteName || b.label.len() > MaxInviteLabel { fail .Bundle }
+    if b.description.len() > MaxInviteDescription { fail .Bundle }
+    match b.icon.clone() {
+        .Some(p) => {
+            if p.url.len() > MaxInviteIcon { fail .Bundle }
+        }
+        .None => {}
+    }
+    for ch in b.channels.clone() {
+        if ch.name.len() > MaxInviteName { fail .Bundle }
+    }
+}
+
+// ---- Token sealing (Go: InviteKey, EncryptBundle, DecryptBundle) ----
+
+/// Derives the bundle key from the link token (CORD-05 §2, CORD-02
+/// A.6): hkdf(token, "concord/invite-key", id = 0…0). Per Appendix
+/// A.1 the id is always present, 32 zero bytes for a label with no
+/// meaningful id (Go: InviteKey).
+pub fn invite_key(token: [u8]) -> [u8; 32] fails { Error } {
+    if token.len() == 0u64 { fail .Bundle }
+    let zeros: [u8; 32] = [0u8; 32]
+    let id_slice: [u8] = zeros
+    try { concord.ckdf.derive32(token, id_slice, LabelInviteKey, .None)? } catch {
+        _ => fail .Bundle,
+    }
+}
+
+/// Seals a bundle under the link token. The bundle is sanitized
+/// first, so an over-long description preview is truncated rather
+/// than refusing the link (Go: EncryptBundle).
+pub fn encrypt_bundle(b: Bundle, token: [u8]) -> str needs { std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let clean = b.sanitize()
+    clean.validate()?
+    let key = invite_key(token)?
+    let plain = clean.encode()
+    nostr.nip44.encrypt(plain, key, .None)?
+}
+
+/// Opens and validates a token-encrypted bundle (Go: DecryptBundle).
+pub fn decrypt_bundle(content: str, token: [u8]) -> Bundle needs { nostr.Shim } fails { Error } {
+    let key = invite_key(token)?
+    let plain: str = try { nostr.nip44.decrypt(content, key)? } catch {
+        _ => fail .Bundle,
+    }
+    let parsed = parse_bundle(plain)?
+    let clean = parsed.sanitize()
+    clean.validate()?
+    clean
+}
+
+// ---- Bundle events (Go: BundleEvent, RevocationEvent, OpenBundleEvent) ----
+
+/// Builds the addressable, token-encrypted bundle at the link
+/// coordinate (kind 33301, empty d) authored by the link signer
+/// (CORD-05 §2) (Go: BundleEvent).
+pub fn bundle_event(b: Bundle, link_signer: nostr.SecretKey, token: [u8], created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let content = encrypt_bundle(b, token)?
+    let ev = nostr.Event.new()
+    ev.kind = KindInviteBundle
+    ev.pubkey = link_signer.public_key()
+    ev.created_at = created_at
+    ev.content = content
+    ev.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["d".clone(), "".clone()] },
+        nostr.Tag { items: ["vsk".clone(), "6".clone()] },
+    ] }
+    ev.sign(link_signer)?
+    ev
+}
+
+/// Builds the tombstone that retires a link: same coordinate and
+/// signer, vsk 9, empty content (CORD-05 §2) (Go: RevocationEvent).
+pub fn revocation_event(link_signer: nostr.SecretKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let ev = nostr.Event.new()
+    ev.kind = KindInviteBundle
+    ev.pubkey = link_signer.public_key()
+    ev.created_at = created_at
+    ev.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["d".clone(), "".clone()] },
+        nostr.Tag { items: ["vsk".clone(), "9".clone()] },
+    ] }
+    ev.sign(link_signer)?
+    ev
+}
+
+/// Verifies and opens a fetched bundle at a link coordinate. A
+/// tombstone yields Error.Revoked (Go: OpenBundleEvent).
+pub fn open_bundle_event(ev: nostr.Event, token: [u8]) -> Bundle needs { nostr.Shim } fails { Error } {
+    if ev.kind != KindInviteBundle || !ev.verify_id_and_signature() {
+        fail .Bundle
+    }
+    if !has_empty_d(ev.tags.clone()) { fail .Bundle }
+    match vsk_tag(ev.tags.clone()) {
+        6i64 => decrypt_bundle(ev.content.clone(), token)?,
+        9i64 => fail .Revoked,
+        _ => fail .Bundle,
+    }
+}
+
+priv fn has_empty_d(tags: nostr.Tags) -> bool {
+    for tag in tags.items {
+        if tag.items.len() == 2u64 && tag.items[0u64] == "d" && tag.items[1u64] == "" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vsk_tag(tags: nostr.Tags) -> i64 {
+    for tag in tags.items {
+        if tag.items.len() == 2u64 && tag.items[0u64] == "vsk" {
+            match decode_i64(tag.items[1u64].clone()) {
+                .Some(n) => return n,
+                .None => {}
+            }
+        }
+    }
+    -1i64
+}

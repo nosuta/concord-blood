@@ -96,8 +96,11 @@ are this repo's gate (see AGENTS.md).
       below), so both are unblocked; their remaining logic
       (giftwrap/wire-based) ports mechanically next. The invite
       link layer (fragment codec, locator/link parsing) has
-      landed and unblocked `pkg/discover`; the encrypted bundle,
-      direct invites, invite list, and `pkg/join` remain.
+      landed and unblocked `pkg/discover`; the encrypted bundle
+      layer (Bundle JSON/validate/sanitize, token sealing via the
+      A.6 `invite_key` vectors, bundle/revocation events, and the
+      join rendering) has since landed too. Direct invites, the
+      invite list, and `pkg/join` remain.
 
 ## Phase 3 — Crypto-dependent packages
 
@@ -165,10 +168,10 @@ are this repo's gate (see AGENTS.md).
       ACLs/syncs/writers, permissions resolution), guestbook,
       sealed channels, compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
-      before the fold itself. `invite` bundle layers/`join` ride
-      on this (`pins`, voice KeysFor/Room, rekey RollAccess/Vac,
-      and discover on the invite link layer already landed on
-      the foundation).
+      before the fold itself. `invite` direct/list layers and
+      `join` ride on this (`pins`, voice KeysFor/Room, rekey
+      RollAccess/Vac, and discover + the invite link/bundle
+      layers already landed on the foundation).
 - [ ] `client`: `Client` facade, session, event bus, warm-open caches
       (persisted fold snapshot, opened rumors, latest watermark).
       Server-streaming equivalents become scoped Blood tasks; drop the

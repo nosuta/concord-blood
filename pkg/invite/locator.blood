@@ -19,13 +19,6 @@ priv fn is_space_byte(c: u8) -> bool {
     c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
 }
 
-priv fn bytes_of(s: str) -> Vec<u8> {
-    let b: [u8] = s
-    let out: Vec<u8> = []
-    for c in b { out.push(c) }
-    out
-}
-
 /// Last index of a single byte, or None.
 priv fn last_index_byte(s: str, byte: u8) -> Option<u64> {
     let b = bytes_of(s)

@@ -113,8 +113,8 @@ done except deferred items: `ordering` (fracdex inline), `golink`,
 `giftwrap`, `ephemeral`, `typing`, `stream` core (Pool/subscribe/
 send await a nostr-blood transport), `dm` (inline NIP-59),
 `communitylist`. Deferred: `invite`/`join` (need Phase 3 ckdf +
-Phase 5 community; its link layer has since landed),
-`discover` since ported on that link layer, `pins` on the
+Phase 5 community; its link and bundle layers have since
+landed, as has `discover` on the link layer, and `pins` on the
 Phase 5 foundation. Phase 3 done: `ckdf` (HKDF + scalar
 rejection sampling), `voice` (CORD-07 protocol logic incl.
 KeysFor/Room on the Phase 5 foundation), `rekey`
@@ -127,7 +127,8 @@ foundation done: `pkg/community` wire layer (edition, access,
 roles, locators, planes, entities, channel, banlist, registry,
 media incl. manual arbitrary-nonce AES-GCM, timer, history); the
 fold (Roster/Fold/State, Roles v2, compaction/refounding) is
-next, and the `invite` bundle layers/`join` unblock on it
-(`pins`, voice KeysFor/Room, rekey RollAccess/Vac, and discover
-on the invite link layer already landed on the foundation). `docs/TODO.md` holds the
+next, and the `invite` direct/list layers/`join` unblock on
+it (`pins`, voice KeysFor/Room, rekey RollAccess/Vac, discover,
+and the invite link/bundle layers already landed on the
+foundation). `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).

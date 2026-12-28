@@ -1,0 +1,220 @@
+// Ported from ../concord-go/pkg/invite/invite_test.go (bundle tests)
+// plus join rendering checks for join.go, which Go only exercises
+// through the client tests.
+namespace concord.invite
+
+priv fn first_byte_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn first_byte_id(first: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0u64] = first
+    out
+}
+
+priv fn hex_id(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out = "".clone()
+    for _ in 0..n { out.push(s.clone()) }
+    out
+}
+
+priv fn token_bytes(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+priv fn test_bundle() -> Bundle needs { nostr.Shim } {
+    let owner = first_byte_key(7u8).public_key()
+    let salt = first_byte_id(0x33u8)
+    let community_id = concord.community.community_id(owner, salt)
+    Bundle {
+        community_id: community_id,
+        owner: owner,
+        owner_salt: salt,
+        community_root: first_byte_id(0x44u8),
+        root_epoch: 2u64,
+        control_pk: .Some(first_byte_key(8u8).public_key()),
+        channels: [Channel { id: first_byte_id(0x55u8), key: first_byte_id(0x66u8), epoch: 1u64, name: "general".clone() }],
+        relays: ["wss://jskitty.com/nostr".clone()],
+        name: "Vector".clone(),
+        icon: .Some(concord.community.MediaPointer { url: "https://example.com/icon.png".clone(), key: "aa".clone(), nonce: "bb".clone(), hash: "cc".clone() }),
+        banner: .None,
+        description: "".clone(),
+        expires_at: 0i64,
+        creator: .Some(first_byte_key(9u8).public_key()),
+        label: "Reddit".clone(),
+        hints: [],
+    }
+}
+
+test "invite key reference vector" {
+    // Pins hkdf(token, "concord/invite-key" || 0x00 || zeros(32)).
+    let token: Vec<u8> = []
+    for i in 0..16u64 { token.push(i.to_u8()) }
+    let key = invite_key(token)?
+    assert hex_id(key) == "5bf6803990de4e32bd1ee51dfd122381aa3c4d818fccb6e892a7f7fbcc3a8196"
+    let seven_key = invite_key([0x07u8; 16])?
+    assert hex_id(seven_key) == "94bf8b0d89e579ddaeccf8d9db3f5de5c86a1259c597f2560ff0120173bc5e1f"
+}
+
+test "bundle icon is media pointer" {
+    provide { nostr.Shim } {
+        let owner = first_byte_key(7u8).public_key()
+        let salt = first_byte_id(0x33u8)
+        let community_id = concord.community.community_id(owner, salt)
+        let raw = "{\"community_id\":\"${hex_id(community_id)}\",\"owner\":\"${owner.hex()}\",\"owner_salt\":\"${hex_id(salt)}\",\"community_root\":\"${repeat_str("44", 32u64)}\",\"root_epoch\":0,\"name\":\"Vector\",\"icon\":{\"url\":\"https://blossom.example/x\",\"key\":\"aa\",\"nonce\":\"bb\",\"hash\":\"cc\"}}"
+        let b = parse_bundle(raw)?
+        match b.icon.clone() {
+            .Some(p) => assert p.url == "https://blossom.example/x",
+            .None => { assert false },
+        }
+        b.validate()?
+        // A bare string must not be accepted as an icon.
+        let raw_string_icon = "{\"community_id\":\"${hex_id(community_id)}\",\"owner\":\"${owner.hex()}\",\"owner_salt\":\"${hex_id(salt)}\",\"community_root\":\"${repeat_str("44", 32u64)}\",\"root_epoch\":0,\"name\":\"Vector\",\"icon\":\"https://blossom.example/x\"}"
+        let rejected: bool = try { parse_bundle(raw_string_icon)?; false } catch { Error.Bundle => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "bundle json round trip" {
+    provide { nostr.Shim } {
+        let b = test_bundle()
+        b.validate()?
+        let data = b.encode()
+        assert data.contains("\"community_id\":\"")
+        assert !data.contains("[68,")
+        let got = parse_bundle(data)?
+        assert got == b
+    }
+}
+
+test "bundle name always present" {
+    provide { nostr.Shim } {
+        let b = test_bundle()
+        let unnamed = b.clone()
+        unnamed.name = "".clone()
+        let data = unnamed.encode()
+        assert data.contains("\"name\":\"\"")
+    }
+}
+
+test "bundle validation and sanitize" {
+    provide { nostr.Shim } {
+        let b = test_bundle()
+        let bad = b.clone()
+        bad.owner_salt = first_byte_id(0xccu8)
+        let rejected_owner: bool = try { bad.validate()?; false } catch { Error.Bundle => true, _ => ? }
+        assert rejected_owner
+
+        let too_many = b.clone()
+        let i = 0u64
+        while i < MaxInviteChannels + 1u64 {
+            too_many.channels.push(Channel { id: [0u8; 32], key: [0u8; 32], epoch: 0u64, name: "".clone() })
+            i += 1u64
+        }
+        let rejected_channels: bool = try { too_many.validate()?; false } catch { Error.Bundle => true, _ => ? }
+        assert rejected_channels
+
+        let long = b.clone()
+        long.name = repeat_str("x", MaxInviteName + 1u64)
+        let rejected_name: bool = try { long.validate()?; false } catch { Error.Bundle => true, _ => ? }
+        assert rejected_name
+
+        let wide = b.clone()
+        let j = 0u64
+        while j < MaxInviteRelays + 3u64 {
+            wide.relays.push("".clone())
+            j += 1u64
+        }
+        let clean = wide.sanitize()
+        assert clean.relays.len() == MaxInviteRelays
+    }
+}
+
+test "bundle encryption" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let b = test_bundle()
+        let token = token_bytes("sixteen-byte-tok")
+        let content = encrypt_bundle(b.clone(), token.clone())?
+        assert !content.contains("community_id")
+        let got = decrypt_bundle(content, token)?
+        // Sanitize is identity on the test bundle, so it round-trips.
+        assert got == b
+        let rejected: bool = try { decrypt_bundle(content.clone(), token_bytes("wrong-token-16b!"))?; false } catch { Error.Bundle => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "bundle event and revocation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let b = test_bundle()
+        let token = mint_token()?
+        let token_slice: [u8] = token
+        let ev = bundle_event(b.clone(), first_byte_key(21u8), token_slice, nostr.Timestamp { secs: 1000i64 })?
+        assert ev.kind == KindInviteBundle
+        assert ev.pubkey == first_byte_key(21u8).public_key()
+        let got = open_bundle_event(ev.clone(), token_slice)?
+        assert got == b
+
+        let rev = revocation_event(first_byte_key(21u8), nostr.Timestamp { secs: 2000i64 })?
+        let revoked: bool = try { open_bundle_event(rev, token_slice)?; false } catch { Error.Revoked => true, _ => ? }
+        assert revoked
+
+        // A tampered bundle event fails signature verification.
+        let tampered = ev.clone()
+        tampered.content = "AAAA".clone()
+        let rejected_tamper: bool = try { open_bundle_event(tampered, token_slice)?; false } catch { _ => true }
+        assert rejected_tamper
+    }
+}
+
+test "join rendering" {
+    provide { nostr.Shim } {
+        let b = test_bundle()
+        let creator = first_byte_key(9u8).public_key()
+        match b.attribution() {
+            .Some(tag) => {
+                assert tag.items.len() == 3u64
+                assert tag.items[0u64] == "invite"
+                assert tag.items[1u64] == creator.hex()
+                assert tag.items[2u64] == "Reddit"
+            }
+            .None => { assert false },
+        }
+        let no_creator = b.clone()
+        no_creator.creator = .None
+        assert no_creator.attribution() is .None
+
+        // Expiry: zero never expires; a past deadline refuses joining.
+        b.can_join(999999i64)?
+        let expiring = b.clone()
+        expiring.expires_at = 1000i64
+        expiring.can_join(999i64)?
+        let expired: bool = try { expiring.can_join(1000i64)?; false } catch { Error.Expired => true, _ => ? }
+        assert expired
+
+        let member = first_byte_key(31u8)
+        let rumor = join_rumor(b.clone(), member, concord.wire.Millis { v: 100000i64 })?
+        assert rumor.kind == KindJoinLeave
+        assert rumor.content == "join"
+        assert rumor.created_at.secs == 100i64
+        assert rumor.check_id()
+        assert rumor.pubkey == first_byte_key(31u8).public_key()
+        assert rumor.tags.items.len() == 2u64
+        assert rumor.tags.items[0u64].items[0u64] == "ms"
+        assert rumor.tags.items[1u64].items[0u64] == "invite"
+
+        let negative: bool = try { join_rumor(b.clone(), first_byte_key(31u8), concord.wire.Millis { v: -1i64 })?; false } catch { Error.Bundle => true, _ => ? }
+        assert negative
+    }
+}
