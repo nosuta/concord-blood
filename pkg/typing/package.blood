@@ -1,7 +1,7 @@
 Package {
     name: "concord.typing"
     deps: [
-        Dep { name: "nostr", source: .Path { path: "../../../nostr-blood" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "nostr", source: .Path { path: "../../third_party/nostr-blood" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.wire", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.ephemeral", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]

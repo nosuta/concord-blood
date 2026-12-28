@@ -43,18 +43,23 @@ suites define correctness. This repository depends on `../nostr-blood`
 
 ## Dependencies
 
-- **nostr-blood is a sibling Blood package**, consumed via a path dependency.
-  Blood resolves `.Path` deps only between members of a workspace declared
-  at the packages' common ancestor, so the workspace is `../workspace.blood`
-  (parent directory, *outside* this repo): members are `concord-blood/pkg/*`,
-  `concord-blood/client`, `concord-blood/cmd/*`, and `nostr-blood`, and the
-  pinned `toolchain:` lives there (root-only in a workspace;
-  `nostr-blood/package.blood` no longer declares one). From a package in
-  `pkg/<x>/` the dep path is `../../../nostr-blood`; `client`/`cmd` depend
-  on workspace members by name (no `source:`). This repo therefore only
-  builds in the sibling layout, beside `../nostr-blood` under one parent.
-  Do not vendor or fork its internals here; crypto/transport gaps are fixed
-  in nostr-blood.
+- **nostr-blood is a git submodule** at `third_party/nostr-blood`
+  (github.com/nosuta/nostr-blood), consumed via path dependencies.
+  Blood resolves `.Path` deps only between members of a workspace
+  inside the checkout, so the workspace is this repo's tracked
+  `workspace.blood`: members are `pkg/*`, `client`, `cmd/*`, and
+  `third_party/nostr-blood`, and the pinned `toolchain:` lives
+  there (root-only in a workspace; `nostr-blood/package.blood`
+  deliberately declares none — standalone checkouts run unpinned).
+  From a package in `pkg/<x>/` the dep path is
+  `../../third_party/nostr-blood`; `client` uses
+  `../third_party/nostr-blood`, `cmd/concord-cli`
+  `../../third_party/nostr-blood`. A fresh
+  `git clone --recurse-submodules` builds standalone; bump the
+  submodule pin deliberately to consume nostr-blood changes (the
+  old sibling layout with a parent `../workspace.blood` outside
+  the repo is retired). Do not fork its internals here;
+  crypto/transport gaps are fixed in nostr-blood.
 - **SQLite**: native via `bsqlite` + `sql.sqlite` (Blood packages). The web
   persistence story (OPFS via a JS host shim) is a later phase — see
   `docs/TODO.md`. Keep the `store` boundary driver-agnostic: `MemStore` for
@@ -76,12 +81,11 @@ blood test concord.wire concord.ckdf concord.community concord.communitylist con
 source ~/.local/wasi-sdk-env.sh
 ```
 
-Plain `blood check` / `blood test` with no targets covers the whole
-parent workspace (`../workspace.blood`), including the separately
-developed `nostr-blood` member; its in-progress changes can
-transiently break plain runs (even at load time). The scoped commands
-above are the gate for this repo; run the plain ones too when the
-sibling tree is green.
+Plain `blood check` / `blood test` with no targets covers this
+repo's whole workspace (including the `third_party/nostr-blood`
+submodule member at its pin; the pin only moves deliberately,
+so plain runs are stable). The scoped commands above are the
+gate for this repo.
 
 - Port test vectors from `../concord-go` alongside the code they cover;
   a package without passing vectors is not done. The Go client test suite
@@ -105,8 +109,9 @@ sibling tree is green.
 ## Status
 
 Phase 0 scaffolding done: per-package Blood packages under `pkg/`,
-`client/`, and `cmd/` (stubs only), parent workspace at
-`../workspace.blood` with the toolchain pin and the `nostr` path dep
+`client/`, and `cmd/` (stubs only), in-repo workspace at
+`workspace.blood` (nostr-blood as the `third_party/` submodule)
+with the toolchain pin and the `nostr` path dep
 wired (wire -> nostr proven; client/cli chain on top). Test-vector
 strategy in `docs/testing.md`. Phase 1 done: `pkg/wire` ported
 byte-identically to Go (all Go vectors green in both repos). Phase 2

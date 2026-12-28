@@ -18,6 +18,12 @@ bulk ports mechanically; the real work is vectors and the `av` question.
       `nostr-blood/package.blood` dropped its own `toolchain:` row for
       the same reason. Consequence: this repo only builds in the
       sibling layout (`concord-blood/` beside `nostr-blood/`).
+      Resolved 2026-12-28: the workspace moved in-repo
+      (`workspace.blood` + tracked `package.lock`) with nostr-blood
+      as the `third_party/nostr-blood` git submodule (Blood rejects
+      workspace members outside the checkout); a fresh
+      `--recurse-submodules` clone builds standalone and the old
+      parent `../workspace.blood` outside the repo is retired.
 - [x] Layout decision mirroring `../concord-go`: `pkg/*` low-level
       packages, `client/` facade, `cmd/` shells. Each is its own Blood
       package (`concord.wire`, `concord.ckdf`, ..., `concord.client`,
