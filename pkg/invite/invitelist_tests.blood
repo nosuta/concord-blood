@@ -1,0 +1,176 @@
+// Ported from ../concord-go/pkg/invite/invitelist_test.go.
+namespace concord.invite
+
+priv fn test_entry(token: u8, community_id: [u8; 32]) -> InviteEntry {
+    let token16: [u8; 16] = [0u8; 16]
+    token16[0u64] = token
+    InviteEntry {
+        token: token16,
+        signer_sk: first_byte_key(token + 10u8),
+        community_id: community_id,
+        url: "https://vectorapp.io/invite/abc#frag".clone(),
+        label: "Reddit".clone(),
+        created_at: 1719800000i64,
+        expires_at: 1722400000i64,
+        epoch: 0u64,
+        extra: Map.new(),
+    }
+}
+
+priv fn entry_eq(a: InviteEntry, b: InviteEntry) -> bool {
+    a.token == b.token && a.signer_sk.bytes() == b.signer_sk.bytes() && a.community_id == b.community_id && a.url == b.url && a.label == b.label && a.created_at == b.created_at && a.expires_at == b.expires_at && a.epoch == b.epoch && a.extra.len() == b.extra.len()
+}
+
+test "invite entry round trip" {
+    let cid = fold_id_invite(0x42u8)
+    let e = test_entry(1u8, cid)
+    e.extra.insert("future".clone(), "{\"x\":1}".clone())
+    let data = e.encode()
+    assert data.contains("\"token\":\"01")
+    let doc = "{\"entries\":[".clone()
+    doc.push(data.clone())
+    doc.push("],\"tombstones\":[]}")
+    let got = parse_invite_list_document(doc)?
+    assert got.entries.len() == 1u64
+    assert entry_eq(got.entries[0u64].clone(), e.clone())
+    match got.entries[0u64].extra.get_view("future".clone()) {
+        .Some(raw) => assert raw.to_owned() == "{\"x\":1}",
+        .None => { assert false },
+    }
+}
+
+priv fn fold_id_invite(first: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0u64] = first
+    out
+}
+
+test "invite list merge" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let cid = fold_id_invite(0x42u8)
+        let e1 = test_entry(1u8, cid)
+        let e2 = test_entry(2u8, cid)
+        let a = InviteList { entries: [], tombstones: [], extra: Map.new() }
+        a.add(e1.clone())
+        a.revoke(e2.token, cid)
+        let b = InviteList { entries: [], tombstones: [], extra: Map.new() }
+        b.add(e2.clone())
+        b.add(e1.clone())
+        b.add(e1.clone()) // immutable duplicate is ignored
+        a.merge(b.clone())
+        b.merge(a.clone())
+        let ea = a.encode_document()?
+        let eb = b.encode_document()?
+        assert ea == eb
+        assert a.find(e1.token) is .Some
+        // A tombstone always beats an entry, terminally.
+        assert a.find(e2.token) is .None
+        let live = a.live(0i64)
+        assert live.len() == 1u64
+        assert live[0u64].token == e1.token
+    }
+}
+
+test "invite list event round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let self_key = first_byte_key(77u8)
+        let cid = fold_id_invite(0x42u8)
+        let list = InviteList { entries: [test_entry(1u8, cid)], tombstones: [], extra: Map.new() }
+        let ev = invite_list_event(list.clone(), self_key, nostr.Timestamp { secs: 1000i64 })?
+        assert ev.kind == KindInviteList
+        assert ev.pubkey == self_key.public_key()
+        assert !ev.content.contains("token")
+        let got = open_invite_list_event(ev.clone(), self_key)?
+        assert got.entries.len() == 1u64
+        assert entry_eq(got.entries[0u64].clone(), list.entries[0u64].clone())
+        assert got.tombstones.len() == 0u64
+        let rejected_holder: bool = try { open_invite_list_event(ev.clone(), first_byte_key(78u8))?; false } catch { _ => true }
+        assert rejected_holder
+        let tampered = ev.clone()
+        tampered.content = "AAAA".clone()
+        let rejected_tamper: bool = try { open_invite_list_event(tampered, self_key)?; false } catch { _ => true }
+        assert rejected_tamper
+    }
+}
+
+test "invite list rejects malformed" {
+    let cid = fold_id_invite(0x42u8)
+    let bad = InviteList { entries: [], tombstones: [], extra: Map.new() }
+    let overlong = test_entry(1u8, cid)
+    overlong.url = "".clone()
+    let i = 0u64
+    while i < MaxInviteURL + 1u64 {
+        overlong.url.push("x")
+        i += 1u64
+    }
+    bad.add(overlong)
+    let rejected_url: bool = try { bad.validate()?; false } catch { Error.InviteList => true, _ => ? }
+    assert rejected_url
+    let rejected_upper: bool = try { decode_invite_list("{\"entries\":[{\"token\":\"11\",\"signer_sk\":\"ab\",\"community_id\":\"00\"}]}")?; false } catch { Error.InviteList => true, _ => ? }
+    assert rejected_upper
+}
+
+test "bundle can join expiry" {
+    provide { nostr.Shim } {
+        let b = test_bundle()
+        let expiring = b.clone()
+        expiring.expires_at = 1000i64
+        expiring.can_join(999i64)?
+        let rejected_expired: bool = try { expiring.can_join(1000i64)?; false } catch { Error.Expired => true, _ => ? }
+        assert rejected_expired
+        let never = b.clone()
+        never.expires_at = 0i64
+        never.can_join(4611686018427387904i64)?
+    }
+}
+
+test "join rumor attribution" {
+    provide { nostr.Shim } {
+        let b = test_bundle()
+        let member = first_byte_key(88u8)
+        let at = concord.wire.Millis { v: 1700000123456i64 }
+        let rumor = join_rumor(b.clone(), member, at)?
+        assert rumor.kind == KindJoinLeave
+        assert rumor.content == "join"
+        assert rumor.pubkey == member.public_key()
+        let creator = first_byte_key(9u8).public_key()
+        let attributed = false
+        for tag in rumor.tags.items.clone() {
+            if tag.items.len() == 3u64 && tag.items[0u64] == "invite" && tag.items[1u64] == creator.hex() && tag.items[2u64] == "Reddit" {
+                attributed = true
+            }
+        }
+        assert attributed
+        assert concord.wire.parse_ms(rumor.clone())? == at
+
+        let no_creator = b.clone()
+        no_creator.creator = .None
+        let plain_rumor = join_rumor(no_creator, member, at)?
+        for tag in plain_rumor.tags.items.clone() {
+            if tag.items.len() != 0u64 {
+                assert tag.items[0u64] != "invite"
+            }
+        }
+    }
+}
+
+test "invite entry epoch and sever" {
+    let cid = fold_id_invite(0x42u8)
+    let old = test_entry(1u8, cid)
+    let fresh = test_entry(2u8, cid)
+    fresh.epoch = 4u64
+    let other = test_entry(3u8, fold_id_invite(0x43u8))
+    other.epoch = 1u64
+    let list = InviteList { entries: [old.clone(), fresh.clone(), other.clone()], tombstones: [], extra: Map.new() }
+    let zero = old.encode()
+    assert !zero.contains("\"epoch\"")
+    let data = list.encode()
+    let decoded = parse_invite_list_document(data)?
+    assert decoded.entries.len() == 3u64
+    assert decoded.entries[0u64].epoch == 0u64
+    assert decoded.entries[1u64].epoch == 4u64
+    let retired = links_to_retire_on_sever(decoded.clone(), cid, 4u64)
+    assert retired.len() == 1u64
+    assert retired[0u64].token == old.token
+    assert links_to_retire_on_sever(decoded.clone(), cid, 1u64).len() == 1u64
+}

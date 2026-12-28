@@ -1,0 +1,752 @@
+// Invite list. Ported from
+// ../concord-go/pkg/invite/invitelist.go.
+//
+// The creator's self-encrypted Invite List (CORD-05 §4): a
+// private bookkeeping document of minted links (kind 13303,
+// replaceable, signed by their real key) and their tombstones.
+// Merge is coordination-free: the token is the entry merge key,
+// entries are immutable, tombstones union, and a tombstone beats
+// an entry terminally. Unknown fields ride through (CORD-02 §6).
+namespace concord.invite
+
+/// The creator's self-encrypted Invite List kind (CORD-05 §4)
+/// (Go: KindInviteList).
+pub const KindInviteList: nostr.Kind = nostr.Kind { v: 13303u16 }
+
+/// The extension key under which an entry records the private
+/// channel ids its bundle vends (CORD-05 §1). It is an extension
+/// field, not part of CORD-05 §4's core shape, so other
+/// implementations preserve and ignore it (Go: InviteChannelsKey).
+pub const InviteChannelsKey: str = "channels"
+
+/// One minted link: its unlock secret, the signer secret that
+/// owns the bundle coordinate, and the shareable URL
+/// (CORD-05 §4) (Go: InviteEntry).
+pub struct InviteEntry {
+    /// The link's unlock secret AND its merge key.
+    pub token: [u8; 16],
+    /// The link_signer secret: refreshing or retiring the bundle
+    /// needs it (CORD-05 §2).
+    pub signer_sk: nostr.SecretKey,
+    pub community_id: [u8; 32],
+    pub url: str,
+    pub label: str,
+    /// CreatedAt and ExpiresAt follow the spec's unix-second
+    /// example; the units are the caller's, never interpreted by
+    /// the merge.
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// The root epoch the link was minted at (CORD-05 §4);
+    /// absent reads as 0, which fails toward a Severing
+    /// Refounding's door closure (CORD-06 §3).
+    pub epoch: u64,
+    /// Unknown fields preserved for round-tripping (CORD-02 §6).
+    pub extra: Map<str, str>,
+}
+
+/// Permanently retires a link's token (CORD-05 §4)
+/// (Go: InviteTombstone).
+pub struct InviteTombstone {
+    pub token: [u8; 16],
+    pub community_id: [u8; 32],
+    pub extra: Map<str, str>,
+}
+
+/// The kind 13303 document: a creator's private bookkeeping of
+/// minted links and their tombstones (Go: InviteList).
+pub struct InviteList {
+    pub entries: Vec<InviteEntry>,
+    pub tombstones: Vec<InviteTombstone>,
+    pub extra: Map<str, str>,
+}
+
+priv fn entry_keys() -> Vec<str> {
+    ["token".clone(), "signer_sk".clone(), "community_id".clone(), "url".clone(), "label".clone(), "created_at".clone(), "expires_at".clone(), "epoch".clone()]
+}
+
+priv fn tombstone_keys() -> Vec<str> {
+    ["token".clone(), "community_id".clone()]
+}
+
+priv fn list_keys() -> Vec<str> {
+    ["entries".clone(), "tombstones".clone()]
+}
+
+priv fn parse_hex16_strict(s: str) -> Option<[u8; 16]> {
+    if s.len() != 32u64 { return .None }
+    let b: [u8] = s
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return .None }
+    }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 16u64 { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = decoded[i] }
+    .Some(out)
+}
+
+priv fn parse_secret_strict(s: str) -> Option<nostr.SecretKey> {
+    if s.len() != 64u64 { return .None }
+    let b: [u8] = s
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return .None }
+    }
+    let decoded: Vec<u8> = try { nostr.hex_decode(s)? } catch {
+        _ => return .None,
+    }
+    if decoded.len() != 32u64 { return .None }
+    let mut_zero = true
+    for c in decoded.clone() {
+        if c != 0u8 { mut_zero = false }
+    }
+    if mut_zero { return .None }
+    nostr.SecretKey.from_slice(decoded)
+}
+
+priv fn hex16_of(token: [u8; 16]) -> str {
+    let b: [u8] = token
+    std.enc.hex_str(b)
+}
+
+priv fn invite_string_array(items: Vec<str>) -> str {
+    let out = "[".clone()
+    let first = true
+    for item in items.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(item.clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn sorted_keys_of(fields: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in fields.keys_view() {
+        keys.push(k.clone())
+    }
+    let i = 1u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let j = i
+        while j > 0u64 && keys[j - 1u64].clone() > key {
+            keys[j] = keys[j - 1u64].clone()
+            j -= 1u64
+        }
+        keys[j] = key
+        i += 1u64
+    }
+    keys
+}
+
+priv fn render_sorted_object(fields: Map<str, str>) -> str {
+    let out = "{"
+    let first = true
+    for k in sorted_keys_of(fields.clone()) {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(k.clone()))
+        out.push(":")
+        match fields.get_view(k.clone()) {
+            .Some(raw) => out.push(raw.to_owned()),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn unknown_fields_of(fields: Map<str, str>, known: Vec<str>) -> Map<str, str> {
+    let out = fields.clone()
+    for k in known.clone() {
+        let _removed = out.remove(k)
+    }
+    out
+}
+
+priv fn id_less_invite(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_hex32_list(s: str) -> [u8; 32] fails { Error } {
+    try { parse_hex32(s)? } catch {
+        _ => fail .InviteList,
+    }
+}
+
+priv fn take_string_field(fields: Map<str, str>, key: str) -> Option<str> fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return .None
+            }
+            let .Some(s) = decode_str(raw) else { fail .InviteList }
+            .Some(s)
+        }
+        .None => .None,
+    }
+}
+
+priv fn take_int_field(fields: Map<str, str>, key: str) -> i64 fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return 0i64
+            }
+            let parsed: Option<i64> = try { .Some(std.json.decode<i64>(raw)?) } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => n,
+                .None => fail .InviteList,
+            }
+        }
+        .None => 0i64,
+    }
+}
+
+/// Renders one entry with hex ids, preserving unknown fields
+/// (Go: InviteEntry.MarshalJSON).
+pub fn InviteEntry.encode(e: InviteEntry) -> str {
+    let fields: Map<str, str> = e.extra.clone()
+    fields.insert("token".clone(), quote_str(hex16_of(e.token)))
+    let signer_bytes: [u8] = e.signer_sk.bytes()
+    fields.insert("signer_sk".clone(), quote_str(std.enc.hex_str(signer_bytes)))
+    fields.insert("community_id".clone(), quote_str(hex_of(e.community_id)))
+    fields.insert("url".clone(), quote_str(e.url.clone()))
+    if e.label.len() != 0u64 {
+        fields.insert("label".clone(), quote_str(e.label.clone()))
+    }
+    if e.created_at != 0i64 {
+        fields.insert("created_at".clone(), "${e.created_at}")
+    }
+    if e.expires_at != 0i64 {
+        fields.insert("expires_at".clone(), "${e.expires_at}")
+    }
+    if e.epoch != 0u64 {
+        fields.insert("epoch".clone(), "${e.epoch}")
+    }
+    render_sorted_object(fields)
+}
+
+priv fn parse_invite_entry(fields: Map<str, str>) -> InviteEntry fails { Error } {
+    let token_text = match take_string_field(fields.clone(), "token")? {
+        .Some(s) => s,
+        .None => fail .InviteList,
+    }
+    let token = match parse_hex16_strict(token_text) {
+        .Some(t) => t,
+        .None => fail .InviteList,
+    }
+    let signer_text = match take_string_field(fields.clone(), "signer_sk")? {
+        .Some(s) => s,
+        .None => fail .InviteList,
+    }
+    let signer = match parse_secret_strict(signer_text) {
+        .Some(sk) => sk,
+        .None => fail .InviteList,
+    }
+    let community_text = match take_string_field(fields.clone(), "community_id")? {
+        .Some(s) => s,
+        .None => fail .InviteList,
+    }
+    let community_id = parse_hex32_list(community_text)?
+    let url = match take_string_field(fields.clone(), "url")? {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let label = match take_string_field(fields.clone(), "label")? {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    InviteEntry {
+        token: token,
+        signer_sk: signer,
+        community_id: community_id,
+        url: url,
+        label: label,
+        created_at: take_int_field(fields.clone(), "created_at")?,
+        expires_at: take_int_field(fields.clone(), "expires_at")?,
+        epoch: epoch_clamped(fields.clone())?,
+        extra: unknown_fields_of(fields.clone(), entry_keys()),
+    }
+}
+
+priv fn epoch_clamped(fields: Map<str, str>) -> u64 fails { Error } {
+    let raw = take_int_field(fields, "epoch")?
+    if raw < 0i64 {
+        0u64
+    } else {
+        raw.to_u64()
+    }
+}
+
+/// Records the private channel ids the invite vends. Empty means
+/// public channels only, which is the default, and leaves the
+/// field absent (Go: InviteEntry.SetChannels).
+pub fn InviteEntry.set_channels(mut e: InviteEntry, ids: Vec<[u8; 32]>) -> () {
+    if ids.len() == 0u64 {
+        let _removed = e.extra.remove(InviteChannelsKey)
+        return ()
+    }
+    let hexes: Vec<str> = []
+    let seen: Vec<[u8; 32]> = []
+    for id in ids.clone() {
+        let dup = false
+        for seen_id in seen.clone() {
+            if seen_id == id { dup = true }
+        }
+        if dup {
+            continue
+        }
+        seen.push(id)
+        hexes.push(hex_of(id))
+    }
+    e.extra.insert(InviteChannelsKey.clone(), invite_string_array(hexes))
+}
+
+/// The private channel ids this entry's bundle vends. A missing
+/// field reads as none (public channels only)
+/// (Go: InviteEntry.Channels).
+pub fn InviteEntry.channels(e: InviteEntry) -> Vec<[u8; 32]> {
+    let raw = match field_raw(e.extra.clone(), InviteChannelsKey) {
+        .Some(r) => r,
+        .None => return [],
+    }
+    let items = match scan_array(raw) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let out: Vec<[u8; 32]> = []
+    for item in items {
+        match decode_str(item.clone()) {
+            .Some(s) => {
+                let parsed_id: Option<[u8; 32]> = try { .Some(parse_hex32(s.clone())?) } catch {
+                    _ => .None,
+                }
+                match parsed_id {
+                    .Some(id) => out.push(id),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Renders one tombstone, preserving unknown fields
+/// (Go: InviteTombstone.MarshalJSON).
+pub fn InviteTombstone.encode(t: InviteTombstone) -> str {
+    let fields: Map<str, str> = t.extra.clone()
+    fields.insert("token".clone(), quote_str(hex16_of(t.token)))
+    fields.insert("community_id".clone(), quote_str(hex_of(t.community_id)))
+    render_sorted_object(fields)
+}
+
+priv fn parse_invite_tombstone(fields: Map<str, str>) -> InviteTombstone fails { Error } {
+    let token_text = match take_string_field(fields.clone(), "token")? {
+        .Some(s) => s,
+        .None => fail .InviteList,
+    }
+    let token = match parse_hex16_strict(token_text) {
+        .Some(t) => t,
+        .None => fail .InviteList,
+    }
+    let community_text = match take_string_field(fields.clone(), "community_id")? {
+        .Some(s) => s,
+        .None => fail .InviteList,
+    }
+    let community_id = parse_hex32_list(community_text)?
+    InviteTombstone {
+        token: token,
+        community_id: community_id,
+        extra: unknown_fields_of(fields.clone(), tombstone_keys()),
+    }
+}
+
+/// Renders the list, preserving unknown fields
+/// (Go: InviteList.MarshalJSON).
+pub fn InviteList.encode(l: InviteList) -> str {
+    let fields: Map<str, str> = l.extra.clone()
+    let entry_texts: Vec<str> = []
+    for entry in l.entries.clone() {
+        entry_texts.push(entry.encode())
+    }
+    let entries_raw = "[".clone()
+    entries_raw.push(join_texts(entry_texts, ","))
+    entries_raw.push("]")
+    fields.insert("entries".clone(), entries_raw)
+    let tomb_texts: Vec<str> = []
+    for tomb in l.tombstones.clone() {
+        tomb_texts.push(tomb.encode())
+    }
+    let tombs_raw = "[".clone()
+    tombs_raw.push(join_texts(tomb_texts, ","))
+    tombs_raw.push("]")
+    fields.insert("tombstones".clone(), tombs_raw)
+    render_sorted_object(fields)
+}
+
+priv fn join_texts(items: Vec<str>, sep: str) -> str {
+    let out = "".clone()
+    let first = true
+    for item in items {
+        if first {
+            first = false
+        } else {
+            out.push(sep.clone())
+        }
+        out.push(item)
+    }
+    out
+}
+
+/// Parses the list, preserving unknown fields
+/// (Go: InviteList.UnmarshalJSON).
+pub fn parse_invite_list_document(text: str) -> InviteList fails { Error } {
+    let .Some(fields) = scan_object(text) else { fail .InviteList }
+    let list = InviteList { entries: [], tombstones: [], extra: Map.new() }
+    match field_raw(fields.clone(), "entries") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .InviteList }
+                for item in items {
+                    let .Some(entry_fields) = scan_object(item) else { fail .InviteList }
+                    list.entries.push(parse_invite_entry(entry_fields)?)
+                }
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "tombstones") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .InviteList }
+                for item in items {
+                    let .Some(tomb_fields) = scan_object(item) else { fail .InviteList }
+                    list.tombstones.push(parse_invite_tombstone(tomb_fields)?)
+                }
+            }
+        }
+        .None => {}
+    }
+    list.extra = unknown_fields_of(fields.clone(), list_keys())
+    list
+}
+
+/// Mints a new entry, ignoring a duplicate token (entries are
+/// immutable once minted) (Go: InviteList.Add).
+pub fn InviteList.add(mut l: InviteList, e: InviteEntry) -> () {
+    for cur in l.entries.clone() {
+        if cur.token == e.token {
+            return ()
+        }
+    }
+    l.entries.push(e.clone())
+}
+
+/// Records a tombstone; a tombstone always beats an entry,
+/// terminally (CORD-05 §4) (Go: InviteList.Revoke).
+pub fn InviteList.revoke(mut l: InviteList, token: [u8; 16], community_id: [u8; 32]) -> () {
+    for cur in l.tombstones.clone() {
+        if cur.token == token && cur.community_id == community_id {
+            return ()
+        }
+    }
+    l.tombstones.push(InviteTombstone { token: token, community_id: community_id, extra: Map.new() })
+}
+
+priv fn list_tombstoned(l: InviteList, token: [u8; 16]) -> bool {
+    for t in l.tombstones.clone() {
+        if t.token == token {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the entry for a token when it is still live
+/// (Go: InviteList.Find).
+pub fn InviteList.find(l: InviteList, token: [u8; 16]) -> Option<InviteEntry> {
+    if list_tombstoned(l.clone(), token) {
+        return .None
+    }
+    for e in l.entries.clone() {
+        if e.token == token {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// The entries that are neither tombstoned nor past their expiry.
+/// now is in whatever unit ExpiresAt carries (Go: InviteList.Live).
+pub fn InviteList.live(l: InviteList, now: i64) -> Vec<InviteEntry> {
+    let out: Vec<InviteEntry> = []
+    for e in l.entries.clone() {
+        if list_tombstoned(l.clone(), e.token) {
+            continue
+        }
+        if e.expires_at != 0i64 && now >= e.expires_at {
+            continue
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+priv fn token_less(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i = 0u64
+    while i < 16u64 {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Folds another copy of the list without coordination: the token
+/// is the entry merge key, entries are immutable, tombstones
+/// union, and a tombstone beats an entry terminally (CORD-05 §4).
+/// The result is canonical and independent of merge order
+/// (Go: InviteList.Merge).
+pub fn InviteList.merge(mut l: InviteList, other: InviteList) -> () {
+    let merged_entries: Vec<InviteEntry> = l.entries.clone()
+    for e in other.entries.clone() {
+        let existing: Option<u64> = .None
+        let i = 0u64
+        while i < merged_entries.len() {
+            if merged_entries[i].token == e.token {
+                existing = .Some(i)
+            }
+            i += 1u64
+        }
+        match existing {
+            .Some(idx) => {
+                if e.encode().clone() < merged_entries[idx].encode() {
+                    merged_entries[idx] = e.clone()
+                }
+            }
+            .None => merged_entries.push(e.clone()),
+        }
+    }
+    sort_entries_by_token(merged_entries.clone())
+    l.entries = sort_entries_by_token(merged_entries)
+    let merged_tombs: Vec<InviteTombstone> = l.tombstones.clone()
+    for t in other.tombstones.clone() {
+        let dup = false
+        for cur in merged_tombs.clone() {
+            if cur.token == t.token && cur.community_id == t.community_id {
+                dup = true
+            }
+        }
+        if !dup {
+            merged_tombs.push(t.clone())
+        }
+    }
+    l.tombstones = sort_tombstones(merged_tombs)
+    for k in sorted_keys_of(other.extra.clone()) {
+        match l.extra.get_view(k.clone()) {
+            .Some(_) => {}
+            .None => {
+                match other.extra.get_view(k.clone()) {
+                    .Some(v) => {
+                        let _inserted = l.extra.insert(k.clone(), v.to_owned())
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_entries_by_token(items_in: Vec<InviteEntry>) -> Vec<InviteEntry> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && token_less(key.token, items[j - 1u64].token) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn sort_tombstones(items_in: Vec<InviteTombstone>) -> Vec<InviteTombstone> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && tombstone_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn tombstone_before(a: InviteTombstone, b: InviteTombstone) -> bool {
+    if a.token != b.token {
+        return token_less(a.token, b.token)
+    }
+    id_less_invite(a.community_id, b.community_id)
+}
+
+/// Renders the canonical JSON and enforces the NIP-44 plaintext
+/// cap (CORD-02 Appendix B) (Go: InviteList.Encode).
+pub fn InviteList.encode_document(l: InviteList) -> str fails { Error } {
+    l.validate()?
+    let data = l.encode()
+    let size_ok: bool = try {
+        concord.wire.check_plaintext(data.len())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !size_ok { fail .InviteList }
+    data
+}
+
+/// Enforces the entry field shapes (Go: InviteList.Validate).
+pub fn InviteList.validate(l: InviteList) -> () fails { Error } {
+    let seen: Vec<[u8; 16]> = []
+    for e in l.entries.clone() {
+        if e.url.len() > MaxInviteURL {
+            fail .InviteList
+        }
+        if e.label.len() > MaxInviteLabel {
+            fail .InviteList
+        }
+        if e.channels().len() > MaxInviteChannels {
+            fail .InviteList
+        }
+        let signer_bytes: [u8] = e.signer_sk.bytes()
+        let hex_text = std.enc.hex_str(signer_bytes)
+        match parse_secret_strict(hex_text) {
+            .Some(_) => {}
+            .None => fail .InviteList,
+        }
+        let dup = false
+        for seen_token in seen.clone() {
+            if seen_token == e.token {
+                dup = true
+            }
+        }
+        if dup {
+            fail .InviteList
+        }
+        seen.push(e.token)
+    }
+}
+
+/// Parses a plaintext Invite List document (Go: DecodeInviteList).
+pub fn decode_invite_list(text: str) -> InviteList fails { Error } {
+    let parsed = parse_invite_list_document(text)?
+    parsed.validate()?
+    parsed
+}
+
+/// Seals the list NIP-44 to self and signs it as the real kind
+/// 13303 event (CORD-05 §4) (Go: InviteListEvent).
+pub fn invite_list_event(list: InviteList, self_key: nostr.SecretKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let plain = list.encode_document()?
+    let self_pub = self_key.public_key()
+    let conv = nostr.nip44.generate_conversation_key(self_pub, self_key)?
+    let content = nostr.nip44.encrypt(plain, conv, .None)?
+    let ev = nostr.Event.new()
+    ev.kind = KindInviteList
+    ev.pubkey = self_pub
+    ev.created_at = created_at
+    ev.content = content
+    ev.sign(self_key)?
+    ev
+}
+
+/// Seals the list NIP-44 to self and signs it through a signer,
+/// for accounts whose secret is not in this process (NIP-46)
+/// (Go: InviteListEventWith).
+pub fn invite_list_event_signer(list: InviteList, self_pub: nostr.PubKey, signer: nostr.KeySigner, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let plain = list.encode_document()?
+    let content = signer.encrypt(plain, self_pub)?
+    let ev = nostr.Event.new()
+    ev.kind = KindInviteList
+    ev.pubkey = self_pub
+    ev.created_at = created_at
+    ev.content = content
+    signer.sign_event(mut ev)?
+    ev
+}
+
+/// Decrypts a self-addressed Invite List through a signer, the
+/// counterpart to invite_list_event_signer
+/// (Go: OpenInviteListEventWith).
+pub fn open_invite_list_event_signer(ev: nostr.Event, self_pub: nostr.PubKey, signer: nostr.KeySigner) -> InviteList needs { nostr.Shim } fails { Error } {
+    if ev.kind != KindInviteList || !ev.verify_id_and_signature() {
+        fail .InviteList
+    }
+    if ev.pubkey != self_pub {
+        fail .InviteList
+    }
+    let plain: str = try { signer.decrypt(ev.content.clone(), ev.pubkey)? } catch {
+        _ => fail .InviteList,
+    }
+    decode_invite_list(plain)?
+}
+
+/// Decrypts and validates a self-addressed Invite List
+/// (Go: OpenInviteListEvent).
+pub fn open_invite_list_event(ev: nostr.Event, self_key: nostr.SecretKey) -> InviteList needs { nostr.Shim } fails { Error } {
+    if ev.kind != KindInviteList || !ev.verify_id_and_signature() {
+        fail .InviteList
+    }
+    if ev.pubkey != self_key.public_key() {
+        fail .InviteList
+    }
+    let conv: [u8; 32] = try { nostr.nip44.generate_conversation_key(ev.pubkey, self_key)? } catch {
+        _ => fail .InviteList,
+    }
+    let plain: str = try { nostr.nip44.decrypt(ev.content.clone(), conv)? } catch {
+        _ => fail .InviteList,
+    }
+    decode_invite_list(plain)?
+}
+
+/// The creator's live links for community that were minted before
+/// a Severing Refounding opened newEpoch (CORD-06 §3). A link
+/// minted at that epoch or later is deliberately untouched
+/// (Go: LinksToRetireOnSever).
+pub fn links_to_retire_on_sever(list: InviteList, community: [u8; 32], new_epoch: u64) -> Vec<InviteEntry> {
+    let out: Vec<InviteEntry> = []
+    for entry in list.entries.clone() {
+        if entry.community_id == community && entry.epoch < new_epoch {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
