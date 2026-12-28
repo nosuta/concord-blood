@@ -1,0 +1,117 @@
+// Relay list tests: normalize gates, publish refusal
+// gates, and live publish+sync round-trips for kind-10002
+// and kind-10050 with newest-wins. Adapted from Go's
+// relaylists_test.go vectors.
+namespace concord.client
+
+priv fn rl_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn rl_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn rl_signer(sk: nostr.SecretKey) -> nostr.KeySigner {
+    let copy = nostr.SecretKey.from_slice(sk.bytes()) ?? nostr.SecretKey.zero()
+    nostr.KeySigner.new(move copy)
+}
+
+test "relay set normalization and publish gates" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let normalized = normalize_relay_set([" wss://a.example ".clone(), "".clone(), "ws://b.example".clone(), "wss://a.example".clone(), "not a url".clone()])
+        assert normalized.len() == 2u64
+        assert normalized[0u64] == "wss://a.example"
+        assert normalized[1u64] == "ws://b.example"
+
+        let owner = rl_key(1u8)
+        let owner_pub = owner.public_key()
+        let c = new_client(default_config())?
+        let signer = rl_signer(owner.clone())
+        let pool = nostr.transport.Pool.new()
+        let at = concord.wire.Millis { v: 1700000000000i64 }
+        // No relays to publish to.
+        let no_relays: bool = c.publish_relay_list(mut pool, [], rl_config(), owner_pub, [relay_str()], [relay_str()], at, signer.clone(), 100u64)
+        assert !no_relays
+        let no_relays_dm: bool = c.publish_dm_relay_list(mut pool, [], rl_config(), owner_pub, [relay_str()], at, signer.clone(), 100u64)
+        assert !no_relays_dm
+        // A signer that does not hold the account refuses.
+        let impostor = rl_signer(rl_key(2u8))
+        let wrong_signer: bool = c.publish_relay_list(mut pool, ["wss://relay.example".clone()], rl_config(), owner_pub, [], [], at, impostor.clone(), 100u64)
+        assert !wrong_signer
+        let wrong_signer_dm: bool = c.publish_dm_relay_list(mut pool, ["wss://relay.example".clone()], rl_config(), owner_pub, ["wss://relay.example".clone()], at, impostor.clone(), 100u64)
+        assert !wrong_signer_dm
+        pool.close("test")
+    }
+}
+
+priv fn relay_str() -> str {
+    "wss://relay.example".clone()
+}
+
+priv fn rl_contains(list: Vec<str>, url: str) -> bool {
+    for entry in list.clone() {
+        if entry == url {
+            return true
+        }
+    }
+    false
+}
+
+// Live publish + sync (opt-in via BLOOD_LIVE_RELAY).
+test "live relay lists publish and sync newest wins" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+        if relay.len() == 0u64 {
+            return
+        }
+        let owner = nostr.SecretKey.generate()?
+        let owner_pub = owner.public_key()
+        let signer = rl_signer(owner.clone())
+        let c = new_client(default_config())?
+        let pool = nostr.transport.Pool.new()
+        let t0 = concord.wire.Millis { v: 1700000000000i64 }
+        let write_only = "wss://write.example".clone()
+        let published1: bool = c.publish_relay_list(mut pool, [relay.clone()], rl_config(), owner_pub, [relay.clone()], [relay.clone(), write_only.clone()], t0, signer.clone(), 20000u64)
+        let dm_published: bool = c.publish_dm_relay_list(mut pool, [relay.clone()], rl_config(), owner_pub, [relay.clone()], t0, signer.clone(), 20000u64)
+        let lists1: Option<RelayLists> = .Some(sync_relay_lists(mut pool, [relay.clone()], [], rl_config(), owner_pub, 20000u64))
+        // A newer list replaces the read set wholesale.
+        let other = "wss://other.example".clone()
+        let published2: bool = c.publish_relay_list(mut pool, [relay.clone()], rl_config(), owner_pub, [other.clone()], [], concord.wire.Millis { v: 1700000001000i64 }, signer.clone(), 20000u64)
+        let lists2: Option<RelayLists> = .Some(sync_relay_lists(mut pool, [relay.clone()], [], rl_config(), owner_pub, 20000u64))
+        pool.close("test")
+        assert published1
+        assert dm_published
+        assert published2
+        match lists1 {
+            .Some(lists) => {
+                assert rl_contains(lists.read.clone(), relay.clone())
+                assert rl_contains(lists.write.clone(), relay.clone())
+                assert rl_contains(lists.write.clone(), write_only.clone())
+                assert lists.read_at.v == 1700000000000i64
+                assert rl_contains(lists.dm.clone(), relay.clone())
+                assert lists.dm_at.v == 1700000000000i64
+            }
+            .None => { assert false },
+        }
+        match lists2 {
+            .Some(lists) => {
+                // Newest kind-10002 wins: read is the new set.
+                assert lists.read.len() == 1u64
+                assert lists.read[0u64] == other
+                assert lists.write.len() == 0u64
+                assert lists.read_at.v == 1700000001000i64
+                // The DM list from the first publish remains.
+                assert rl_contains(lists.dm.clone(), relay.clone())
+            }
+            .None => { assert false },
+        }
+    }
+}

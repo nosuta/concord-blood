@@ -470,8 +470,11 @@ under option (B).
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests
       vs Blood's ~170. Missing implementations (port next, in
-      order): relay list publishing + sync (relaylists.go; reads
-      exist), blossom upload, bunker/external signer accounts.
+      order): blossom upload, bunker/external signer accounts.
+      Relay list publishing landed too (`client/relaylists.blood`:
+      PublishRelayList markers/dedupe, PublishDmRelayList,
+      SyncRelayLists newest-wins with discovery fallback; no
+      outbox cache — Blood fetches fresh).
       Emoji favorites landed too (`client/emojilists.blood`:
       list+set resolution with private arrays, favorite toggles
       preserving private items). Reference fetches landed

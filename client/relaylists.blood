@@ -1,0 +1,230 @@
+// Relay list publishing and sync: NIP-65 kind-10002
+// read/write lists and NIP-17 kind-10050 DM relay lists.
+// Ported from ../concord-go/client/relaylists.go.
+//
+// Blood adaptation: the effective relay set and signer are
+// explicit parameters (Go reads them off the client config /
+// keyring / caches). Go's outbox relay cache is not carried:
+// Blood fetches lists fresh where Go consults its cache, so
+// publishing needs no cache write-back. Fetch failures fold
+// to empty sets (Blood's standing fetch tolerance) where Go
+// returns the error.
+namespace concord.client
+
+/// An account's advertised relay sets as read from relays,
+/// each with the created_at (unix milliseconds) of the
+/// event it came from (Go: RelayLists). A zero timestamp
+/// means no such event was found.
+pub struct RelayLists {
+    /// NIP-65 kind-10002 read set.
+    pub read: Vec<str>,
+    /// NIP-65 kind-10002 write set.
+    pub write: Vec<str>,
+    pub read_at: concord.wire.Millis,
+    /// NIP-17 kind-10050 DM relay set.
+    pub dm: Vec<str>,
+    pub dm_at: concord.wire.Millis,
+}
+
+/// Trims, validates, normalizes, and deduplicates relay
+/// URLs, preserving first-seen order (Go:
+/// normalizeRelaySet).
+priv fn normalize_relay_set(relays: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for url in relays.clone() {
+        let trimmed = disc_trim(url.clone())
+        if trimmed.len() == 0u64 || !nostr.is_valid_relay_url(trimmed.clone()) {
+            continue
+        }
+        let normalized = nostr.normalize_url(trimmed.clone())
+        let dup = false
+        for prior in seen.clone() {
+            if prior == normalized {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(normalized.clone())
+        out.push(normalized.clone())
+    }
+    out
+}
+
+/// Signs a NIP-65 kind-10002 event for read/write (Go:
+/// buildRelayList): write-only relays carry "write", read
+/// only "read", both carry no marker. None when the signer
+/// does not hold the account.
+priv fn build_relay_list_event(account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Clock } {
+    if signer.public_key() != account {
+        return .None
+    }
+    let at_ms = if at.v == 0i64 {
+        nostr.Timestamp.now().secs * 1000i64
+    } else {
+        at.v
+    }
+    let read_set = normalize_relay_set(read.clone())
+    let write_set = normalize_relay_set(write.clone())
+    let tags: Vec<nostr.Tag> = []
+    let seen: Vec<str> = []
+    for url in write_set.clone() {
+        let dup = false
+        for prior in seen.clone() {
+            if prior == url {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(url.clone())
+        let in_read = false
+        for r in read_set.clone() {
+            if r == url {
+                in_read = true
+            }
+        }
+        if in_read {
+            tags.push(nostr.Tag { items: ["r".clone(), url.clone()] })
+        } else {
+            tags.push(nostr.Tag { items: ["r".clone(), url.clone(), "write".clone()] })
+        }
+    }
+    for url in read_set.clone() {
+        let dup = false
+        for prior in seen.clone() {
+            if prior == url {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(url.clone())
+        let in_write = false
+        for w in write_set.clone() {
+            if w == url {
+                in_write = true
+            }
+        }
+        if !in_write {
+            tags.push(nostr.Tag { items: ["r".clone(), url.clone(), "read".clone()] })
+        }
+    }
+    let ev = nostr.Event.new()
+    ev.kind = nostr.KindRelayListMetadata
+    ev.pubkey = account
+    ev.created_at = nostr.Timestamp { secs: at_ms / 1000i64 }
+    ev.tags = nostr.Tags { items: tags.clone() }
+    ev.id = ev.get_id()
+    let signed: bool = try { signer.sign_event(mut ev)?; true } catch {
+        _ => false,
+    }
+    if !signed {
+        return .None
+    }
+    .Some(ev)
+}
+
+/// Publishes the account's NIP-65 relay list (kind 10002)
+/// to the effective relays (Go: PublishRelayList). Succeeds
+/// when at least one relay accepted.
+pub fn Client.publish_relay_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let ev = match build_relay_list_event(account, read.clone(), write.clone(), at, signer.clone()) {
+        .Some(e) => e,
+        .None => return false,
+    }
+    if relays.len() == 0u64 {
+        return false
+    }
+    publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone())
+}
+
+/// Publishes the account's NIP-17 DM relay list (kind
+/// 10050), advertising where it wants to receive direct
+/// messages (Go: PublishDmRelayList). Succeeds when at
+/// least one relay accepted.
+pub fn Client.publish_dm_relay_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, dm_relays: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    if signer.public_key() != account {
+        return false
+    }
+    let at_ms = if at.v == 0i64 {
+        nostr.Timestamp.now().secs * 1000i64
+    } else {
+        at.v
+    }
+    let normalized = normalize_relay_set(dm_relays.clone())
+    let tags: Vec<nostr.Tag> = []
+    for url in normalized.clone() {
+        tags.push(nostr.Tag { items: ["relay".clone(), url.clone()] })
+    }
+    let ev = nostr.Event.new()
+    ev.kind = concord.dm.KindDMRelayList
+    ev.pubkey = account
+    ev.created_at = nostr.Timestamp { secs: at_ms / 1000i64 }
+    ev.tags = nostr.Tags { items: tags.clone() }
+    ev.id = ev.get_id()
+    let signed: bool = try { signer.sign_event(mut ev)?; true } catch {
+        _ => false,
+    }
+    if !signed {
+        return false
+    }
+    if relays.len() == 0u64 {
+        return false
+    }
+    publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone())
+}
+
+priv fn fetch_newest_relay_list(mut pool: nostr.transport.Pool, via: Vec<str>, discovery_relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, kind: nostr.Kind, timeout_ms: u64) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([kind])
+    filter.authors = .Some([account])
+    let found: Option<nostr.Event> = fetch_newest_disc(mut pool, via.clone(), filter.clone(), timeout_ms, config.clone())
+    match found.clone() {
+        .Some(ev) => .Some(ev),
+        .None => {
+            if discovery_relays.len() == 0u64 {
+                return .None
+            }
+            let merged = merge_relays([via.clone(), discovery_relays.clone()])
+            fetch_newest_disc(mut pool, merged.clone(), filter.clone(), timeout_ms, config.clone())
+        }
+    }
+}
+
+/// Fetches the newest valid kind-10002 and kind-10050
+/// events authored by account and returns their parsed
+/// sets with timestamps (Go: SyncRelayLists). A missing
+/// list yields an empty set and a zero timestamp; when the
+/// effective relays do not carry a list the query retries
+/// once against the discovery set.
+pub fn sync_relay_lists(mut pool: nostr.transport.Pool, relays: Vec<str>, discovery_relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, timeout_ms: u64) -> RelayLists needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let out = RelayLists {
+        read: [],
+        write: [],
+        read_at: concord.wire.Millis { v: 0i64 },
+        dm: [],
+        dm_at: concord.wire.Millis { v: 0i64 },
+    }
+    match fetch_newest_relay_list(mut pool, relays.clone(), discovery_relays.clone(), config.clone(), account, nostr.KindRelayListMetadata, timeout_ms) {
+        .Some(ev) => {
+            let (read, write) = nostr.nip65.parse_relay_list(ev.clone())
+            out.read = merge_relays([read.clone()])
+            out.write = merge_relays([write.clone()])
+            out.read_at = concord.wire.Millis { v: ev.created_at.secs * 1000i64 }
+        }
+        .None => {}
+    }
+    match fetch_newest_relay_list(mut pool, relays.clone(), discovery_relays.clone(), config.clone(), account, concord.dm.KindDMRelayList, timeout_ms) {
+        .Some(ev) => {
+            out.dm = concord.dm.relays(ev.clone())
+            out.dm_at = concord.wire.Millis { v: ev.created_at.secs * 1000i64 }
+        }
+        .None => {}
+    }
+    out
+}
