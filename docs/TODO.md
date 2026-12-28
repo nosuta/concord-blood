@@ -21,7 +21,7 @@ bulk ports mechanically; the real work is vectors and the `av` question.
 - [x] Layout decision mirroring `../concord-go`: `pkg/*` low-level
       packages, `client/` facade, `cmd/` shells. Each is its own Blood
       package (`concord.wire`, `concord.ckdf`, ..., `concord.client`,
-      `concord.cli`, `concord.broker`) with a `scaffold_marker` stub
+      `concord.cli`) with a `scaffold_marker` stub
       until its phase ports it; inter-package deps are declared per
       package as the port needs them (Phase 0 wires only
       wire -> nostr -> client/cli to prove the chain).
@@ -180,22 +180,26 @@ are this repo's gate (see AGENTS.md).
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior.
 
-## Phase 6 — Frontends
+## Phase 6 — Frontends (dissolved, decided 2026-12-28)
 
-- [ ] `cmd/concord-cli`: thin shell (`@derive(cli)`-generated parsing or
-      hand-rolled), SQLite default path `~/.concord/store.db`, `--offline`
-      mode preserved. Keep it thin: no protocol logic in the shell.
-- [ ] `cmd/concord-broker`: blind CORD-07 SFU token broker as a Blood
-      `http` server (TLS termination in front, per Blood's unaudited-TLS
-      guidance).
-- [ ] GUI integration path: consumed via ../blooder handlers (same role
-      concord-go played through godash). No direct GUI dependency here.
+There is no frontends phase in this repo:
+
+- GUI integration is `../blooder`'s responsibility (handlers over
+  `concord.client`, as godash served concord-go). It is neither a
+  dependency nor a deliverable here; the engine stays usable
+  headless (CLI verification shell, tests) without blooder.
+- The blind SFU token broker is not implemented in Blood: `../av`
+  already serves it (running on Cloudflare). The
+  `cmd/concord-broker` scaffold is removed.
+- `cmd/concord-cli` survives only as a thin verification shell,
+  tracked under Phase 8 — not a product CLI.
 
 ## Phase 7 — `av` decision (decided 2026-12-28)
 
 Decision: **(C) Drop the headless bot from the Blood stack.** Voice is
-frontend-provided (GUI/blooder); the blind SFU token broker stays
-(Phase 6 `cmd/concord-broker`). `../concord-go/av` (a separate Go
+frontend-provided (GUI/blooder); SFU token brokering is served by
+`../av` (already running on Cloudflare), not reimplemented here
+(Phase 6). `../concord-go/av` (a separate Go
 module: headless CORD-07 bot on LiveKit server-sdk + Pion WebRTC +
 Opus, tied to the Go engine) is not ported — Blood has no
 WebRTC/LiveKit equivalent and no Blood-native bot is a product
@@ -206,6 +210,13 @@ under option (B).
 
 ## Phase 8 — Interop & parity
 
+- [ ] `cmd/concord-cli` verification shell: the thinnest possible
+      process boundary over `concord.client` (`@derive(cli)`-generated
+      parsing or hand-rolled, SQLite default path
+      `~/.concord/store.db`, `--offline` mode preserved) used to
+      drive the cross-implementation checks below. It is a
+      test/example harness, not a product CLI; no protocol logic in
+      the shell.
 - [ ] Cross-implementation checks: communities/events created by the Go
       CLI fold identically here and vice versa (use the Go repo's live
       fixture communities via env-provided keys; never commit keys).

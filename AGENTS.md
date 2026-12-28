@@ -62,15 +62,16 @@ suites define correctness. This repository depends on `../nostr-blood`
 - **`av/` is dropped (decided 2026-12-28, `docs/TODO.md` Phase 7).**
   ../concord-go's separate `av` module uses LiveKit/Pion WebRTC + Opus,
   for which Blood has no equivalent package; voice is frontend-provided
-  (GUI/blooder) and the SFU token broker stays. Do not start an `av`
+  (GUI/blooder) and SFU token brokering is served by `../av`
+  (already running on Cloudflare), not reimplemented here. Do not start an `av`
   port unless that decision is revisited.
 
 ## Verify before finishing
 
 ```sh
 # Scoped per package (this repo's gate):
-blood check concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli concord.broker
-blood test concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli concord.broker
+blood check concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli
+blood test concord.wire concord.ckdf concord.community concord.communitylist concord.discover concord.dm concord.ephemeral concord.giftwrap concord.golink concord.invite concord.join concord.ordering concord.pins concord.rekey concord.store concord.stream concord.typing concord.voice concord.client concord.cli
 # Wasm builds need the wasi environment first:
 source ~/.local/wasi-sdk-env.sh
 ```
@@ -98,7 +99,7 @@ sibling tree is green.
 | `pkg/community/`, `pkg/stream/`, `pkg/giftwrap/`, `pkg/invite/`, `pkg/join/`, `pkg/rekey/`, `pkg/ephemeral/`, `pkg/pins/`, `pkg/typing/`, `pkg/voice/`, `pkg/dm/`, `pkg/discover/`, `pkg/ordering/`, `pkg/communitylist/`, `pkg/golink/` | low-level protocol packages |
 | `pkg/store/` | Store boundary, MemStore, SQLite store, syncer |
 | `client/` | engine facade: Client, session, event bus, warm-open caches |
-| `cmd/concord-cli/`, `cmd/concord-broker/` | thin CLI + blind SFU token broker (HTTP) |
+| `cmd/concord-cli/` | thin verification shell over `client` (Phase 8, not a product CLI); no broker — `../av` serves SFU tokens |
 | `docs/TODO.md` | phased plan and open decisions |
 
 ## Status

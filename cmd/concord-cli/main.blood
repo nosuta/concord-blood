@@ -1,6 +1,8 @@
-// concord-cli shell. Ported from ../concord-go/cmd/concord-cli/ in
-// Phase 6 (see docs/TODO.md). Thin process boundary only: protocol
-// work delegates to concord.client. Scaffold only (Phase 0).
+// concord-cli verification shell. Ported from
+// ../concord-go/cmd/concord-cli/ under Phase 8 (see docs/TODO.md):
+// a test/example harness over concord.client for the
+// cross-implementation checks, not a product CLI. Thin process
+// boundary only. Scaffold only (Phase 0).
 namespace concord.cli
 
 pub fn main() {}
