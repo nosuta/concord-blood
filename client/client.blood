@@ -57,6 +57,7 @@ pub enum Error {
     UploadFailed,
     CommunityLeft,
     DiscoverListing,
+    InviteNotInList,
 }
 
 /// A remembered channel display name (Go: Session.names entries).
