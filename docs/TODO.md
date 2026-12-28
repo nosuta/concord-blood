@@ -170,13 +170,15 @@ are this repo's gate (see AGENTS.md).
       authorize with vac citations, compacted-head seeding and
       AcceptCompacted, channel terminal-deletion check, head/
       history/audit log; Roles v2 DAG and guestbook sync pending).
-      A minimal State landed alongside (`state.blood`: apply/
-      absorb for Roster, Banlist, Metadata, plain channels, and
-      the registry mirror, plus active-channel/audit views and
-      the Fold invite-link aggregation). Remaining: the other
-      State projections (categories/ACLs/syncs/writers,
-      permissions resolution), guestbook,
-      sealed channels, compaction/refounding seed paths
+      State landed alongside (`state.blood`: apply/absorb for
+      Roster, Banlist, Metadata, plain channels, the registry
+      mirror, ACLs, Categories, and Syncs, plus active-channel/
+      audit views and the Fold invite-link aggregation; the
+      v2entities codecs are byte-pinned to Vector's vectors and
+      the Fold's Category terminal-deletion check is in).
+      Remaining: Writers ledger projection, permissions
+      resolution, guestbook, sealed channels,
+      compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and
       `join` ride on this (`pins`, voice KeysFor/Room, rekey

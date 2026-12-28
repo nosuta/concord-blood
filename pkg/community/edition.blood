@@ -50,6 +50,8 @@ pub enum Error {
     Unauthorized,
     Unranked,
     InvalidRoster,
+    V2Entity,
+    RankKey,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

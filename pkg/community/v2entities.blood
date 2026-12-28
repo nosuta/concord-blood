@@ -1,0 +1,633 @@
+// V2 entities. Ported from
+// ../concord-go/pkg/community/v2entities.go.
+//
+// The November 2026 revision (Concord PR #25) adds Control entities
+// whose content is byte-pinned by Vector's
+// contents_match_the_spec_vectors test (examples.md §4.1). Writers
+// MUST emit these key orders; readers accept any order but
+// round-trip the fields they do not understand on Roles and
+// Categories (CORD-02 §6).
+namespace concord.community
+
+/// A vsk 13 Role (CORD-04 §2): a named permission bundle at a rank
+/// key, replacing the legacy vsk 1 position-based Role once a
+/// Community activates Roles v2. A deleted Role is terminal
+/// (Go: RoleV2).
+@derive(Eq)
+pub struct RoleV2 {
+    pub role_id: [u8; 32],
+    pub name: str,
+    pub rank: str,
+    pub permissions: u64,
+    pub color: u32,
+    pub display: bool,
+    pub mentionable: bool,
+    pub deleted: bool,
+    /// Unknown fields ride through edits (CORD-02 §6).
+    pub extra: Map<str, str>,
+}
+
+/// The vsk 13 @everyone Role (CORD-04 §2): the bits every member
+/// starts with. Its publication activates Roles v2; the legacy list
+/// names the Channels that stood at the switch (Go: Everyone).
+@derive(Eq)
+pub struct Everyone {
+    pub permissions: u64,
+    pub legacy: Vec<[u8; 32]>,
+}
+
+/// A vsk 14 overwrite (CORD-04 §8): one entity per (scope, kind,
+/// target) (Go: ACL). `kind` is one of AclEveryone/AclRole/AclMember.
+@derive(Eq)
+pub struct Acl {
+    pub scope: [u8; 32],
+    pub kind: str,
+    /// Meaningless for kind "everyone", but always 32 bytes.
+    pub target_id: [u8; 32],
+    pub allow: u64,
+    pub deny: u64,
+}
+
+/// A vsk 17 entity (CORD-04 §8): a Channel resolves against its
+/// Category's overwrites instead of its own. None unsyncs
+/// (Go: Sync).
+@derive(Eq)
+pub struct Sync {
+    pub channel: [u8; 32],
+    pub sync_to: Option<[u8; 32]>,
+}
+
+/// A vsk 15 entity (CORD-03 §4): a sidebar group that can carry the
+/// overwrites its Channels sync to (Go: Category). `category_id` is
+/// the edition eid, not a content field; decode leaves it zero and
+/// State.absorb stamps it.
+@derive(Eq)
+pub struct Category {
+    pub category_id: [u8; 32],
+    pub name: str,
+    pub position: str,
+    pub deleted: bool,
+    pub extra: Map<str, str>,
+}
+
+/// One Tenure entry (CORD-04 §9): the listed editions, by marked
+/// hash, are judged as if their author held Permissions through a
+/// Role at Rank (Go: SealedStanding).
+@derive(Eq)
+pub struct SealedStanding {
+    pub rank: str,
+    pub permissions: u64,
+    pub heads: Vec<[u8; 32]>,
+}
+
+/// A vsk 16 entity (CORD-04 §9): one per member per sealer, written
+/// by whoever reduces that member's authority (Go: Tenure).
+@derive(Eq)
+pub struct Tenure {
+    pub member: [u8; 32],
+    pub sealed: Vec<SealedStanding>,
+}
+
+priv fn decode_v2_hex32(s: str) -> Option<[u8; 32]> {
+    parse_hex32_either_case(s)
+}
+
+priv fn truncate_utf8(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let b = bytes_of(s.clone())
+    let end = max
+    while end > 0u64 && end < b.len() && (b[end] & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// A string field, Go-style: absent, null, or non-string all read
+/// as not-ok (Go: stringField).
+priv fn v2_string_field(fields: Map<str, str>, key: str) -> Option<str> {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" { return .None }
+            decode_str(raw)
+        }
+        .None => .None,
+    }
+}
+
+/// A bool field: present only when the raw value is a JSON bool
+/// (Go: boolField).
+priv fn v2_bool_field(fields: Map<str, str>, key: str) -> Option<bool> {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "true" {
+                .Some(true)
+            } else if raw == "false" {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Accepts a decimal string (normative) or a JSON integer in u64
+/// range (older editions) and always reads a u64
+/// (Go: ParsePermissionsJSON).
+pub fn parse_permissions_json(raw: str) -> u64 fails { Error } {
+    if raw.len() == 0u64 { fail .InvalidPermissions }
+    parse_permissions_raw(raw)?
+}
+
+priv fn unknown_of(fields: Map<str, str>, known: Vec<str>) -> Map<str, str> {
+    without_keys(fields.clone(), known)
+}
+
+// ---- RoleV2 (vsk 13) ----
+
+/// Parses a vsk 13 content. A role_id that isn't the edition's eid,
+/// a malformed rank key, or a length-violating name makes the
+/// content unparseable (§2). Unknown fields are kept for
+/// round-tripping (Go: DecodeRoleV2).
+pub fn decode_role_v2(content: str) -> RoleV2 fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .V2Entity }
+    let role = RoleV2 {
+        role_id: [0u8; 32],
+        name: "".clone(),
+        rank: "".clone(),
+        permissions: 0u64,
+        color: 0u32,
+        display: false,
+        mentionable: false,
+        deleted: false,
+        extra: Map.new(),
+    }
+    let id_text = match v2_string_field(fields.clone(), "role_id") {
+        .Some(s) => s,
+        .None => fail .V2Entity,
+    }
+    let .Some(role_id) = decode_v2_hex32(id_text) else { fail .V2Entity }
+    role.role_id = role_id
+    match v2_bool_field(fields.clone(), "deleted") {
+        .Some(d) => role.deleted = d,
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "name") {
+        .Some(name) => role.name = truncate_utf8(name, 64u64),
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "rank") {
+        .Some(rank) => {
+            if !valid_rank_key(rank.clone()) { fail .RankKey }
+            role.rank = rank
+        }
+        .None => {}
+    }
+    if !role.deleted && role.rank.len() == 0u64 {
+        fail .V2Entity // rank is required on a live Role
+    }
+    match field_raw(fields.clone(), "permissions") {
+        .Some(raw) => {
+            role.permissions = parse_permissions_json(raw)?
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "color") {
+        .Some(raw) => {
+            if raw != "null" {
+                let color: Option<u32> = try { .Some(std.json.decode<u32>(raw)?) } catch {
+                    _ => .None,
+                }
+                match color {
+                    .Some(c) => role.color = c,
+                    .None => fail .V2Entity,
+                }
+            }
+        }
+        .None => {}
+    }
+    match v2_bool_field(fields.clone(), "display") {
+        .Some(d) => role.display = d,
+        .None => {}
+    }
+    match v2_bool_field(fields.clone(), "mentionable") {
+        .Some(m) => role.mentionable = m,
+        .None => {}
+    }
+    role.extra = unknown_of(fields, ["role_id".clone(), "name".clone(), "rank".clone(), "permissions".clone(), "color".clone(), "display".clone(), "mentionable".clone(), "deleted".clone()])
+    role
+}
+
+/// Emits Vector's exact key order (examples.md §4.1)
+/// (Go: EncodeRoleV2).
+pub fn RoleV2.encode(r: RoleV2) -> str {
+    let out = "{"
+    let first = true
+    if r.deleted {
+        out.push(quote_str("deleted"))
+        out.push(":true")
+        first = false
+    }
+    if !first {
+        out.push(",")
+    }
+    out.push(quote_str("role_id"))
+    out.push(":")
+    out.push(quote_str(hex32(r.role_id)))
+    first = false
+    if !r.deleted {
+        out.push(",")
+        out.push(quote_str("name"))
+        out.push(":")
+        out.push(quote_str(r.name.clone()))
+        out.push(",")
+        out.push(quote_str("rank"))
+        out.push(":")
+        out.push(quote_str(r.rank.clone()))
+        out.push(",")
+        out.push(quote_str("permissions"))
+        out.push(":")
+        out.push(quote_str("${r.permissions}"))
+        out.push(",")
+        out.push(quote_str("color"))
+        out.push(":${r.color}")
+        out.push(",")
+        out.push(quote_str("display"))
+        if r.display {
+            out.push(":true")
+        } else {
+            out.push(":false")
+        }
+        out.push(",")
+        out.push(quote_str("mentionable"))
+        if r.mentionable {
+            out.push(":true")
+        } else {
+            out.push(":false")
+        }
+    }
+    // Unknown fields ride through, sorted (CORD-02 §6).
+    for k in sorted_keys(r.extra.clone()) {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(quote_str(k.clone()))
+        out.push(":")
+        match r.extra.get_view(k.clone()) {
+            .Some(raw) => out.push(raw.to_owned()),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+// ---- Everyone (vsk 13 @everyone) ----
+
+/// Parses the @everyone content. A malformed legacy entry is
+/// dropped; a reader keeps at most 256 ids (Go: DecodeEveryone).
+pub fn decode_everyone(content: str) -> Everyone fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .V2Entity }
+    let perm_raw = match field_raw(fields.clone(), "permissions") {
+        .Some(raw) => raw,
+        .None => fail .V2Entity,
+    }
+    let perms = parse_permissions_json(perm_raw)?
+    let everyone = Everyone { permissions: perms, legacy: [] }
+    match field_raw(fields, "legacy") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .V2Entity }
+                for item in items {
+                    if everyone.legacy.len() == 256u64 { break }
+                    let .Some(s) = decode_str(item) else { fail .V2Entity }
+                    match decode_v2_hex32(s) {
+                        .Some(id) => everyone.legacy.push(id),
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    everyone
+}
+
+/// Emits Vector's byte-exact order: permissions, legacy
+/// (Go: EncodeEveryone).
+pub fn Everyone.encode(e: Everyone) -> str {
+    let out = "{\"permissions\":"
+    out.push(quote_str("${e.permissions}"))
+    out.push(",\"legacy\":[")
+    let first = true
+    for id in e.legacy.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(hex32(id)))
+    }
+    out.push("]}")
+    out
+}
+
+// ---- ACL (vsk 14) ----
+
+/// Parses a vsk 14 overwrite and clears every bit outside the
+/// overwritable mask before any authority judgment (CORD-04 §8)
+/// (Go: DecodeACL).
+pub fn decode_acl(content: str) -> Acl fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .V2Entity }
+    let scope_text = match v2_string_field(fields.clone(), "scope") {
+        .Some(s) => s,
+        .None => fail .V2Entity,
+    }
+    let .Some(scope) = decode_v2_hex32(scope_text) else { fail .V2Entity }
+    let target_raw = match field_raw(fields.clone(), "target") {
+        .Some(raw) => raw,
+        .None => fail .V2Entity,
+    }
+    let .Some(target) = scan_object(target_raw) else { fail .V2Entity }
+    let kind = match v2_string_field(target.clone(), "kind") {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let target_id_text = match v2_string_field(target.clone(), "id") {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let acl = Acl { scope: scope, kind: kind.clone(), target_id: [0u8; 32], allow: 0u64, deny: 0u64 }
+    if kind == AclEveryone {
+        if target_id_text.len() != 0u64 { fail .V2Entity }
+    } else if kind == AclRole || kind == AclMember {
+        let .Some(id) = decode_v2_hex32(target_id_text) else { fail .V2Entity }
+        acl.target_id = id
+    } else {
+        fail .V2Entity
+    }
+    let allow_raw = match field_raw(fields.clone(), "allow") {
+        .Some(raw) => raw,
+        .None => fail .InvalidPermissions,
+    }
+    acl.allow = parse_permissions_json(allow_raw)? & OverwriteMask
+    let deny_raw = match field_raw(fields, "deny") {
+        .Some(raw) => raw,
+        .None => fail .InvalidPermissions,
+    }
+    acl.deny = parse_permissions_json(deny_raw)? & OverwriteMask
+    acl
+}
+
+/// Emits Vector's byte-exact order: scope, target, allow, deny
+/// (Go: EncodeACL).
+pub fn Acl.encode(a: Acl) -> str {
+    let allow = a.allow & OverwriteMask
+    let deny = a.deny & OverwriteMask
+    let out = "{\"scope\":"
+    out.push(quote_str(hex32(a.scope)))
+    out.push(",\"target\":{\"kind\":")
+    out.push(quote_str(a.kind.clone()))
+    if a.kind != AclEveryone {
+        out.push(",\"id\":")
+        out.push(quote_str(hex32(a.target_id)))
+    }
+    out.push("},\"allow\":")
+    out.push(quote_str("${allow}"))
+    out.push(",\"deny\":")
+    out.push(quote_str("${deny}"))
+    out.push("}")
+    out
+}
+
+// ---- Sync (vsk 17) ----
+
+/// Parses a vsk 17 sync. A sync that isn't hex reads as absent
+/// (Go: DecodeSync).
+pub fn decode_sync(content: str) -> Sync fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .V2Entity }
+    let channel_text = match v2_string_field(fields.clone(), "channel") {
+        .Some(s) => s,
+        .None => fail .V2Entity,
+    }
+    let .Some(channel) = decode_v2_hex32(channel_text) else { fail .V2Entity }
+    let sync = Sync { channel: channel, sync_to: .None }
+    match v2_string_field(fields, "sync") {
+        .Some(s) => {
+            if s.len() != 0u64 {
+                match decode_v2_hex32(s) {
+                    .Some(to) => sync.sync_to = .Some(to),
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    sync
+}
+
+/// Emits Vector's byte-exact order: channel, sync (absent when
+/// unsynced) (Go: EncodeSync).
+pub fn Sync.encode(s: Sync) -> str {
+    let out = "{\"channel\":"
+    out.push(quote_str(hex32(s.channel)))
+    match s.sync_to.clone() {
+        .Some(to) => {
+            out.push(",\"sync\":")
+            out.push(quote_str(hex32(to)))
+        }
+        .None => {}
+    }
+    out.push("}")
+    out
+}
+
+// ---- Category (vsk 15) ----
+
+/// Parses a vsk 15 Category. Names over 64 bytes are cut to the
+/// last whole character; a malformed position reads as absent
+/// (Go: DecodeCategory).
+pub fn decode_category(content: str) -> Category fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .V2Entity }
+    let category = Category {
+        category_id: [0u8; 32],
+        name: "".clone(),
+        position: "".clone(),
+        deleted: false,
+        extra: Map.new(),
+    }
+    match v2_string_field(fields.clone(), "name") {
+        .Some(name) => category.name = truncate_utf8(name, 64u64),
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "position") {
+        .Some(pos) => {
+            if valid_rank_key(pos.clone()) {
+                category.position = pos
+            }
+        }
+        .None => {}
+    }
+    match v2_bool_field(fields.clone(), "deleted") {
+        .Some(d) => category.deleted = d,
+        .None => {}
+    }
+    category.extra = unknown_of(fields, ["name".clone(), "position".clone(), "deleted".clone()])
+    category
+}
+
+/// Emits Vector's byte-exact order: name, position (or just
+/// deleted on a tombstone) (Go: EncodeCategory).
+pub fn Category.encode(c: Category) -> str {
+    let out = "{"
+    let first = true
+    if c.deleted {
+        out.push(quote_str("deleted"))
+        out.push(":true")
+        first = false
+    } else {
+        out.push(quote_str("name"))
+        out.push(":")
+        out.push(quote_str(c.name.clone()))
+        first = false
+        if c.position.len() != 0u64 {
+            out.push(",")
+            out.push(quote_str("position"))
+            out.push(":")
+            out.push(quote_str(c.position.clone()))
+        }
+    }
+    // Unknown fields ride through, sorted (CORD-02 §6).
+    for k in sorted_keys(c.extra.clone()) {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(quote_str(k.clone()))
+        out.push(":")
+        match c.extra.get_view(k.clone()) {
+            .Some(raw) => out.push(raw.to_owned()),
+            .None => out.push("null"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+// ---- Tenure (vsk 16) ----
+
+priv fn opt_permissions_json(raw: str) -> Option<u64> {
+    try { .Some(parse_permissions_json(raw)?) } catch {
+        _ => .None,
+    }
+}
+
+/// Parses a vsk 16 Tenure: at most 16 entries, 512 heads each;
+/// entries with a malformed rank and heads that aren't hex are
+/// dropped (Go: DecodeTenure).
+pub fn decode_tenure(content: str) -> Tenure fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .V2Entity }
+    let member_text = match v2_string_field(fields.clone(), "member") {
+        .Some(s) => s,
+        .None => fail .V2Entity,
+    }
+    let .Some(member) = decode_v2_hex32(member_text) else { fail .V2Entity }
+    let tenure = Tenure { member: member, sealed: [] }
+    match field_raw(fields, "sealed") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .V2Entity }
+                for item in items {
+                    if tenure.sealed.len() == 16u64 { break }
+                    let .Some(entry) = scan_object(item) else { continue }
+                    let rank = match v2_string_field(entry.clone(), "rank") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    if !valid_rank_key(rank.clone()) { continue }
+                    let perms_opt: Option<u64> = match field_raw(entry.clone(), "permissions") {
+                        .Some(praw) => opt_permissions_json(praw),
+                        .None => .None,
+                    }
+                    let perms: u64 = match perms_opt {
+                        .Some(p) => p,
+                        .None => continue,
+                    }
+                    let standing = SealedStanding { rank: rank, permissions: perms, heads: [] }
+                    match field_raw(entry, "heads") {
+                        .Some(hraw) => {
+                            if hraw != "null" {
+                                match scan_array(hraw) {
+                                    .Some(heads) => {
+                                        for h in heads {
+                                            if standing.heads.len() == 512u64 { break }
+                                            let .Some(s) = decode_str(h.clone()) else { continue }
+                                            match decode_v2_hex32(s) {
+                                                .Some(id) => standing.heads.push(id),
+                                                .None => {}
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    if standing.heads.len() != 0u64 {
+                        tenure.sealed.push(standing)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    tenure
+}
+
+/// Emits Vector's byte-exact order: member, sealed with each
+/// standing's rank, permissions, heads (Go: EncodeTenure).
+pub fn Tenure.encode(t: Tenure) -> str {
+    let out = "{\"member\":"
+    out.push(quote_str(hex32(t.member)))
+    out.push(",\"sealed\":[")
+    let first = true
+    for standing in t.sealed.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push("{\"rank\":")
+        out.push(quote_str(standing.rank.clone()))
+        out.push(",\"permissions\":")
+        out.push(quote_str("${standing.permissions}"))
+        out.push(",\"heads\":[")
+        let first_head = true
+        for h in standing.heads.clone() {
+            if first_head {
+                first_head = false
+            } else {
+                out.push(",")
+            }
+            out.push(quote_str(hex32(h)))
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+/// The deterministic id of the legacy Admin Role the owner mints
+/// at position 1 (CORD-04 §2): sha256("vector/v2/role/admin/" ||
+/// lowercase community_id hex) (Go: OwnerRoleID).
+pub fn owner_role_id(community_id: [u8; 32]) -> [u8; 32] {
+    let data: Vec<u8> = []
+    let label: [u8] = "vector/v2/role/admin/"
+    for c in label { data.push(c) }
+    let hex_text = hex32(community_id)
+    let hb: [u8] = hex_text
+    for c in hb { data.push(c) }
+    std.crypto.sha256(data)
+}

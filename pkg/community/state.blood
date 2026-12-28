@@ -6,12 +6,13 @@
 // State aggregates the Control Plane fold with the Roster: the
 // single object a client syncs toward convergence (CORD-02 §5,
 // CORD-04 §1). Projected so far: Roster (Role/Grant), Banlist,
-// Metadata, plain Channel definitions, and the invite-link
-// Registry mirror. Deferred with their slices: the Guestbook
-// fold, sealed-channel projection/opening, ACLs, Categories,
-// Syncs, and Writers ledgers (v2entities/writers/sealed codecs,
-// guestbook fold). Editions of those kinds are still accepted
-// into the Fold chain and audit log; they just do not project yet.
+// Metadata, plain Channel definitions, the invite-link Registry
+// mirror, ACLs, Categories, and Syncs. Deferred with their
+// slices: the Guestbook fold, sealed-channel projection/opening,
+// and Writers ledgers (writers/sealed codecs, guestbook fold).
+// Editions of those kinds are still accepted into the Fold chain
+// and audit log; they just do not project yet. Permissions
+// resolution over ACLs lands with the permissions slice.
 namespace concord.community
 
 /// One creator's folded Invite-link Registry, keyed by its
@@ -32,6 +33,14 @@ pub struct State {
     pub meta: Option<Metadata>,
     pub channels: Vec<ChannelMetadata>,
     pub registry: Vec<RegistryEntry>,
+    /// Per-(scope, kind, target) overwrites (vsk 14), keyed by
+    /// their edition coordinate.
+    pub acls: Vec<Acl>,
+    /// Sidebar/permission groups (vsk 15), keyed by category_id.
+    pub categories: Vec<Category>,
+    /// Channel-to-Category overwrite links (vsk 17), keyed by
+    /// channel_id.
+    pub syncs: Vec<Sync>,
 }
 
 /// Builds a converged state from access material (Go: NewState).
@@ -47,6 +56,9 @@ pub fn new_state(a: Access, now: concord.wire.Millis) -> State needs { nostr.Shi
         meta: .None,
         channels: [],
         registry: [],
+        acls: [],
+        categories: [],
+        syncs: [],
     }
 }
 
@@ -146,8 +158,112 @@ priv fn State.absorb(mut s: State, e: Edition) -> () fails { Error } {
                 .None => s.registry.push(RegistryEntry { eid: e.eid, registry: reg }),
             }
         }
+        VskAcl => {
+            let acl = decode_acl(content_str(e.content.clone()))?
+            // An overwrite at a coordinate its own scope/target do
+            // not derive is aimed elsewhere and applies nothing
+            // (CORD-04 §8). For the everyone target the coordinate
+            // hashes the @everyone locator.
+            let target = if acl.kind == AclEveryone {
+                everyone_locator(s.access.identity.id)
+            } else {
+                acl.target_id
+            }
+            if e.eid == acl_locator(s.access.identity.id, acl.scope, acl.kind.clone(), target) {
+                let existing: Option<u64> = .None
+                let i = 0u64
+                while i < s.acls.len() {
+                    // ACLs are keyed by coordinate in Go; the
+                    // derived coordinate is a pure function of
+                    // (scope, kind, target), compared here.
+                    let other_target = if s.acls[i].kind == AclEveryone {
+                        everyone_locator(s.access.identity.id)
+                    } else {
+                        s.acls[i].target_id
+                    }
+                    if s.acls[i].scope == acl.scope && s.acls[i].kind == acl.kind && other_target == target {
+                        existing = .Some(i)
+                    }
+                    i += 1u64
+                }
+                match existing {
+                    .Some(idx) => s.acls[idx] = acl,
+                    .None => s.acls.push(acl),
+                }
+            }
+        }
+        VskCategory => {
+            let cat = decode_category(content_str(e.content.clone()))?
+            let cat = cat.with_id(e.eid)
+            if cat.deleted {
+                // Its ACLs survive (CORD-03 §4).
+                let kept: Vec<Category> = []
+                for existing_cat in s.categories.clone() {
+                    if existing_cat.category_id != e.eid {
+                        kept.push(existing_cat.clone())
+                    }
+                }
+                s.categories = kept
+            } else {
+                let existing: Option<u64> = .None
+                let i = 0u64
+                while i < s.categories.len() {
+                    if s.categories[i].category_id == e.eid { existing = .Some(i) }
+                    i += 1u64
+                }
+                match existing {
+                    .Some(idx) => s.categories[idx] = cat,
+                    .None => {
+                        // At most 100 Categories, the lowest
+                        // category_ids (CORD-03 §4).
+                        if s.categories.len() >= MaxCategories {
+                            let max_idx = 0u64
+                            let j = 1u64
+                            while j < s.categories.len() {
+                                if id_less(s.categories[max_idx].category_id, s.categories[j].category_id) {
+                                    max_idx = j
+                                }
+                                j += 1u64
+                            }
+                            if !id_less(e.eid, s.categories[max_idx].category_id) {
+                                return ()
+                            }
+                            let kept: Vec<Category> = []
+                            let k = 0u64
+                            while k < s.categories.len() {
+                                if k != max_idx { kept.push(s.categories[k].clone()) }
+                                k += 1u64
+                            }
+                            s.categories = kept
+                        }
+                        s.categories.push(cat)
+                    }
+                }
+            }
+        }
+        VskSync => {
+            let sync = decode_sync(content_str(e.content.clone()))?
+            if e.eid == sync_locator(s.access.identity.id, sync.channel) {
+                let existing: Option<u64> = .None
+                let i = 0u64
+                while i < s.syncs.len() {
+                    if s.syncs[i].channel == sync.channel { existing = .Some(i) }
+                    i += 1u64
+                }
+                match existing {
+                    .Some(idx) => s.syncs[idx] = sync,
+                    .None => s.syncs.push(sync),
+                }
+            }
+        }
         _ => {}
     }
+}
+
+priv fn Category.with_id(c: Category, eid: [u8; 32]) -> Category {
+    let out = c.clone()
+    out.category_id = eid
+    out
 }
 
 priv fn ChannelMetadata.with_id(m: ChannelMetadata, eid: [u8; 32]) -> ChannelMetadata {

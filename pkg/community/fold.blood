@@ -6,8 +6,7 @@
 // compacted head and seeds the chain); later editions must cite the
 // current head; authority is the actor's roster rank, vac-aware.
 // Roles v2 (the DAG branch settlement, v2 authorize/apply) and the
-// guestbook grant-chain sync land in follow-up slices; the Category
-// terminal-deletion check lands with the v2entities codecs.
+// guestbook grant-chain sync land in follow-up slices.
 namespace concord.community
 
 /// One accepted edition with its computed hash (Go: foldEntry).
@@ -120,8 +119,9 @@ priv fn Fold.accept_inner(mut f: Fold, e: Edition, hash: [u8; 32], roster: Roste
     if e.vsk == VskChannel {
         check_channel_transition(chain.clone(), e.clone())?
     }
-    // The Category terminal-deletion check lands with the
-    // v2entities Category codec (checkCategoryTransition).
+    if e.vsk == VskCategory {
+        check_category_transition(chain.clone(), e.clone())?
+    }
     let entry = FoldEntry { edition: e.clone(), hash: hash, actor: e.rumor.pubkey }
     match chain_index(f.clone(), e.eid) {
         .Some(idx) => f.entities[idx].entries.push(entry),
@@ -150,6 +150,24 @@ priv fn check_channel_transition(chain: Vec<FoldEntry>, e: Edition) -> () fails 
     let head = chain[chain.len() - 1u64].clone()
     if channel_deleted(head.edition.content.clone())? {
         fail .ChannelDeleted
+    }
+}
+
+/// Enforces CORD-03 §4's terminal deletion for Categories: a
+/// tombstoned id is never reused by a later edition or created
+/// already deleted. The ACLs scoped to a deleted Category
+/// intentionally survive; only the entity chain is terminal
+/// (Go: checkCategoryTransition).
+priv fn check_category_transition(chain: Vec<FoldEntry>, e: Edition) -> () fails { Error } {
+    if chain.len() == 0u64 {
+        if decode_category(content_str(e.content.clone()))?.deleted {
+            fail .CategoryDefinition
+        }
+        return ()
+    }
+    let head = chain[chain.len() - 1u64].clone()
+    if decode_category(content_str(head.edition.content.clone()))?.deleted {
+        fail .CategoryDeleted
     }
 }
 

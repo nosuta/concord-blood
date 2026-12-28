@@ -1,0 +1,115 @@
+// Ported from ../concord-go/pkg/community/v2entities_test.go:
+// the examples.md §4.1 byte vectors (Vector's
+// contents_match_the_spec_vectors), the unknown-field round trip,
+// and the rank-key table. The grant/banlist/channel subtests are
+// covered by their own codec suites.
+namespace concord.community
+
+test "v2 content byte vectors" {
+    let five = repeat_hex(0x05u8)
+    let two = repeat_hex(0x02u8)
+    let six = repeat_hex(0x06u8)
+    let seven = repeat_hex(0x07u8)
+    let eight = repeat_hex(0x08u8)
+    let member = "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337"
+
+    // role
+    let role_want = "{\"role_id\":\"${five}\",\"name\":\"Moderators\",\"rank\":\"M\",\"permissions\":\"67108904\",\"color\":15158332,\"display\":true,\"mentionable\":true}"
+    let role = decode_role_v2(role_want)?
+    assert role.rank == "M"
+    assert role.name == "Moderators"
+    assert role.permissions == 67108904u64
+    assert role.color == 15158332u32
+    assert role.display
+    assert role.mentionable
+    assert role.encode() == role_want
+
+    // role deletion
+    let role_del_want = "{\"deleted\":true,\"role_id\":\"${five}\"}"
+    let role_del = decode_role_v2(role_del_want)?
+    assert role_del.deleted
+    assert role_del.encode() == role_del_want
+
+    // everyone
+    let everyone_want = "{\"permissions\":\"4186112\",\"legacy\":[\"${two}\"]}"
+    let everyone = decode_everyone(everyone_want)?
+    assert everyone.permissions == 4186112u64
+    assert everyone.legacy.len() == 1u64
+    assert everyone.encode() == everyone_want
+
+    // acl everyone
+    let acl_everyone_want = "{\"scope\":\"${two}\",\"target\":{\"kind\":\"everyone\"},\"allow\":\"0\",\"deny\":\"16384\"}"
+    let acl_everyone = decode_acl(acl_everyone_want)?
+    assert acl_everyone.kind == AclEveryone
+    assert acl_everyone.deny == 16384u64
+    assert acl_everyone.encode() == acl_everyone_want
+
+    // acl role
+    let acl_role_want = "{\"scope\":\"${two}\",\"target\":{\"kind\":\"role\",\"id\":\"${five}\"},\"allow\":\"16384\",\"deny\":\"0\"}"
+    let acl_role = decode_acl(acl_role_want)?
+    assert acl_role.kind == AclRole
+    assert acl_role.allow == 16384u64
+    assert acl_role.encode() == acl_role_want
+
+    // acl member
+    let acl_member_want = "{\"scope\":\"${two}\",\"target\":{\"kind\":\"member\",\"id\":\"${member}\"},\"allow\":\"0\",\"deny\":\"131072\"}"
+    let acl_member = decode_acl(acl_member_want)?
+    assert acl_member.kind == AclMember
+    assert acl_member.deny == 131072u64
+    assert acl_member.encode() == acl_member_want
+
+    // sync and unsync
+    let sync_want = "{\"channel\":\"${two}\",\"sync\":\"${six}\"}"
+    let sync = decode_sync(sync_want)?
+    assert sync.sync_to is .Some
+    assert sync.encode() == sync_want
+    let unsync_want = "{\"channel\":\"${two}\"}"
+    let unsync = decode_sync(unsync_want)?
+    assert unsync.sync_to is .None
+    assert unsync.encode() == unsync_want
+
+    // tenure
+    let tenure_want = "{\"member\":\"${member}\",\"sealed\":[{\"rank\":\"D\",\"permissions\":\"2066\",\"heads\":[\"${seven}\",\"${eight}\"]}]}"
+    let tenure = decode_tenure(tenure_want)?
+    assert tenure.sealed.len() == 1u64
+    assert tenure.sealed[0u64].rank == "D"
+    assert tenure.sealed[0u64].permissions == 2066u64
+    assert tenure.sealed[0u64].heads.len() == 2u64
+    assert tenure.encode() == tenure_want
+
+    // category and deletion
+    let category_want = "{\"name\":\"Staff\",\"position\":\"B\"}"
+    let category = decode_category(category_want)?
+    assert category.encode() == category_want
+    let category_del_want = "{\"deleted\":true}"
+    let category_del = decode_category(category_del_want)?
+    assert category_del.deleted
+    assert category_del.encode() == category_del_want
+}
+
+priv fn repeat_hex(byte: u8) -> str {
+    let id: [u8; 32] = [byte; 32]
+    hex32(id)
+}
+
+test "v2 role round trips unknown fields" {
+    // CORD-02 §6: a rename must not strip another client's fields
+    // from a Role (e.g. Vector's reserved `key`).
+    let raw = "{\"role_id\":\"0505050505050505050505050505050505050505050505050505050505050505\",\"name\":\"Old\",\"rank\":\"M\",\"permissions\":\"1\",\"color\":0,\"display\":false,\"mentionable\":false,\"vector/key\":\"abc\"}"
+    let role = decode_role_v2(raw)?
+    let renamed = role.clone()
+    renamed.name = "New".clone()
+    let got = renamed.encode()
+    assert got.contains("\"vector/key\":\"abc\"")
+}
+
+test "valid rank key" {
+    let valid: Vec<str> = ["V".clone(), "M".clone(), "ZZ".clone(), "a9".clone(), "0123456789abcdefghijklmnopqrstuv".clone()]
+    for s in valid.clone() {
+        assert valid_rank_key(s.clone())
+    }
+    let invalid: Vec<str> = ["".clone(), "A0".clone(), "A-".clone(), "A_".clone(), "a b".clone(), "0123456789abcdefghijklmnopqrstuvwxyz".clone()]
+    for s in invalid.clone() {
+        assert !valid_rank_key(s.clone())
+    }
+}
