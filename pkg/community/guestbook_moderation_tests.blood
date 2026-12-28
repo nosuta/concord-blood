@@ -1,0 +1,70 @@
+// Ported from ../concord-go/pkg/community/guestbook_moderation_test.go
+// (TestGuestbookTimeoutAndNickname; the snapshot test lands with
+// the snapshot slice).
+namespace concord.community
+
+test "guestbook timeout and nickname" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = new_access(owner_pub)?
+        let roster = new_roster(access.identity.id, owner_pub)
+        let g = new_guestbook_fold(concord.wire.Millis { v: 1700000000000i64 }, roster, owner_pub)
+        let target = fold_key(7u8).public_key()
+
+        // The owner needs no citation and can time out or name anyone.
+        let until: u64 = 1700003600u64
+        g.apply(gb_rumor(owner, KindTimeout, "", 1700000000i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+            nostr.Tag { items: ["until".clone(), "${until}"] },
+        ]))?
+        let (got_until, active) = g.timeout_of(target)
+        assert active
+        assert got_until == until
+
+        // A lift (until=0) dated later wins the coalesce.
+        g.apply(gb_rumor(owner, KindTimeout, "", 1700000010i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+            nostr.Tag { items: ["until".clone(), "0".clone()] },
+        ]))?
+        let (_u, lifted_active) = g.timeout_of(target)
+        assert !lifted_active
+
+        // Nickname: the owner sets one for the target; control
+        // characters are refused and 32 Unicode scalars is the cap.
+        g.apply(gb_rumor(owner, KindNickname, "Nick", 1700000020i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+        ]))?
+        assert g.nickname_of(target) == "Nick"
+        let bad_name = gb_rumor(owner, KindNickname, "bad\nname", 1700000030i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+        ])
+        let rejected_control: bool = try { g.apply(bad_name)?; false } catch { Error.GuestbookRumor => true, _ => ? }
+        assert rejected_control
+        let long = "".clone()
+        let i = 0u64
+        while i < 40u64 {
+            long.push("あ")
+            i += 1u64
+        }
+        g.apply(gb_rumor(owner, KindNickname, long.clone(), 1700000040i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+        ]))?
+        // 32 scalars of a 3-byte rune truncate to 96 bytes.
+        assert g.nickname_of(target).len() == 96u64
+
+        // A stranger cannot name someone or time them out.
+        let stranger = fold_key(9u8)
+        let hijack = gb_rumor(stranger, KindNickname, "hijack", 1700000050i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+        ])
+        let rejected_nick: bool = try { g.apply(hijack)?; false } catch { _ => true }
+        assert rejected_nick
+        let stranger_timeout = gb_rumor(fold_key(9u8), KindTimeout, "", 1700000050i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+            nostr.Tag { items: ["until".clone(), "${until}"] },
+        ])
+        let rejected_timeout: bool = try { g.apply(stranger_timeout)?; false } catch { _ => true }
+        assert rejected_timeout
+    }
+}

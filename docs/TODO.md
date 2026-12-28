@@ -184,8 +184,13 @@ are this repo's gate (see AGENTS.md).
       projection), as did sealed channels (`channel_sealed.blood`:
       sealed plain encode/open with prev replay binding, reseal,
       State outer-metadata projection with private-epoch
-      high-water marks, and State.OpenSealedChannel).
-      Remaining: guestbook,
+      high-water marks, and State.OpenSealedChannel), and the
+      Guestbook fold (`guestbook.blood` +
+      `guestbook_moderation.blood`: join/leave/kick coalescing
+      with synced-citation kicks, snapshot seeding, observe,
+      attributions, timeouts and nicknames; snapshot Build waits
+      for the plane-stream slice).
+      Remaining:
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and

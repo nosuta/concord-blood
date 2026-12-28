@@ -54,6 +54,7 @@ pub enum Error {
     RankKey,
     WritersLedger,
     SealedChannel,
+    GuestbookRumor,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

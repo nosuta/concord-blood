@@ -1,0 +1,554 @@
+// The Guestbook fold. Ported from
+// ../concord-go/pkg/community/guestbook.go (the coalescing fold;
+// GuestbookSnapshot.Build lands with the plane-stream slice).
+//
+// GuestbookFold coalesces Guestbook history flat: one final state
+// per npub where the newest Join, Leave, Kick, or snapshot wins
+// (CORD-02 §5). Timeout/Nickname moderation is in
+// guestbook_moderation.blood.
+namespace concord.community
+
+/// Guestbook rumor kinds (CORD-02 §5) (Go: KindJoinLeave, KindKick,
+/// KindGuestbookSnapshot, KindTimeout, KindNickname).
+pub const KindJoinLeave: nostr.Kind = nostr.Kind { v: 3306u16 }
+pub const KindKick: nostr.Kind = nostr.Kind { v: 3309u16 }
+pub const KindGuestbookSnapshot: nostr.Kind = nostr.Kind { v: 3312u16 }
+pub const KindTimeout: nostr.Kind = nostr.Kind { v: 3314u16 }
+pub const KindNickname: nostr.Kind = nostr.Kind { v: 3315u16 }
+
+/// Clock skew allowance: entries dated more than one hour ahead
+/// are dropped (Go: MaxFutureSkew).
+pub const MaxFutureSkew: i64 = 3600000i64
+
+/// One npub's coalesced Guestbook state, as reported to callers
+/// (Go: MemberState).
+@derive(Eq)
+pub struct MemberState {
+    pub present: bool,
+    /// The millisecond basis of the winning entry.
+    pub time: concord.wire.Millis,
+    /// Marks an authorized Kick (a departure the target was asked
+    /// to honor).
+    pub kicked: bool,
+    /// Marks secondhand seeding (never outranks a self-signed
+    /// entry).
+    pub snapshot: bool,
+    /// Honored only from the refounder of that epoch.
+    pub snapshot_by: nostr.PubKey,
+}
+
+/// One member's folded entry, invite attribution included
+/// (Go: memberEntry/memberState, flattened for Blood storage).
+@derive(Eq)
+pub struct GuestbookEntry {
+    pub pubkey: nostr.PubKey,
+    pub present: bool,
+    pub time: concord.wire.Millis,
+    pub kicked: bool,
+    pub snapshot: bool,
+    pub snapshot_by: nostr.PubKey,
+    /// The invite a Join echoed (CORD-05 §1); zero creator means
+    /// the Join carried no attribution. A Leave or Kick keeps the
+    /// last attribution so cumulative per-link counts survive
+    /// departure; a rejoin replaces it.
+    pub invite_creator: nostr.PubKey,
+    pub invite_label: str,
+    /// Tiebreak: the lower rumor id wins on equal time.
+    pub rumor_id: nostr.ID,
+}
+
+/// A synced Grant chain feeding kick-citation resolution
+/// (block-until-synced, CORD-04 §5).
+@derive(Eq)
+pub struct GrantChainEntry {
+    pub eid: [u8; 32],
+    pub entries: Vec<FoldEntry>,
+}
+
+/// The Guestbook coalescing fold. The Roster rides along as a
+/// snapshot value (Go shares a pointer): State refreshes it on
+/// every Roster absorb so kick/moderation authority always reads
+/// the current roster (Go: GuestbookFold).
+pub struct GuestbookFold {
+    /// Receiver clock, for the future-date drop.
+    pub now: concord.wire.Millis,
+    /// The npub whose Refounding minted the epoch being folded;
+    /// only its snapshots are honored.
+    pub snapshot_authority: nostr.PubKey,
+    pub grant_chains: Vec<GrantChainEntry>,
+    pub states: Vec<GuestbookEntry>,
+    pub timeouts: Vec<TimeoutEntry>,
+    pub nicknames: Vec<NicknameEntry>,
+    pub roster: Roster,
+    pub banned: Vec<nostr.PubKey>,
+}
+
+/// Starts a coalesce at the receiver's current time
+/// (Go: NewGuestbookFold).
+pub fn new_guestbook_fold(now: concord.wire.Millis, roster: Roster, snapshot_authority: nostr.PubKey) -> GuestbookFold {
+    GuestbookFold {
+        now: now,
+        snapshot_authority: snapshot_authority,
+        grant_chains: [],
+        states: [],
+        timeouts: [],
+        nicknames: [],
+        roster: roster.clone(),
+        banned: [],
+    }
+}
+
+/// Seeds the Control Plane banlist; banned members are subtracted
+/// from the Complete Memberlist. Accumulates, as Go does
+/// (Go: GuestbookFold.SetBans).
+pub fn GuestbookFold.set_bans(mut g: GuestbookFold, list: Banlist) -> () {
+    for m in list.members.clone() {
+        let dup = false
+        for seen in g.banned.clone() {
+            if seen == m { dup = true }
+        }
+        if !dup {
+            g.banned.push(m)
+        }
+    }
+}
+
+/// Feeds a synced Grant chain (head entry) so kick citations can
+/// resolve (block-until-synced, CORD-04 §5)
+/// (Go: GuestbookFold.SyncGrantChain).
+pub fn GuestbookFold.sync_grant_chain(mut g: GuestbookFold, grant_eid: [u8; 32], entries: Vec<FoldEntry>) -> () {
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < g.grant_chains.len() {
+        if g.grant_chains[i].eid == grant_eid { existing = .Some(i) }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => g.grant_chains[idx].entries = entries.clone(),
+        .None => g.grant_chains.push(GrantChainEntry { eid: grant_eid, entries: entries.clone() }),
+    }
+}
+
+priv fn guestbook_entry_index(g: GuestbookFold, pk: nostr.PubKey) -> Option<u64> {
+    let i = 0u64
+    while i < g.states.len() {
+        if g.states[i].pubkey == pk { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Better orders entries: newer time wins; ties break by the
+/// lower rumor id (the inner event's, CORD-02 §5) (Go: better).
+pub fn guestbook_better(time_a: concord.wire.Millis, id_a: nostr.ID, time_b: concord.wire.Millis, id_b: nostr.ID) -> bool {
+    if time_a.v != time_b.v {
+        return time_a.v > time_b.v
+    }
+    id_less(id_a.bytes, id_b.bytes)
+}
+
+/// Coalesces one verified Guestbook rumor (already opened from its
+/// wrap/seal; signature checked by the envelope layer)
+/// (Go: GuestbookFold.Apply).
+pub fn GuestbookFold.apply(mut g: GuestbookFold, rumor: nostr.Event) -> () needs { nostr.Shim } fails { Error } {
+    let t_opt: Option<concord.wire.Millis> = try { .Some(concord.wire.parse_ms(rumor.clone())?) } catch {
+        _ => .None,
+    }
+    let t = match t_opt {
+        .Some(v) => v,
+        // Malformed ms tag: the entry is dropped, not interpreted.
+        .None => return (),
+    }
+    // An entry dated more than one hour ahead is dropped outright.
+    if t.v > g.now.v + MaxFutureSkew {
+        return ()
+    }
+    if !rumor.check_id() {
+        fail .GuestbookRumor
+    }
+    if rumor.kind == KindJoinLeave {
+        g.apply_join_leave(rumor, t)?
+    } else if rumor.kind == KindKick {
+        g.apply_kick(rumor, t)?
+    } else if rumor.kind == KindGuestbookSnapshot {
+        g.apply_snapshot(rumor, t)
+    } else if rumor.kind == KindTimeout {
+        g.apply_timeout(rumor, t)?
+    } else if rumor.kind == KindNickname {
+        g.apply_nickname(rumor, t)?
+    } else {
+        fail .GuestbookRumor
+    }
+}
+
+priv fn GuestbookFold.merge(mut g: GuestbookFold, entry: GuestbookEntry) -> () {
+    match guestbook_entry_index(g.clone(), entry.pubkey) {
+        .Some(idx) => {
+            let cur = g.states[idx].clone()
+            if guestbook_better(entry.time, entry.rumor_id, cur.time, cur.rumor_id) {
+                g.states[idx] = entry.clone()
+            }
+        }
+        .None => g.states.push(entry.clone()),
+    }
+}
+
+priv fn GuestbookFold.apply_join_leave(mut g: GuestbookFold, rumor: nostr.Event, t: concord.wire.Millis) -> () needs { nostr.Shim } fails { Error } {
+    let content = rumor.content.clone()
+    if content != "join" && content != "leave" {
+        // 3306's content is the verb; anything else is malformed.
+        return ()
+    }
+    let entry = GuestbookEntry {
+        pubkey: rumor.pubkey,
+        present: content == "join",
+        time: t,
+        kicked: false,
+        snapshot: false,
+        snapshot_by: nostr.ZeroPK,
+        invite_creator: nostr.ZeroPK,
+        invite_label: "".clone(),
+        rumor_id: rumor.id,
+    }
+    if entry.present {
+        let (creator, label) = join_attribution(rumor.tags.clone())
+        entry.invite_creator = creator
+        entry.invite_label = label
+    } else {
+        match guestbook_entry_index(g.clone(), rumor.pubkey) {
+            .Some(idx) => {
+                // A Leave says nothing about how the member got in;
+                // keep the last attribution so the cumulative count
+                // is not erased by departure.
+                entry.invite_creator = g.states[idx].invite_creator
+                entry.invite_label = g.states[idx].invite_label.clone()
+            }
+            .None => {}
+        }
+    }
+    g.merge(entry)
+}
+
+/// Reads the optional Guestbook Join tag echoing the invite which
+/// let the member in: ["invite", creator npub hex, label]
+/// (CORD-05 §1). A malformed tag is ignored rather than failing
+/// the join (Go: joinAttribution).
+pub fn join_attribution(tags: nostr.Tags) -> (nostr.PubKey, str) needs { nostr.Shim } {
+    for tag in tags.items.clone() {
+        if tag.items.len() < 2u64 || tag.items[0u64] != "invite" {
+            continue
+        }
+        let creator: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(tag.items[1u64].clone())?) } catch {
+            _ => .None,
+        }
+        match creator {
+            .Some(pk) => {
+                let label = if tag.items.len() > 2u64 {
+                    tag.items[2u64].clone()
+                } else {
+                    "".clone()
+                }
+                return (pk, label)
+            }
+            .None => {}
+        }
+    }
+    (nostr.ZeroPK, "".clone())
+}
+
+priv fn GuestbookFold.apply_kick(mut g: GuestbookFold, rumor: nostr.Event, t: concord.wire.Millis) -> () fails { Error } {
+    // A Kick names its target and cites the Grant it acts under.
+    let (target, vac) = parse_kick_tags(rumor.clone())?
+    if target == nostr.ZeroPK {
+        fail .GuestbookRumor
+    }
+    // The owner is supreme and needs no citation (CORD-04 §5).
+    match vac.clone() {
+        .Some(_) => {}
+        .None => {
+            if rumor.pubkey != g.roster.owner {
+                fail .GuestbookRumor
+            }
+        }
+    }
+    // The citation must resolve against a synced Grant chain (the
+    // owner acts without one), then rank decides (CORD-04 §5, §6).
+    if !g.kick_citation_valid(rumor.clone(), vac.clone()) {
+        fail .Unranked
+    }
+    if !g.roster.can_act(rumor.pubkey, target, PermKick) {
+        fail .Unauthorized
+    }
+    let entry = GuestbookEntry {
+        pubkey: target,
+        present: false,
+        time: t,
+        kicked: true,
+        snapshot: false,
+        snapshot_by: nostr.ZeroPK,
+        invite_creator: nostr.ZeroPK,
+        invite_label: "".clone(),
+        rumor_id: rumor.id,
+    }
+    match guestbook_entry_index(g.clone(), target) {
+        .Some(idx) => {
+            entry.invite_creator = g.states[idx].invite_creator
+            entry.invite_label = g.states[idx].invite_label.clone()
+        }
+        .None => {}
+    }
+    g.merge(entry)
+}
+
+/// Verifies a kick's authority citation against a synced grant
+/// chain (block-until-synced + hash pin, CORD-04 §5). The owner
+/// needs no citation; everyone else does
+/// (Go: GuestbookFold.kickCitationValid).
+pub fn GuestbookFold.kick_citation_valid(g: GuestbookFold, rumor: nostr.Event, vac: Option<Vac>) -> bool {
+    if rumor.pubkey == g.roster.owner {
+        return true
+    }
+    let vac = match vac {
+        .Some(v) => v,
+        .None => return false,
+    }
+    for chain in g.grant_chains.clone() {
+        if chain.eid == vac.grant_eid {
+            for entry in chain.entries.clone() {
+                if entry.edition.version == vac.version && entry.hash == vac.hash {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The member a Kick (kind 3309) names via its `p` tag. Unlike a
+/// Join or Leave, a Kick's author is the actor, not the subject,
+/// so callers that report a membership change must key it on the
+/// target (Go: KickTarget).
+pub fn kick_target(rumor: nostr.Event) -> Option<nostr.PubKey> {
+    let parsed: Option<(nostr.PubKey, Option<Vac>)> = try { .Some(parse_kick_tags(rumor)?) } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some((target, _vac)) => {
+            if target == nostr.ZeroPK {
+                .None
+            } else {
+                .Some(target)
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Reads a Kick's target and citation tags. A malformed citation
+/// reads as absent (CORD-04 §1), so the kick is judged like an
+/// uncited one rather than dropped as a malformed rumor
+/// (Go: parseKickTags).
+pub fn parse_kick_tags(rumor: nostr.Event) -> (nostr.PubKey, Option<Vac>) fails { Error } {
+    let target: nostr.PubKey = nostr.ZeroPK
+    let vac: Option<Vac> = .None
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        if tag.items[0u64] == "p" {
+            let .Some(id) = parse_hex32_either_case(tag.items[1u64].clone()) else { fail .GuestbookRumor }
+            target = nostr.PubKey { bytes: id }
+        } else if tag.items[0u64] == "vac" {
+            match parse_vac_lenient(tag.clone()) {
+                .Some(v) => vac = .Some(v),
+                .None => {}
+            }
+        }
+    }
+    (target, vac)
+}
+
+priv fn GuestbookFold.apply_snapshot(mut g: GuestbookFold, rumor: nostr.Event, t: concord.wire.Millis) -> () {
+    if rumor.pubkey != g.snapshot_authority {
+        return ()
+    }
+    let members: Vec<str> = match scan_array(rumor.content.clone()) {
+        .Some(items) => {
+            // One id + one timestamp across all chunks; dedup is
+            // by member (merge overwrites with the same basis).
+            let out: Vec<str> = []
+            for item in items {
+                match decode_str(item.clone()) {
+                    .Some(s) => out.push(s),
+                    .None => return (),
+                }
+            }
+            out
+        }
+        // Malformed chunk: independently useful chunks still apply.
+        .None => return (),
+    }
+    for s in members {
+        let .Some(id) = parse_hex32(s) else { continue }
+        let pk = nostr.PubKey { bytes: id }
+        // Presence-only: absence means "no seed", never a negative
+        // state. A live self-signed state outranks any seed.
+        match guestbook_entry_index(g.clone(), pk) {
+            .Some(idx) => {
+                let cur = g.states[idx].clone()
+                if cur.present && !cur.snapshot {
+                    continue
+                }
+            }
+            .None => {}
+        }
+        g.merge(GuestbookEntry {
+            pubkey: pk,
+            present: true,
+            time: t,
+            kicked: false,
+            snapshot: true,
+            snapshot_by: rumor.pubkey,
+            invite_creator: nostr.ZeroPK,
+            invite_label: "".clone(),
+            rumor_id: rumor.id,
+        })
+    }
+}
+
+/// Observation merges an author seen publishing (CORD-02 §5): an
+/// author seen publishing is observably present. Observation only
+/// counts forward: an author re-enters the list on activity newer
+/// than their latest Leave, Kick, or Ban (Go: GuestbookFold.Observe).
+pub fn GuestbookFold.observe(mut g: GuestbookFold, pk: nostr.PubKey, t: concord.wire.Millis) -> () {
+    match guestbook_entry_index(g.clone(), pk) {
+        .Some(idx) => {
+            let cur = g.states[idx].clone()
+            if (!cur.present || cur.kicked) && t.v <= cur.time.v {
+                return // observation older than their departure cannot resurrect
+            }
+            if cur.present {
+                return
+            }
+            g.states[idx] = GuestbookEntry {
+                pubkey: pk,
+                present: true,
+                time: t,
+                kicked: false,
+                snapshot: false,
+                snapshot_by: nostr.ZeroPK,
+                invite_creator: nostr.ZeroPK,
+                invite_label: "".clone(),
+                rumor_id: nostr.ZeroID,
+            }
+        }
+        .None => {
+            g.states.push(GuestbookEntry {
+                pubkey: pk,
+                present: true,
+                time: t,
+                kicked: false,
+                snapshot: false,
+                snapshot_by: nostr.ZeroPK,
+                invite_creator: nostr.ZeroPK,
+                invite_label: "".clone(),
+                rumor_id: nostr.ZeroID,
+            })
+        }
+    }
+}
+
+/// The invite a member's current Join echoed: the link's creator
+/// and label (CORD-05 §1) (Go: InviteAttribution).
+@derive(Eq)
+pub struct InviteAttribution {
+    pub member: nostr.PubKey,
+    pub creator: nostr.PubKey,
+    pub label: str,
+}
+
+priv fn is_banned(g: GuestbookFold, pk: nostr.PubKey) -> bool {
+    for m in g.banned.clone() {
+        if m == pk { return true }
+    }
+    false
+}
+
+/// The invite attribution of every currently present member whose
+/// Join carried one, keyed by member. Observed authors and members
+/// seeded from a Refounding snapshot have none
+/// (Go: GuestbookFold.InviteAttributions).
+pub fn GuestbookFold.invite_attributions(g: GuestbookFold) -> Vec<InviteAttribution> {
+    let out: Vec<InviteAttribution> = []
+    for entry in g.states.clone() {
+        if !entry.present || entry.invite_creator == nostr.ZeroPK {
+            continue
+        }
+        if is_banned(g.clone(), entry.pubkey) {
+            continue
+        }
+        out.push(InviteAttribution { member: entry.pubkey, creator: entry.invite_creator, label: entry.invite_label.clone() })
+    }
+    out
+}
+
+/// The invite attribution of every member whose latest self-signed
+/// Join carried one, including members who have since left or been
+/// kicked. A rejoin replaces the attribution, so this counts
+/// members, not join events, and is advisory only: the tag is
+/// self-reported (Go: GuestbookFold.InviteAttributionsEver).
+pub fn GuestbookFold.invite_attributions_ever(g: GuestbookFold) -> Vec<InviteAttribution> {
+    let out: Vec<InviteAttribution> = []
+    for entry in g.states.clone() {
+        if entry.invite_creator == nostr.ZeroPK {
+            continue
+        }
+        out.push(InviteAttribution { member: entry.pubkey, creator: entry.invite_creator, label: entry.invite_label.clone() })
+    }
+    out
+}
+
+/// The Complete Memberlist: the coalesced Guestbook, merged with
+/// observed authors, minus the Banlist (CORD-02 §5). Order is by
+/// npub bytes for determinism (Go: GuestbookFold.Memberlist).
+pub fn GuestbookFold.memberlist(g: GuestbookFold) -> Vec<nostr.PubKey> {
+    let out: Vec<nostr.PubKey> = []
+    for entry in g.states.clone() {
+        if !entry.present {
+            continue
+        }
+        if is_banned(g.clone(), entry.pubkey) {
+            continue
+        }
+        out.push(entry.pubkey)
+    }
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && id_less(key.bytes, out[j - 1u64].bytes) {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// One npub's coalesced state (Go: GuestbookFold.State).
+pub fn GuestbookFold.state(g: GuestbookFold, pk: nostr.PubKey) -> Option<MemberState> {
+    match guestbook_entry_index(g, pk) {
+        .Some(idx) => {
+            let entry = g.states[idx].clone()
+            .Some(MemberState {
+                present: entry.present,
+                time: entry.time,
+                kicked: entry.kicked,
+                snapshot: entry.snapshot,
+                snapshot_by: entry.snapshot_by,
+            })
+        }
+        .None => .None,
+    }
+}

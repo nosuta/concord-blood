@@ -8,9 +8,9 @@
 // CORD-04 §1). Projected so far: Roster (Role/Grant), Banlist,
 // Metadata, plain Channel definitions, the invite-link Registry
 // mirror, ACLs, Categories, Syncs, Writers ledgers, and
-// sealed-channel outer metadata. Deferred with their slices: the
-// Guestbook fold. Editions of that kind are still accepted into
-// the Fold chain and audit log; they just do not project yet.
+// sealed-channel outer metadata, and the Guestbook fold (its
+// roster snapshot is refreshed on every Role/Grant absorb, and
+// accepted Grant chains sync into it for kick citations).
 // Permissions resolution over ACLs lives in permissions.blood.
 namespace concord.community
 
@@ -28,6 +28,7 @@ pub struct State {
     pub access: Access,
     pub roster: Roster,
     pub fold: Fold,
+    pub guest: GuestbookFold,
     pub bans: Banlist,
     pub meta: Option<Metadata>,
     pub channels: Vec<ChannelMetadata>,
@@ -70,10 +71,12 @@ pub struct WritersEntry {
 /// signature parity.
 pub fn new_state(a: Access, now: concord.wire.Millis) -> State needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     a.validate()?
+    let roster = new_roster(a.identity.id, a.identity.owner)
     State {
         access: a.clone(),
-        roster: new_roster(a.identity.id, a.identity.owner),
+        roster: roster.clone(),
         fold: new_fold(),
+        guest: new_guestbook_fold(now, roster, a.identity.owner),
         bans: Banlist { members: [] },
         meta: .None,
         channels: [],
@@ -116,14 +119,33 @@ priv fn State.absorb(mut s: State, e: Edition) -> () fails { Error } {
             let roster = s.roster.clone()
             roster.apply(e.clone())?
             s.roster = roster
+            let guest = s.guest.clone()
+            guest.roster = s.roster.clone()
+            s.guest = guest
         }
         VskGrant => {
             let roster = s.roster.clone()
             roster.apply(e.clone())?
             s.roster = roster
+            // Mirror the Grant chain into the guestbook so kick
+            // citations resolve (block-until-synced, CORD-04 §5),
+            // and keep its roster view current.
+            let guest = s.guest.clone()
+            guest.roster = s.roster.clone()
+            let entries: Vec<FoldEntry> = []
+            for chain in s.fold.entities.clone() {
+                if chain.eid == e.eid {
+                    entries = chain.entries.clone()
+                }
+            }
+            guest.sync_grant_chain(e.eid, entries)
+            s.guest = guest
         }
         VskBanlist => {
             s.bans = decode_banlist(content_str(e.content.clone()))?
+            let guest = s.guest.clone()
+            guest.set_bans(s.bans.clone())
+            s.guest = guest
         }
         VskMetadata => {
             s.meta = .Some(decode_metadata(content_str(e.content.clone()))?)

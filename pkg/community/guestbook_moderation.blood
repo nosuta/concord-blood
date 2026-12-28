@@ -1,0 +1,298 @@
+// Guestbook moderation. Ported from
+// ../concord-go/pkg/community/guestbook_moderation.go.
+//
+// Moderation rumors on the Guestbook plane (CORD-04 §8, §10). A
+// Timeout silences a member for a bounded window; a Nickname
+// changes the name this Community shows for a member. Both are
+// off-consensus and judged by the Roster as it stands, so a strip
+// or ban undoes them on every reader.
+namespace concord.community
+
+/// A timeout reaches at most 28 days past the rumor's own time
+/// (§8) (Go: MaxTimeoutSeconds).
+pub const MaxTimeoutSeconds: u64 = 2419200u64
+
+/// The nickname scalar ceiling (Go: MaxNicknameScalars).
+pub const MaxNicknameScalars: u64 = 32u64
+
+/// One member's live Timeout window (Go: timeoutEntry).
+@derive(Eq)
+pub struct TimeoutEntry {
+    pub member: nostr.PubKey,
+    /// Unix seconds, exclusive end of the window.
+    pub until: u64,
+    pub time: concord.wire.Millis,
+    pub id: nostr.ID,
+    pub author: nostr.PubKey,
+}
+
+/// One member's folded Nickname (Go: nicknameEntry).
+@derive(Eq)
+pub struct NicknameEntry {
+    pub member: nostr.PubKey,
+    pub name: str,
+    pub time: concord.wire.Millis,
+    pub id: nostr.ID,
+    pub author: nostr.PubKey,
+}
+
+/// A tag that must appear exactly once with one value
+/// (Go: singleTagValue).
+pub fn single_tag_value(rumor: nostr.Event, key: str) -> Option<str> {
+    let value: Option<str> = .None
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == key {
+            match value.clone() {
+                .Some(_) => return .None,
+                .None => value = .Some(tag.items[1u64].clone()),
+            }
+        }
+    }
+    value
+}
+
+priv fn parse_moderation_target(rumor: nostr.Event) -> nostr.PubKey fails { Error } {
+    let value = match single_tag_value(rumor.clone(), "p") {
+        .Some(s) => s,
+        .None => fail .GuestbookRumor,
+    }
+    let .Some(id) = parse_hex32_either_case(value) else { fail .GuestbookRumor }
+    nostr.PubKey { bytes: id }
+}
+
+/// Finds the first three-plus-part vac tag for the shared
+/// block-until-synced validator (Go: the inline vac search in
+/// applyTimeout/applyNickname).
+priv fn first_vac_tag(rumor: nostr.Event) -> Option<nostr.Tag> {
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() >= 4u64 && tag.items[0u64] == "vac" {
+            return .Some(tag.clone())
+        }
+    }
+    .None
+}
+
+priv fn citation_resolves(g: GuestbookFold, rumor: nostr.Event) -> bool {
+    let vac: Option<Vac> = match first_vac_tag(rumor.clone()) {
+        .Some(tag) => parse_vac_lenient(tag),
+        .None => .None,
+    }
+    match vac.clone() {
+        .Some(v) => g.kick_citation_valid(rumor, .Some(v)),
+        .None => false,
+    }
+}
+
+/// Folds a moderator's Timeout (CORD-04 §8). The signer must hold
+/// MODERATE_MEMBERS server-wide and strictly outrank the target,
+/// and (unless the owner acts) cite a synced Grant. A later
+/// Timeout with until=0 lifts the window
+/// (Go: GuestbookFold.applyTimeout).
+pub fn GuestbookFold.apply_timeout(mut g: GuestbookFold, rumor: nostr.Event, t: concord.wire.Millis) -> () fails { Error } {
+    let target = parse_moderation_target(rumor.clone())?
+    if target == g.roster.owner {
+        fail .GuestbookRumor
+    }
+    let until_raw = match single_tag_value(rumor.clone(), "until") {
+        .Some(s) => s,
+        .None => fail .GuestbookRumor,
+    }
+    let until_parsed: Option<u64> = try { .Some(parse_permissions_str(until_raw)?) } catch {
+        _ => .None,
+    }
+    let until_value = match until_parsed {
+        .Some(n) => n,
+        .None => fail .GuestbookRumor,
+    }
+    // Cap at 28 days past the rumor's own time, judged against the
+    // rumor so every reader agrees (§8).
+    let issued = (t.v / 1000i64).to_u64()
+    let cap = issued + MaxTimeoutSeconds
+    let until = if until_value > cap { cap } else { until_value }
+    if is_banned(g.clone(), rumor.pubkey) {
+        return ()
+    }
+    if !g.roster.can_act(rumor.pubkey, target, PermModerateMembers) {
+        fail .Unauthorized
+    }
+    if rumor.pubkey != g.roster.owner {
+        if !citation_resolves(g.clone(), rumor.clone()) {
+            fail .Unranked
+        }
+    }
+    let entry = TimeoutEntry {
+        member: target,
+        until: until,
+        time: t,
+        id: rumor.id,
+        author: rumor.pubkey,
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < g.timeouts.len() {
+        if g.timeouts[i].member == target { existing = .Some(i) }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => {
+            let cur = g.timeouts[idx].clone()
+            if guestbook_better(t, rumor.id, cur.time, cur.id) {
+                g.timeouts[idx] = entry
+            }
+        }
+        .None => g.timeouts.push(entry),
+    }
+}
+
+/// The live window for a member. A window with until=0 (a lift) or
+/// one already elapsed reads as inactive (Go:
+/// GuestbookFold.TimeoutOf).
+pub fn GuestbookFold.timeout_of(g: GuestbookFold, member: nostr.PubKey) -> (u64, bool) {
+    let entry: Option<TimeoutEntry> = .None
+    for e in g.timeouts.clone() {
+        if e.member == member {
+            entry = .Some(e.clone())
+        }
+    }
+    let e = match entry {
+        .Some(v) => v,
+        .None => return (0u64, false),
+    }
+    if e.until == 0u64 || e.until <= (g.now.v / 1000i64).to_u64() {
+        return (0u64, false)
+    }
+    // Judged by the Roster as it stands: a stripped moderator's
+    // Timeout comes undone on every reader (§8).
+    let (_pos, perms) = g.roster.rank(e.author)
+    if perms & PermModerateMembers == 0u64 && e.author != g.roster.owner {
+        return (0u64, false)
+    }
+    (e.until, true)
+}
+
+priv fn has_control_scalar(name: str) -> bool {
+    // unicode Cc: U+0000..U+001F and U+007F..U+009F.
+    let b = bytes_of(name)
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            return true
+        }
+        if c == 0xc2u8 && i + 1u64 < b.len() && b[i + 1u64] >= 0x80u8 && b[i + 1u64] <= 0x9fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn truncate_runes(s: str, max: u64) -> str {
+    let b = bytes_of(s.clone())
+    let runes: u64 = 0u64
+    let i = 0u64
+    while i < b.len() {
+        if (b[i] & 0xc0u8) != 0x80u8 {
+            runes += 1u64
+            if runes > max {
+                return s[0u64..i].clone()
+            }
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+/// Folds a Nickname (CORD-04 §10). One's own name takes
+/// CHANGE_NICKNAME (including @everyone's bits, no citation
+/// needed); another member's takes MANAGE_NICKNAMES, a strict
+/// outrank and a Grant citation (Go: GuestbookFold.applyNickname).
+pub fn GuestbookFold.apply_nickname(mut g: GuestbookFold, rumor: nostr.Event, t: concord.wire.Millis) -> () fails { Error } {
+    let target = parse_moderation_target(rumor.clone())?
+    if is_banned(g.clone(), rumor.pubkey) {
+        return ()
+    }
+    let own = target == rumor.pubkey
+    if target == g.roster.owner && !own {
+        fail .GuestbookRumor // nobody names the owner but the owner
+    }
+    if own {
+        let (_pos, perms) = g.roster.rank(rumor.pubkey)
+        if perms & PermChangeNickname == 0u64 {
+            fail .Unauthorized
+        }
+        let (_until, timed_out) = g.timeout_of(rumor.pubkey)
+        if timed_out {
+            return ()
+        }
+    } else {
+        if !g.roster.can_act(rumor.pubkey, target, PermManageNicknames) {
+            fail .Unauthorized
+        }
+        if rumor.pubkey != g.roster.owner {
+            if !citation_resolves(g.clone(), rumor.clone()) {
+                fail .Unranked
+            }
+        }
+    }
+    let name = rumor.content.clone()
+    if has_control_scalar(name.clone()) {
+        fail .GuestbookRumor
+    }
+    let name = truncate_runes(name, MaxNicknameScalars)
+    let entry = NicknameEntry {
+        member: target,
+        name: name,
+        time: t,
+        id: rumor.id,
+        author: rumor.pubkey,
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < g.nicknames.len() {
+        if g.nicknames[i].member == target { existing = .Some(i) }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => {
+            let cur = g.nicknames[idx].clone()
+            if guestbook_better(t, rumor.id, cur.time, cur.id) {
+                g.nicknames[idx] = entry
+            }
+        }
+        .None => g.nicknames.push(entry),
+    }
+}
+
+/// The name this Community shows for a member, or "" when none
+/// stands. An own nickname stops showing while its author lacks
+/// CHANGE_NICKNAME or is timed out; it shows again if they regain
+/// it (§10) (Go: GuestbookFold.Nickname).
+pub fn GuestbookFold.nickname_of(g: GuestbookFold, member: nostr.PubKey) -> str {
+    let entry: Option<NicknameEntry> = .None
+    for e in g.nicknames.clone() {
+        if e.member == member {
+            entry = .Some(e.clone())
+        }
+    }
+    let e = match entry {
+        .Some(v) => v,
+        .None => return "".clone(),
+    }
+    if e.author == member {
+        let (_pos, perms) = g.roster.rank(member)
+        if perms & PermChangeNickname == 0u64 || e.name.len() == 0u64 {
+            return "".clone()
+        }
+        let (_until, timed_out) = g.timeout_of(member)
+        if timed_out {
+            return "".clone()
+        }
+    } else {
+        let (_pos, perms) = g.roster.rank(e.author)
+        if perms & PermManageNicknames == 0u64 && e.author != g.roster.owner {
+            return "".clone()
+        }
+    }
+    e.name.clone()
+}

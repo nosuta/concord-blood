@@ -1,0 +1,299 @@
+// Ported from ../concord-go/pkg/community/guestbook_test.go (the
+// coalesce/attribution/kick/snapshot-seeding tests; the snapshot
+// Build tests land with the plane-stream slice).
+namespace concord.community
+
+// Builds a signed-id rumor with an ms tag for guestbook folding
+// (Go: gbRumor).
+priv fn gb_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, ms: i64, tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let all_tags = tags.clone()
+    all_tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 + ms }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: all_tags }
+    e.id = e.get_id()
+    e
+}
+
+priv fn present_of(g: GuestbookFold, pk: nostr.PubKey) -> bool {
+    match g.state(pk) {
+        .Some(st) => st.present,
+        .None => false,
+    }
+}
+
+test "guestbook coalesce" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let g = new_guestbook_fold(concord.wire.Millis { v: 10000000i64 }, roster, owner)
+
+        let alice = fold_key(3u8)
+        let bob = fold_key(4u8)
+        // Alice joins then leaves; Bob leaves (never joined).
+        g.apply(gb_rumor(alice, KindJoinLeave, "join", 100i64, 0i64, []))?
+        g.apply(gb_rumor(alice, KindJoinLeave, "leave", 200i64, 0i64, []))?
+        g.apply(gb_rumor(bob, KindJoinLeave, "leave", 150i64, 0i64, []))?
+        assert !present_of(g.clone(), alice.public_key())
+        assert !present_of(g.clone(), bob.public_key())
+
+        // Out-of-order delivery: an older join arriving late must not win.
+        g.apply(gb_rumor(alice, KindJoinLeave, "join", 100i64, 500i64, []))?
+        assert !present_of(g.clone(), alice.public_key())
+
+        // Observation counts forward only: activity after the leave re-adds.
+        g.observe(alice.public_key(), concord.wire.Millis { v: 300000i64 })
+        assert present_of(g.clone(), alice.public_key())
+        // Old observation cannot resurrect a departed member.
+        let carol = fold_key(5u8)
+        g.apply(gb_rumor(carol, KindJoinLeave, "join", 100i64, 0i64, []))?
+        g.apply(gb_rumor(carol, KindJoinLeave, "leave", 400i64, 0i64, []))?
+        g.observe(carol.public_key(), concord.wire.Millis { v: 200000i64 })
+        assert !present_of(g.clone(), carol.public_key())
+    }
+}
+
+test "guestbook invite attribution" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let g = new_guestbook_fold(concord.wire.Millis { v: 10000000i64 }, roster, owner)
+
+        let creator = fold_key(7u8).public_key()
+        let alice = fold_key(3u8)
+        let bob = fold_key(4u8)
+        let carol = fold_key(5u8)
+        let invite_tag = nostr.Tag { items: ["invite".clone(), creator.hex(), "lobby".clone()] }
+        g.apply(gb_rumor(alice, KindJoinLeave, "join", 100i64, 0i64, [invite_tag.clone()]))?
+        g.apply(gb_rumor(bob, KindJoinLeave, "join", 100i64, 0i64, []))?
+        g.apply(gb_rumor(carol, KindJoinLeave, "join", 100i64, 0i64, [invite_tag.clone()]))?
+        g.set_bans(Banlist { members: [carol.public_key()] })
+
+        let got = g.invite_attributions()
+        assert got.len() == 1u64
+        assert got[0u64].member == alice.public_key()
+        assert got[0u64].creator == creator
+        assert got[0u64].label == "lobby"
+
+        // A newer untagged join replaces the attribution, and a leave clears it.
+        g.apply(gb_rumor(alice, KindJoinLeave, "leave", 200i64, 0i64, []))?
+        assert g.invite_attributions().len() == 0u64
+        g.apply(gb_rumor(alice, KindJoinLeave, "join", 300i64, 0i64, []))?
+        assert g.invite_attributions().len() == 0u64
+    }
+}
+
+test "guestbook invite attribution survives leave" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let g = new_guestbook_fold(concord.wire.Millis { v: 1000000i64 }, new_roster(access.identity.id, owner), owner)
+        let member = fold_key(3u8)
+        let creator = fold_key(4u8).public_key()
+        let attr = nostr.Tag { items: ["invite".clone(), creator.hex(), "lobby".clone()] }
+        g.apply(gb_rumor(member, KindJoinLeave, "join", 100i64, 0i64, [attr]))?
+        assert g.invite_attributions().len() == 1u64
+        g.apply(gb_rumor(member, KindJoinLeave, "leave", 200i64, 0i64, []))?
+        assert g.invite_attributions().len() == 0u64
+        let ever = g.invite_attributions_ever()
+        assert ever.len() == 1u64
+        assert ever[0u64].member == member.public_key()
+        assert ever[0u64].creator == creator
+        assert ever[0u64].label == "lobby"
+    }
+}
+
+test "guestbook kick and ban and future" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let now = concord.wire.Millis { v: 1000000i64 }
+
+        let mod_role = fold_id(0xa1u8)
+        let (e1, _h1) = build_edition(fold_key(1u8), VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermKick))?
+        roster.apply(e1)?
+        let mod_key = fold_key(6u8)
+        let mod_pub = mod_key.public_key()
+        let (e2, _h2) = build_edition(fold_key(1u8), VskGrant, grant_locator(access.identity.id, mod_pub), 1u64, .None, .None, grant_json(mod_pub, [mod_role]))?
+        roster.apply(e2)?
+        // Blood value semantics: construct the fold after the roster
+        // setup (Go shares the roster pointer).
+        let g = new_guestbook_fold(now, roster.clone(), owner)
+
+        let target = fold_key(7u8)
+        let target_pub = target.public_key()
+        g.apply(gb_rumor(target, KindJoinLeave, "join", 100i64, 0i64, []))?
+
+        // An unauthorized kick (mod outranks nobody yet) is dropped.
+        let kick = gb_rumor(mod_key, KindKick, "", 200i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), hex32(target_pub.bytes)] },
+            nostr.Tag { items: ["vac".clone(), hex32(grant_locator(access.identity.id, mod_pub)), "1".clone(), hex32([0u8; 32])] },
+        ])
+        let rejected_kick: bool = try { g.apply(kick)?; false } catch { _ => true }
+        assert rejected_kick
+
+        // The owner kicks: authorized, target departs.
+        let owner_kick = gb_rumor(fold_key(1u8), KindKick, "", 300i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), hex32(target_pub.bytes)] },
+            nostr.Tag { items: ["vac".clone(), hex32(grant_locator(access.identity.id, mod_pub)), "1".clone(), hex32([0u8; 32])] },
+        ])
+        g.apply(owner_kick)?
+        match g.state(target_pub) {
+            .Some(st) => {
+                assert !st.present
+                assert st.kicked
+            }
+            .None => { assert false },
+        }
+
+        // A future-dated entry beyond one hour is dropped outright.
+        g.apply(gb_rumor(target, KindJoinLeave, "join", 1000i64 + 7200i64, 0i64, []))?
+        assert !present_of(g.clone(), target_pub)
+        // A future-dated entry within the skew window is honored.
+        g.apply(gb_rumor(target, KindJoinLeave, "join", 1000i64 + 1800i64, 0i64, []))?
+        assert present_of(g.clone(), target_pub)
+
+        // Banlist subtracts from the complete memberlist.
+        let banned = fold_key(8u8)
+        g.apply(gb_rumor(banned, KindJoinLeave, "join", 100i64, 0i64, []))?
+        g.set_bans(Banlist { members: [banned.public_key()] })
+        let ml = g.memberlist()
+        for pk in ml.clone() {
+            assert pk != banned.public_key()
+        }
+        assert ml.len() != 0u64
+    }
+}
+
+test "owner kick omits citation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let g = new_guestbook_fold(concord.wire.Millis { v: 1000000i64 }, roster, owner)
+
+        let target = fold_key(7u8)
+        let target_pub = target.public_key()
+        g.apply(gb_rumor(target, KindJoinLeave, "join", 100i64, 0i64, []))?
+
+        // The owner is supreme and omits the authority citation.
+        let owner_kick = gb_rumor(fold_key(1u8), KindKick, "", 200i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), hex32(target_pub.bytes)] },
+        ])
+        g.apply(owner_kick)?
+        match g.state(target_pub) {
+            .Some(st) => {
+                assert !st.present
+                assert st.kicked
+            }
+            .None => { assert false },
+        }
+
+        // A non-owner acting without a citation is refused.
+        let other = fold_key(6u8)
+        g.apply(gb_rumor(target, KindJoinLeave, "join", 300i64, 0i64, []))?
+        let uncited = gb_rumor(other, KindKick, "", 400i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), hex32(target_pub.bytes)] },
+        ])
+        let rejected_uncited: bool = try { g.apply(uncited)?; false } catch { _ => true }
+        assert rejected_uncited
+    }
+}
+
+test "guestbook snapshot seeding" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let refounder = fold_key(2u8)
+        let g = new_guestbook_fold(concord.wire.Millis { v: 1000000i64 }, roster, refounder.public_key())
+
+        let seeded = fold_key(9u8)
+        let members = "[\"${seeded.public_key().hex()}\"]"
+        let snap = gb_rumor(refounder, KindGuestbookSnapshot, members, 500i64, 0i64, [
+            nostr.Tag { items: ["snap".clone(), hex32(fold_id(1u8)), "1".clone(), "1".clone()] },
+        ])
+        g.apply(snap)?
+        match g.state(seeded.public_key()) {
+            .Some(st) => {
+                assert st.present
+                assert st.snapshot
+            }
+            .None => { assert false },
+        }
+        // A snapshot from a non-refounder is ignored.
+        let other = fold_key(8u8)
+        let imposter_members = "[\"${other.public_key().hex()}\"]"
+        let imposter = gb_rumor(other, KindGuestbookSnapshot, imposter_members, 500i64, 0i64, [])
+        g.apply(imposter)?
+        assert !present_of(g.clone(), other.public_key())
+        // A self-signed entry newer than the seed supersedes it.
+        g.apply(gb_rumor(seeded, KindJoinLeave, "leave", 600i64, 0i64, []))?
+        assert !present_of(g.clone(), seeded.public_key())
+    }
+}
+
+test "kick citation via bound fold" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8).public_key()
+        let access = new_access(owner)?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 1000000i64 })?
+
+        // Owner mints a mod role with KICK and grants it to a mod,
+        // through State (which syncs the grant chain into the
+        // guestbook and refreshes its roster view).
+        let mod_role = fold_id(0xa1u8)
+        let (e1, _h1) = build_edition(fold_key(1u8), VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermKick))?
+        st.apply_edition(e1.rumor.clone())?
+        let mod_key = fold_key(6u8)
+        let mod_pub = mod_key.public_key()
+        let grant_eid = grant_locator(access.identity.id, mod_pub)
+        let (e2, h2) = build_edition(fold_key(1u8), VskGrant, grant_eid, 1u64, .None, .None, grant_json(mod_pub, [mod_role]))?
+        st.apply_edition(e2.rumor.clone())?
+
+        let target = fold_key(7u8)
+        let target_pub = target.public_key()
+        let guest = st.guest.clone()
+        guest.apply(gb_rumor(target, KindJoinLeave, "join", 100i64, 0i64, []))?
+        st.guest = guest
+
+        // The mod's kick cites the synced grant chain.
+        let kick = gb_rumor(mod_key, KindKick, "", 300i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), hex32(target_pub.bytes)] },
+            nostr.Tag { items: ["vac".clone(), hex32(grant_eid), "1".clone(), hex32(h2)] },
+        ])
+        let guest = st.guest.clone()
+        guest.apply(kick)?
+        st.guest = guest
+        match st.guest.state(target_pub) {
+            .Some(s) => {
+                assert !s.present
+                assert s.kicked
+            }
+            .None => { assert false },
+        }
+
+        // After the grant is stripped (empty role_ids), the same
+        // citation no longer authorizes: resolve against the
+        // CURRENT roster.
+        let (e3, _h3) = build_edition(fold_key(1u8), VskGrant, grant_eid, 2u64, .Some(h2), .None, grant_json(mod_pub, []))?
+        st.apply_edition(e3.rumor.clone())?
+        let guest = st.guest.clone()
+        guest.apply(gb_rumor(target, KindJoinLeave, "join", 400i64, 0i64, []))?
+        st.guest = guest
+        let kick2 = gb_rumor(fold_key(6u8), KindKick, "", 500i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), hex32(target_pub.bytes)] },
+            nostr.Tag { items: ["vac".clone(), hex32(grant_eid), "1".clone(), hex32(h2)] },
+        ])
+        let guest = st.guest.clone()
+        let rejected_kick2: bool = try { guest.apply(kick2)?; false } catch { _ => true }
+        st.guest = guest
+        assert rejected_kick2
+    }
+}
