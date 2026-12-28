@@ -367,11 +367,19 @@ under option (B).
       output formats; offline create/channel-create fold locally,
       send still needs a relay). Remaining Go commands ride later
       slices.
-- [ ] Cross-implementation checks: communities/events created by the Go
-      CLI fold identically here and vice versa (use the Go repo's live
-      fixture communities via env-provided keys; never commit keys).
+- [x] Cross-implementation checks: communities/events created by the Go
+      CLI fold identically here and vice versa (verified 2026-12-28
+      against a local `nak serve` relay with env-only keys, never
+      committed: Blood genesis+send folds in the Go CLI and Go
+      genesis+send ingests into Blood via listen/paged sync; the
+      shared SQLite store also opens cross-implementation, which is
+      how each side's CLI reached the other's sessions).
 - [ ] Disappearing-message, compaction/refounding, and rekeying edge
-      cases from Go tests all green.
+      cases from Go tests all green. Representative cross-impl legs
+      verified live: Go refound → Blood catch-up adoption → history
+      spans both epochs (chatPast); Go metadata timer → Blood send
+      applies expiration → history expiry filtering. Full Go
+      test-suite parity remains tracked at the unit level.
 - [ ] Release/tie-in note: GUI (`../nosuta`) pins concord via blooder;
       publish tags here first, then bump there (same flow as Go).
 

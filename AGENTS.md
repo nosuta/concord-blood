@@ -146,6 +146,6 @@ activation, pins, DM core, direct invites, invite links and
 media upload, paged sync/run pump, leave tombstones, key backfills
 and held-post rejudgement, retained chatPast scopes,
 expired/trim maintenance, client rekey, CLI verification shell
-subset); Run loop driver remains.
+subset + cross-impl checks); Run loop driver remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).

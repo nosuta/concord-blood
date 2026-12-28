@@ -101,6 +101,12 @@ test "sync folds stored wraps without fetching" {
                 _ => false
             }
             assert cursor_still_zero
+            // The fold cached the opened rumor, so history
+            // reads the seeded wrap without re-opening it.
+            let hist_ok: bool = try { s.history(cid, 0u64, now)?.len() == 1u64 } catch {
+                _ => false,
+            }
+            assert hist_ok
             pool.close("test")
         }
     }

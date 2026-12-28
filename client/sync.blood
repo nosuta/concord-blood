@@ -93,7 +93,7 @@ priv fn sync_page_next(count: u64, page_min: i64, since: i64, until: i64, last_u
 priv fn fold_scope_wraps(mut s: Session, scope: PlaneScope, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
     let store_scope = concord.store.Scope { community: s.community_id, address: scope.address }
-    let nested: Vec<Vec<concord.store.OpenedEvent>> = try { concord.store.Store.query_scopes([concord.store.ScopeQuery { scope: store_scope, query: concord.store.Query.new() }])? } catch {
+    let nested: Vec<Vec<concord.store.OpenedEvent>> = try { concord.store.Store.query_scopes([concord.store.ScopeQuery { scope: store_scope.clone(), query: concord.store.Query.new() }])? } catch {
         _ => []
     }
     let rows: Vec<concord.store.OpenedEvent> = if nested.len() == 0u64 {
@@ -110,6 +110,15 @@ priv fn fold_scope_wraps(mut s: Session, scope: PlaneScope, now: concord.wire.Mi
         }
         match opened_opt {
             .Some(opened) => {
+                // Cache the freshly opened chat rumor next to
+                // its wrap (Go: foldStored's PutRumors), so
+                // history reads skip the re-open. Best-effort:
+                // the next fold retries the open.
+                if scope.plane == concord.community.PlaneChat && !row.has_rumor {
+                    let _cached: bool = try { concord.store.Store.put_rumors([concord.store.Rumor { scope: store_scope.clone(), id: opened.wrap.id, event: opened.rumor.clone() }])?; true } catch {
+                        _ => false,
+                    }
+                }
                 let folded: Vec<ClientEvent> = try { s.apply_opened(scope.plane, scope.channel_id, opened.clone(), now)? } catch {
                     _ => [error_event(s.community_id, "sync-fold".clone(), "fold stored wrap failed".clone())]
                 }

@@ -68,12 +68,31 @@ pub fn Session.send_chat_rumor(mut s: Session, mut pool: nostr.transport.Pool, r
     }
     let (set, rumor) = s.build_chat_rumor(channel_id, kind, content.clone(), at, expires_at, extra_tags.clone())?
     let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
-    let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer, nostr.Tags { items: wrap_tags })?
+    let wrap = concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer, nostr.Tags { items: wrap_tags })?
     let accepted = publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone())
     if !accepted {
         fail .PublishFailed
     }
-    let emitted = s.apply_chat(channel_id, rumor.clone(), wrap.pubkey, at)
+    // Persist like Go's ApplyOpened does for a sent wrap, so
+    // the local store (and offline history) holds our own post
+    // without waiting for a relay re-sync.
+    let emitted: Vec<ClientEvent> = []
+    let dummy_scope = PlaneScope {
+        plane: concord.community.PlaneChat,
+        channel_id: channel_id,
+        has_channel: true,
+        address: wrap.pubkey,
+        keys: set.clone(),
+        alt_keys: [],
+    }
+    let opened = concord.stream.Opened { wrap: wrap.clone(), seal: wrap.clone(), rumor: rumor.clone() }
+    if !persist_opened(s.clone(), dummy_scope, opened) {
+        emitted.push(error_event(s.community_id, "store".clone(), "persist sent wrap failed".clone()))
+    }
+    let folded = s.apply_chat(channel_id, rumor.clone(), wrap.pubkey, at)
+    for ev in folded.clone() {
+        emitted.push(ev.clone())
+    }
     (wrap, rumor, emitted)
 }
 
