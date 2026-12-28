@@ -332,6 +332,11 @@ are this repo's gate (see AGENTS.md).
       seeding into chatPast, rail-order seeding and MoveCommunity;
       leave publishes the personal tombstone list; CLI communities
       syncs best-effort when relays are configured).
+      Invite lifecycle completion landed too (`client/fetch.blood`,
+      `client/discoverpublish.blood`: bundle resolution with
+      revoked outcomes, Discover publish/unlist/list with resolve,
+      RefreshInvite, PruneExpiredInvites, revoke channel rotation
+      with sibling-link re-seal, invite join counts in CLI list).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so

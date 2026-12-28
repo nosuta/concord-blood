@@ -28,9 +28,42 @@ pub fn Invite.url(i: Invite) -> str {
     u
 }
 
+/// One private channel whose key rotated during a revocation
+/// (Go: RevokeResult.Rotated entry).
+pub struct RotatedChannel {
+    pub channel: [u8; 32],
+    pub epoch: u64,
+}
+
+/// One vended channel that could not be rotated (Go:
+/// RevokeResult.Skipped entry).
+pub struct SkippedChannel {
+    pub channel: [u8; 32],
+    pub reason: str,
+}
+
+/// One live link that could not be re-sealed after a rotation
+/// (Go: RevokeResult.RefreshFailed entry).
+pub struct FailedRefresh {
+    pub signer: nostr.PubKey,
+    pub reason: str,
+}
+
 /// What a revocation did beyond tombstoning (Go:
-/// RevokeResult, minus rotation/refresh reporting).
+/// RevokeResult).
 pub struct RevokeResult {
+    pub rotated: Vec<RotatedChannel>,
+    pub skipped: Vec<SkippedChannel>,
+    pub refreshed: Vec<nostr.PubKey>,
+    pub refresh_failed: Vec<FailedRefresh>,
+    pub discover_unlisted: u64,
+}
+
+/// What an expired-link prune retired (Go:
+/// PruneExpiredResult; registry failures ride as signers).
+pub struct PruneExpiredResult {
+    pub pruned: Vec<nostr.PubKey>,
+    pub registry_failed: Vec<nostr.PubKey>,
     pub discover_unlisted: u64,
 }
 
@@ -231,12 +264,35 @@ pub fn Session.create_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
 }
 
 /// Publishes the link tombstone, drops the signer from the
-/// Registry, and retires the local entry (Go: RevokeInvite
-/// without channel rotation).
-pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, link_signer: nostr.SecretKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (RevokeResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+/// Registry, and retires the local entry (Go: RevokeInvite).
+/// With rotate_channels, the private channels the link vended
+/// rotate keys afterwards (best effort, reported per channel)
+/// and the account's other live links vending them re-seal.
+pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, link_signer: nostr.SecretKey, rotate_channels: bool, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (RevokeResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let signer = signer_copy_of(author_key)
     let event = concord.invite.revocation_event(link_signer, ts)?
+    // Capture the vended selection before retire drops the
+    // entry; losing it only costs the optional rotation.
+    let vended: Vec<[u8; 32]> = if rotate_channels {
+        let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
+            _ => .None,
+        }
+        let vended_out: Vec<[u8; 32]> = []
+        match list_opt {
+            .Some(list) => {
+                for e in list.entries.clone() {
+                    if e.signer_sk.public_key() == link_signer.public_key() && e.community_id == s.community_id {
+                        vended_out = e.channels()
+                    }
+                }
+            }
+            .None => {}
+        }
+        vended_out
+    } else {
+        []
+    }
     let accepted = publish_to_relays(mut pool, s.relays.clone(), event, timeout_ms, config.clone())
     if !accepted {
         fail .PublishFailed
@@ -252,7 +308,363 @@ pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
     // this link so the directory stops showing it (best
     // effort; the count rides RevokeResult).
     let unlisted = remove_discover_listings_for_links(mut pool, s.relays.clone(), config.clone(), s.account, author_key.clone(), [link_signer.public_key()], at, timeout_ms)
-    (RevokeResult { discover_unlisted: unlisted }, emitted)
+    let rotated: Vec<RotatedChannel> = []
+    let skipped: Vec<SkippedChannel> = []
+    let refreshed: Vec<nostr.PubKey> = []
+    let refresh_failed: Vec<FailedRefresh> = []
+    for channel_id in vended.clone() {
+        let epoch_opt: Option<u64> = try { let (epoch, _evs) = s.rotate_channel_key(mut pool, s.relays.clone(), config.clone(), channel_id, at, author_key.clone(), timeout_ms)?; .Some(epoch) } catch {
+            _ => .None,
+        }
+        match epoch_opt {
+            .Some(epoch) => rotated.push(RotatedChannel { channel: channel_id, epoch: epoch }),
+            .None => skipped.push(SkippedChannel { channel: channel_id, reason: "rotate failed".clone() }),
+        }
+    }
+    if rotated.len() != 0u64 {
+        let (done, failed) = s.refresh_links_after_rotate(mut c, mut pool, config.clone(), rotated.clone(), at, author_key.clone(), timeout_ms)
+        for signer_pub in done.clone() {
+            refreshed.push(signer_pub.clone())
+        }
+        for f in failed.clone() {
+            refresh_failed.push(f.clone())
+        }
+    }
+    (RevokeResult {
+        rotated: rotated,
+        skipped: skipped,
+        refreshed: refreshed,
+        refresh_failed: refresh_failed,
+        discover_unlisted: unlisted,
+    }, emitted)
+}
+
+/// Re-seals this account's other live links that vend a
+/// rotated channel (Go: refreshLinksAfterRotate). Failures
+/// are reported, never fatal.
+priv fn Session.refresh_links_after_rotate(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, rotated: Vec<RotatedChannel>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (Vec<nostr.PubKey>, Vec<FailedRefresh>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let refreshed: Vec<nostr.PubKey> = []
+    let failed: Vec<FailedRefresh> = []
+    let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
+        _ => .None,
+    }
+    let list = match list_opt {
+        .Some(l) => l,
+        .None => return (refreshed, failed),
+    }
+    let now_ms = if at.v != 0i64 {
+        at.v
+    } else {
+        nostr.Timestamp.now().secs * 1000i64
+    }
+    for entry in list.live(now_ms) {
+        if entry.community_id != s.community_id {
+            continue
+        }
+        let vends = false
+        for id in entry.channels() {
+            for rot in rotated.clone() {
+                if rot.channel == id {
+                    vends = true
+                }
+            }
+        }
+        if !vends {
+            continue
+        }
+        let signer_pub = entry.signer_sk.public_key()
+        let done: bool = try { s.refresh_invite(mut c, mut pool, s.relays.clone(), config.clone(), signer_pub, at, author_key.clone(), timeout_ms)?; true } catch {
+            _ => false,
+        }
+        if done {
+            refreshed.push(signer_pub)
+        } else {
+            failed.push(FailedRefresh { signer: signer_pub, reason: "refresh failed".clone() })
+        }
+    }
+    (refreshed, failed)
+}
+
+/// Re-seals a minted link's bundle at its existing coordinate
+/// with the session's current access and epoch (Go:
+/// RefreshInvite, CORD-05 §2). The token and link signer are
+/// unchanged, so the shared URL keeps working across a
+/// rotation; only the encrypted bundle is replaced.
+pub fn Session.refresh_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, signer: nostr.PubKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (Invite, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let ts = manage_timestamp(at)?
+    let list = c.load_invite_list(s.account)?
+    let entry_opt: Option<concord.invite.InviteEntry> = .None
+    for e in list.entries.clone() {
+        if e.signer_sk.public_key() == signer {
+            entry_opt = .Some(e.clone())
+        }
+    }
+    let entry = match entry_opt {
+        .Some(e) => e,
+        .None => fail Error.InviteNotInList,
+    }
+    let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(entry.url.clone())?) } catch {
+        _ => .None,
+    }
+    let (_locator, fragment) = match parsed {
+        .Some(p) => p,
+        .None => fail Error.InviteNotInList,
+    }
+    let opts = InviteOptions {
+        label: entry.label.clone(),
+        expires_at: entry.expires_at,
+        channels: entry.channels(),
+        relay_hints: [],
+    }
+    let bundle = s.invite_bundle(opts.clone())?
+    let token_bytes: [u8] = entry.token
+    let event = concord.invite.bundle_event(bundle.clone(), entry.signer_sk.clone(), token_bytes, ts)?
+    if !publish_to_relays(mut pool, relays.clone(), event.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    let emitted: Vec<ClientEvent> = []
+    // Record the new epoch on the entry (bookkeeping only: a
+    // store failure must not report the refresh as failed).
+    let updated = entry.clone()
+    updated.epoch = bundle.root_epoch
+    let list2_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
+        _ => .None,
+    }
+    match list2_opt {
+        .Some(list2) => {
+            let i = 0u64
+            while i < list2.entries.len() {
+                if list2.entries[i].token == updated.token {
+                    list2.entries[i] = updated.clone()
+                }
+                i += 1u64
+            }
+            let signer2 = signer_copy_of(author_key.clone())
+            let saved: bool = try { c.save_invite_list(mut pool, config.clone(), s.account, list2.clone(), signer2, at, timeout_ms)?; true } catch {
+                _ => false,
+            }
+            if !saved {
+                emitted.push(error_event(s.community_id, "invite-list".clone(), "refresh entry save failed".clone()))
+            }
+        }
+        .None => {}
+    }
+    (Invite {
+        bundle: bundle.clone(),
+        link_signer: entry.signer_sk.clone(),
+        token: entry.token,
+        locator: concord.invite.locator(signer, s.relays.clone()),
+        fragment: fragment.clone(),
+        event: event.clone(),
+    }, emitted)
+}
+
+/// Republishes this account's Invite-link Registry without
+/// the given signers in one edition (Go: removeRegistryLinks).
+/// Returns false when the account is not staff or the publish
+/// fails; absent signers are ignored.
+priv fn Session.remove_registry_links(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, signers: Vec<nostr.PubKey>, ts: nostr.Timestamp, author_key: nostr.SecretKey, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    if signers.len() == 0u64 {
+        return true
+    }
+    let vac = control_vac(s.clone())
+    if s.account != s.access.identity.owner {
+        match vac.clone() {
+            .Some(_) => {}
+            .None => return false,
+        }
+    }
+    let eid = concord.community.invite_registry_locator(s.community_id, s.account)
+    let current_links: Vec<nostr.PubKey> = []
+    for entry in s.state.registry.clone() {
+        if entry.eid == eid {
+            for l in entry.registry.link_signers.clone() {
+                current_links.push(l.clone())
+            }
+        }
+    }
+    let links: Vec<nostr.PubKey> = []
+    let changed = false
+    for existing in current_links.clone() {
+        let drop = false
+        for gone in signers.clone() {
+            if gone == existing {
+                drop = true
+            }
+        }
+        if drop {
+            changed = true
+        } else {
+            links.push(existing.clone())
+        }
+    }
+    if !changed {
+        return true
+    }
+    let (version, prev): (u64, Option<[u8; 32]>) = match s.state.fold.head(eid) {
+        .Some((e, h)) => (e.version + 1u64, .Some(h)),
+        .None => (1u64, .None),
+    }
+    let published: bool = try {
+        let rumor = concord.community.registry_rumor(s.community_id, s.account, version, prev.clone(), links.clone(), vac.clone(), ts)?
+        let (_wrap, _evs) = s.publish_control(mut pool, relays.clone(), config.clone(), rumor, author_key.clone(), timeout_ms, false)?
+        true
+    } catch {
+        _ => false,
+    }
+    published
+}
+
+/// Retires this community's expired links (Go:
+/// PruneExpiredInvites, CORD-05 §4): tombstones each token in
+/// the Invite List, drops the entries, and removes their
+/// signers from the Registry in one edition so the Community
+/// stops reading as Public. Manual housekeeping; nothing
+/// calls it automatically.
+pub fn Session.prune_expired_invites(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (PruneExpiredResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let now_ms = if at.v != 0i64 {
+        at.v
+    } else {
+        nostr.Timestamp.now().secs * 1000i64
+    }
+    let ts = manage_timestamp(concord.wire.Millis { v: now_ms })?
+    let emitted: Vec<ClientEvent> = []
+    let list = c.load_invite_list(s.account)?
+    let pruned: Vec<nostr.PubKey> = []
+    let expired_present = false
+    for entry in list.entries.clone() {
+        if entry.community_id != s.community_id || entry.expires_at == 0i64 || now_ms < entry.expires_at {
+            continue
+        }
+        match list.find(entry.token) {
+            .Some(_) => expired_present = true,
+            .None => {}
+        }
+    }
+    if !expired_present {
+        return (PruneExpiredResult { pruned: pruned, registry_failed: [], discover_unlisted: 0u64 }, emitted)
+    }
+    for entry in list.entries.clone() {
+        if entry.community_id == s.community_id && entry.expires_at != 0i64 && now_ms >= entry.expires_at {
+            match list.find(entry.token) {
+                .Some(_) => list.revoke(entry.token, entry.community_id),
+                .None => {}
+            }
+        }
+    }
+    let kept: Vec<concord.invite.InviteEntry> = []
+    for entry in list.entries.clone() {
+        let is_expired = entry.community_id == s.community_id && entry.expires_at != 0i64 && now_ms >= entry.expires_at
+        if is_expired {
+            pruned.push(entry.signer_sk.public_key())
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    list.entries = kept
+    let signer = signer_copy_of(author_key.clone())
+    c.save_invite_list(mut pool, config.clone(), s.account, list.clone(), signer, at, timeout_ms)?
+    let registry_failed: Vec<nostr.PubKey> = []
+    if !s.remove_registry_links(mut pool, relays.clone(), config.clone(), pruned.clone(), ts, author_key.clone(), timeout_ms) {
+        for signer_pub in pruned.clone() {
+            registry_failed.push(signer_pub.clone())
+        }
+    }
+    let unlisted = remove_discover_listings_for_links(mut pool, relays.clone(), config.clone(), s.account, author_key.clone(), pruned.clone(), concord.wire.Millis { v: now_ms }, timeout_ms)
+    (PruneExpiredResult { pruned: pruned, registry_failed: registry_failed, discover_unlisted: unlisted }, emitted)
+}
+
+/// The number of members whose Join echoed one invite
+/// attribution (Go: InviteJoinCounts, CORD-05 §1). Sorted by
+/// total descending, then members, label, creator.
+pub fn Session.invite_join_counts(s: Session) -> Vec<InviteJoinCount> {
+    let out: Vec<InviteJoinCount> = []
+    let creators: Vec<nostr.PubKey> = []
+    let labels: Vec<str> = []
+    let totals: Vec<u64> = []
+    let members: Vec<u64> = []
+    for attr in s.state.guest.invite_attributions_ever() {
+        let idx: Option<u64> = .None
+        let i = 0u64
+        while i < creators.len() {
+            if creators[i] == attr.creator && labels[i] == attr.label {
+                idx = .Some(i)
+            }
+            i += 1u64
+        }
+        match idx {
+            .Some(k) => totals[k] += 1u64,
+            .None => {
+                creators.push(attr.creator)
+                labels.push(attr.label.clone())
+                totals.push(1u64)
+                members.push(0u64)
+            }
+        }
+    }
+    for attr in s.state.guest.invite_attributions() {
+        let idx: Option<u64> = .None
+        let i = 0u64
+        while i < creators.len() {
+            if creators[i] == attr.creator && labels[i] == attr.label {
+                idx = .Some(i)
+            }
+            i += 1u64
+        }
+        match idx {
+            .Some(k) => members[k] += 1u64,
+            .None => {
+                creators.push(attr.creator)
+                labels.push(attr.label.clone())
+                totals.push(0u64)
+                members.push(1u64)
+            }
+        }
+    }
+    let i = 0u64
+    while i < creators.len() {
+        out.push(InviteJoinCount {
+            creator: creators[i],
+            label: labels[i].clone(),
+            members: members[i],
+            total: totals[i],
+        })
+        i += 1u64
+    }
+    // Stable insertion sort: total desc, members desc, label, creator hex.
+    let i = 1u64
+    while i < out.len() {
+        let key_row = out[i].clone()
+        let j = i
+        while j > 0u64 && invite_count_before(key_row.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key_row
+        i += 1u64
+    }
+    out
+}
+
+priv fn invite_count_before(a: InviteJoinCount, b: InviteJoinCount) -> bool {
+    if a.total != b.total {
+        return a.total > b.total
+    }
+    if a.members != b.members {
+        return a.members > b.members
+    }
+    if a.label != b.label {
+        return a.label < b.label
+    }
+    a.creator.hex() < b.creator.hex()
+}
+
+/// One invite attribution tally (Go: InviteJoinCount).
+pub struct InviteJoinCount {
+    pub creator: nostr.PubKey,
+    pub label: str,
+    pub members: u64,
+    pub total: u64,
 }
 
 /// Removes a link signer from the Registry without a

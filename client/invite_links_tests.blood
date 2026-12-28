@@ -23,6 +23,20 @@ priv fn il_entry(token_first: u8, signer_first: u8, cid: [u8; 32], label: str) -
     }
 }
 
+priv fn il_guest_entry(pk: nostr.PubKey, present: bool, creator: nostr.PubKey, label: str) -> concord.community.GuestbookEntry {
+    concord.community.GuestbookEntry {
+        pubkey: pk,
+        present: present,
+        time: concord.wire.Millis { v: 1000i64 },
+        kicked: false,
+        snapshot: false,
+        snapshot_by: nostr.ZeroPK,
+        invite_creator: creator,
+        invite_label: label.clone(),
+        rumor_id: nostr.ID.zero(),
+    }
+}
+
 priv fn il_config() -> http.WsDialConfig {
     http.WsDialConfig {
         allow_insecure: true,
@@ -129,5 +143,108 @@ test "create invite rolls back entry when publish fails" {
             assert rolled_back
             pool.close("test")
         }
+    }
+}
+
+test "refresh invite refuses unknown signer" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = il_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let c2 = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            let refused: bool = try { s.refresh_invite(mut c2, mut pool, [], il_config(), il_key(9u8).public_key(), concord.wire.Millis { v: 1000000i64 }, owner.clone(), 100u64)?; false } catch {
+                _ => true,
+            }
+            pool.close("test")
+            assert refused
+        }
+    }
+}
+
+test "prune expired invites tombstones locally and reports registry failure offline" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = il_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let comm = access.identity.id
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let c2 = new_client(default_config())?
+            let signer = signer_copy_of(owner.clone())
+            let pool = nostr.transport.Pool.new()
+            let now = concord.wire.Millis { v: 2000i64 }
+            let entry = il_entry(3u8, 5u8, comm, "old".clone())
+            entry.expires_at = 1500i64
+            let live_entry = il_entry(4u8, 6u8, comm, "fresh".clone())
+            let list = concord.invite.InviteList {
+                entries: [entry.clone(), live_entry.clone()],
+                tombstones: [],
+                extra: Map.new(),
+            }
+            let saved: bool = try { c2.save_invite_list(mut pool, il_config(), owner_pub, list.clone(), signer.clone(), now, 100u64)?; true } catch {
+                _ => false,
+            }
+            assert saved
+            // Folded registry listing the expired signer, so the
+            // prune's registry edition has something to remove
+            // (and fails offline without relays).
+            s.state.registry = [concord.community.RegistryEntry {
+                eid: concord.community.invite_registry_locator(comm, owner_pub),
+                registry: concord.community.InviteRegistry { link_signers: [il_key(5u8).public_key()] },
+            }]
+            let outcome: Option<(PruneExpiredResult, Vec<ClientEvent>)> = try { .Some(s.prune_expired_invites(mut c2, mut pool, [], il_config(), now, owner.clone(), 100u64)?) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            match outcome {
+                .Some((result, _evs)) => {
+                    assert result.pruned.len() == 1u64
+                    assert result.pruned[0u64] == il_key(5u8).public_key()
+                    // No relays: the Registry edition cannot land.
+                    assert result.registry_failed.len() == 1u64
+                    assert result.discover_unlisted == 0u64
+                }
+                .None => { assert false },
+            }
+            // The expired entry is gone and tombstoned; the live one stays.
+            let after = c2.load_invite_list(owner_pub)?
+            assert after.entries.len() == 1u64
+            assert after.entries[0u64].token == live_entry.token
+            match after.find(entry.token) {
+                .Some(_) => { assert false },
+                .None => {},
+            }
+        }
+    }
+}
+
+test "invite join counts tally present and ever attributions" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = il_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let creator_x = il_key(7u8).public_key()
+        let creator_y = il_key(8u8).public_key()
+        let guest = s.state.guest.clone()
+        guest.states = [
+            il_guest_entry(il_key(11u8).public_key(), true, creator_x, "l1".clone()),
+            il_guest_entry(il_key(12u8).public_key(), true, creator_x, "l1".clone()),
+            il_guest_entry(il_key(13u8).public_key(), false, creator_x, "l1".clone()),
+            il_guest_entry(il_key(14u8).public_key(), true, creator_y, "l2".clone()),
+        ]
+        s.state.guest = guest
+        let counts = s.invite_join_counts()
+        assert counts.len() == 2u64
+        assert counts[0u64].creator == creator_x
+        assert counts[0u64].label == "l1"
+        assert counts[0u64].total == 3u64
+        assert counts[0u64].members == 2u64
+        assert counts[1u64].creator == creator_y
+        assert counts[1u64].total == 1u64
+        assert counts[1u64].members == 1u64
     }
 }

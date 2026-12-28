@@ -14,8 +14,7 @@
 // with Go's global flags (--store/--secret/--relay/--offline,
 // env fallbacks CONCORD_SECRET/CONCORD_RELAYS, default store
 // ~/.concord/store.db) and output formats. Still deferred:
-// call (voice broker), invite --refresh/--prune and join-counts,
-// revoke channel rotation (client cores ride later slices).
+// call (voice broker) and published-list recovery merges.
 //
 // Blood divergences: exit status is success vs failure (no 2);
 // send still requires a reachable relay (publish_to_relays has
@@ -440,7 +439,7 @@ priv fn cli_usage() -> () needs { std.sys.Stdio } {
     cli_err("  grant       --community <hex> --member <pubkey-hex> [--role <hex>]... [--control-wrap <hex>]".clone())
     cli_err("  ban         --community <hex> [--member <pubkey-hex>]...".clone())
     cli_err("  kick        --community <hex> --member <pubkey-hex>".clone())
-    cli_err("  invite      --community <hex> [--label <l>] [--expires <unix-ms>] [--channel <hex>]... | --list | --revoke <signer> | --forget <signer>".clone())
+    cli_err("  invite      --community <hex> [--label <l>] [--expires <unix-ms>] [--channel <hex>]... | --list | --revoke <signer> [--rotate=false] | --forget <signer> | --refresh <signer> | --prune".clone())
     cli_err("  join        --bundle-file <path> --token <hex> | --link <url> | --locator <naddr> --fragment <frag>".clone())
     cli_err("  discover    [--limit <n>] [--no-resolve] [--json] [--publish <link>] [--unlist <event-id>]".clone())
     cli_err("  help".clone())
@@ -1544,13 +1543,68 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
         .Some(s) => s,
         .None => return false,
     }
-    if cli_flag_present(g.rest.clone(), "--refresh".clone()) {
-        cli_err("error: invite: --refresh is not yet implemented in the Blood client".clone())
-        return false
-    }
-    if cli_flag_present(g.rest.clone(), "--prune".clone()) {
-        cli_err("error: invite: --prune is not yet implemented in the Blood client".clone())
-        return false
+    if cli_flag_present(g.rest.clone(), "--list".clone()) {
+        // handled below in the list branch
+    } else if cli_flag_present(g.rest.clone(), "--refresh".clone()) {
+        let refresh_hex: str = match cli_flag_value(g.rest.clone(), "--refresh".clone()) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let signer_pub = match cli_parse_pubkey(refresh_hex.clone()) {
+            .Some(pk) => pk,
+            .None => {
+                cli_err("error: invite: invalid --refresh signer ${refresh_hex}".clone())
+                return false
+            }
+        }
+        let made: Option<concord.client.Invite> = try { let (inv, _evs) = s.refresh_invite(mut c, mut pool, g.relays.clone(), cli_ws_config(), signer_pub, now, author_key.clone(), 20000u64)?; .Some(inv) } catch {
+            _ => .None,
+        }
+        match made {
+            .Some(inv) => {
+                cli_out_line("signer: ${signer_pub.hex()}".clone())
+                cli_out_line("link: ${inv.url()}".clone())
+                cli_out_line("epoch: ${inv.bundle.root_epoch}".clone())
+                return true
+            }
+            .None => {
+                cli_err("error: invite: refresh failed".clone())
+                return false
+            }
+        }
+    } else if cli_flag_present(g.rest.clone(), "--prune".clone()) {
+        let outcome: Option<concord.client.PruneExpiredResult> = try { let (result, _evs) = s.prune_expired_invites(mut c, mut pool, g.relays.clone(), cli_ws_config(), now, author_key.clone(), 20000u64)?; .Some(result) } catch {
+            _ => .None,
+        }
+        match outcome {
+            .Some(result) => {
+                if result.pruned.len() == 0u64 {
+                    cli_out_line("no expired links".clone())
+                    return true
+                }
+                for signer_pub in result.pruned.clone() {
+                    let failed = false
+                    for f in result.registry_failed.clone() {
+                        if f == signer_pub {
+                            failed = true
+                        }
+                    }
+                    if failed {
+                        cli_err("pruned locally, registry update failed: ${signer_pub.hex()}: registry publish failed".clone())
+                    } else {
+                        cli_out_line("pruned: ${signer_pub.hex()}".clone())
+                    }
+                }
+                if result.discover_unlisted != 0u64 {
+                    cli_out_line("unlisted: ${result.discover_unlisted}".clone())
+                }
+                return true
+            }
+            .None => {
+                cli_err("error: invite: prune failed".clone())
+                return false
+            }
+        }
     }
     let signer_hex: str = match cli_flag_value(g.rest.clone(), "--revoke".clone()) {
         .Some(v) => v,
@@ -1603,7 +1657,11 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
                 return false
             }
         }
-        let outcome: Option<concord.client.RevokeResult> = try { let (result, _evs) = s.revoke_invite(mut c, mut pool, cli_ws_config(), entry.signer_sk.clone(), now, author_key.clone(), 20000u64)?; .Some(result) } catch {
+        let rotate = match cli_flag_value(g.rest.clone(), "--rotate".clone()) {
+            .Some(v) => v != "false",
+            .None => true,
+        }
+        let outcome: Option<concord.client.RevokeResult> = try { let (result, _evs) = s.revoke_invite(mut c, mut pool, cli_ws_config(), entry.signer_sk.clone(), rotate, now, author_key.clone(), 20000u64)?; .Some(result) } catch {
             _ => .None,
         }
         match outcome {
@@ -1611,6 +1669,47 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
                 cli_out_line("revoked: ${signer_pub.hex()}".clone())
                 if result.discover_unlisted != 0u64 {
                     cli_out_line("unlisted: ${result.discover_unlisted}".clone())
+                }
+                // Rotated/skipped lines in channel-id order (Go).
+                let ids: Vec<[u8; 32]> = []
+                for r in result.rotated.clone() {
+                    ids.push(r.channel)
+                }
+                for sk in result.skipped.clone() {
+                    ids.push(sk.channel)
+                }
+                let i = 1u64
+                while i < ids.len() {
+                    let key_id = ids[i].clone()
+                    let j = i
+                    while j > 0u64 && cli_hex32(key_id) < cli_hex32(ids[j - 1u64]) {
+                        ids[j] = ids[j - 1u64].clone()
+                        j -= 1u64
+                    }
+                    ids[j] = key_id
+                    i += 1u64
+                }
+                for cid in ids.clone() {
+                    let printed = false
+                    for r in result.rotated.clone() {
+                        if r.channel == cid {
+                            cli_out_line("rotated: ${cli_hex32(cid)} epoch=${r.epoch}".clone())
+                            printed = true
+                        }
+                    }
+                    if !printed {
+                        for sk in result.skipped.clone() {
+                            if sk.channel == cid {
+                                cli_err("not rotated: ${cli_hex32(cid)}: ${sk.reason}".clone())
+                            }
+                        }
+                    }
+                }
+                for signer_pub2 in result.refreshed.clone() {
+                    cli_out_line("refreshed: ${signer_pub2.hex()}".clone())
+                }
+                for f in result.refresh_failed.clone() {
+                    cli_err("refresh failed: ${f.signer.hex()}: ${f.reason}".clone())
                 }
                 true
             }
@@ -1637,7 +1736,11 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
             if entry.community_id != s.community_id {
                 continue
             }
-            rows.push(entry.clone())
+            // A tombstoned entry is no longer live (Go: list.Find).
+            match list.find(entry.token) {
+                .Some(_) => rows.push(entry.clone()),
+                .None => {}
+            }
         }
         // Newest first (insertion sort over created_at desc).
         let i = 1u64
@@ -1664,9 +1767,30 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
             } else {
                 "-".clone()
             }
-            // Join counts ride the invitecounts client slice;
-            // this shell prints 0/0 until it lands.
-            cli_out_line("${entry.signer_sk.public_key().hex()} ${label} epoch=${entry.epoch} created=${entry.created_at} channels=${cli_format_channel_names(entry.channels(), s.clone())} joined=0/0 state=${state}".clone())
+            let (joined_members, joined_total): (u64, u64) = (0u64, 0u64)
+            for count in s.invite_join_counts() {
+                if count.creator == me && count.label == entry.label {
+                    joined_members = count.members
+                    joined_total = count.total
+                }
+            }
+            cli_out_line("${entry.signer_sk.public_key().hex()} ${label} epoch=${entry.epoch} created=${entry.created_at} channels=${cli_format_channel_names(entry.channels(), s.clone())} joined=${joined_members}/${joined_total} state=${state}".clone())
+        }
+        // Registry-only signers are orphans: their secrets are
+        // gone, so --forget is the only cleanup (Go: listInvites).
+        for link in s.state.fold.active_invite_links_by_creator(s.state.roster.clone()) {
+            if link.creator != me {
+                continue
+            }
+            let local = false
+            for entry in rows.clone() {
+                if entry.signer_sk.public_key() == link.signer {
+                    local = true
+                }
+            }
+            if !local {
+                cli_out_line("${link.signer.hex()} - epoch=- created=0 channels=- joined=0/0 state=orphan".clone())
+            }
         }
         true
     } else {
