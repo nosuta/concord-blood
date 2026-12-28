@@ -487,16 +487,17 @@ under option (B).
       preserving private items). Reference fetches landed
       (`client/fetch.blood` FetchNaddr/FetchNevent/PreviewInvite).
       Test-only gaps where
-      the implementation exists: anchor joins, blossom upload
-      errors, bunker/external signer accounts, grouped members,
-      mentions, message delete matrix, observe author, order
-      moves (7 Go vs 2 Blood), quote/thread-quote round trips,
-      subject truncation, sync chat tails, warmup sweeps,
+      the implementation exists: anchor joins, grouped members,
+      mentions, observe author, sync chat tails, warmup sweeps,
       writer scopes, live-group coalescing (Blood subscribes
       per-scope), liveSince, opened-cache fold, latest-message
       persisted watermark (Blood rescans the store instead),
       profile index bounds, channel-overwrite/kick/grant key
-      warnings, leave durability/readopt matrix.
+      warnings, leave durability/readopt matrix. Ported so far:
+      order moves (legacy positions, member gate, seed LWW,
+      live reorder + unfolded-skip), subject truncation +
+      titled/quote history round trips, foreign-vs-own delete
+      history filtering + live delete round trip.
 - [ ] Release/tie-in note: GUI (`../nosuta`) pins concord via blooder;
       publish tags here first, then bump there (same flow as Go).
 

@@ -125,3 +125,234 @@ test "move channel validates targets before publishing" {
         }
     }
 }
+
+priv fn ord_legacy_meta(id: [u8; 32], name: str, pos: i64) -> concord.community.ChannelMetadata {
+    let custom: Map<str, str> = Map.new()
+    custom.insert(concord.ordering.LegacyKey.clone(), "{\"position\":${pos}}".clone())
+    concord.community.ChannelMetadata {
+        channel_id: id,
+        name: name.clone(),
+        private: false,
+        deleted: false,
+        custom: custom,
+        extra: Map.new(),
+        sealed: "".clone(),
+        sealed_epoch: 0u64,
+        sealed_prev: .None,
+        creator: .None,
+        public_until: 0i64,
+    }
+}
+
+test "ordered channels respect legacy armada positions" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner_pub = ord_key(1u8).public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let a: [u8; 32] = [1u8; 32]
+        let b: [u8; 32] = [2u8; 32]
+        let c: [u8; 32] = [3u8; 32]
+        for id in [a.clone(), b.clone(), c.clone()] {
+            s.add_channel(concord.community.Channel { id: id, private: false, key: .None, epoch: 0u64 })?
+        }
+        s.state.channels = [
+            ord_legacy_meta(b, "b".clone(), 2i64),
+            ord_legacy_meta(a, "a".clone(), 0i64),
+            ord_legacy_meta(c, "c".clone(), 1i64),
+        ]
+        let ordered = s.ordered_channels()
+        assert ordered.len() == 3u64
+        assert ordered[0u64].id == a
+        assert ordered[1u64].id == c
+        assert ordered[2u64].id == b
+    }
+}
+
+test "member cannot move channel" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = ord_key(1u8)
+            let owner_pub = owner.public_key()
+            let member_pub = ord_key(2u8).public_key()
+            let owner_access = concord.community.new_access(owner_pub)?
+            let member_access = owner_access.member_view()
+            let s = new_session(member_pub, member_access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let a: [u8; 32] = [1u8; 32]
+            let b: [u8; 32] = [2u8; 32]
+            s.add_channel(concord.community.Channel { id: a, private: false, key: .None, epoch: 0u64 })?
+            s.add_channel(concord.community.Channel { id: b, private: false, key: .None, epoch: 0u64 })?
+            // Fold the owner's channel edition so the head is
+            // known; the move then reaches the staff gate
+            // (Go: member syncs before the authority check).
+            let def_a = concord.community.ChannelDefinition { name: "alpha".clone(), private: false, deleted: false, custom: Map.new(), extra: Map.new() }
+            let genesis = concord.community.channel_rumor(owner_pub, a, 1u64, .None, def_a.clone(), .None, nostr.Timestamp { secs: 1000i64 })?
+            let _emitted = s.apply_edition_buffered(genesis.clone(), true)?
+            let pool = nostr.transport.Pool.new()
+            let config = http.WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5000u64,
+                client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+            }
+            let refused: bool = try { s.move_channel(mut pool, [], config.clone(), a, [0u8; 32], b, concord.wire.Millis { v: 1000000i64 }, ord_key(2u8), 100u64)?; false } catch {
+                Error.NotStaff => true,
+                _ => false,
+            }
+            pool.close("test")
+            assert refused
+        }
+    }
+}
+
+priv fn ord_entry(community_id: [u8; 32], key: str, at: i64) -> concord.communitylist.Entry {
+    let custom: Map<str, str> = Map.new()
+    let with_key: Option<Map<str, str>> = try { .Some(concord.ordering.set(custom.clone(), key.clone())?) } catch {
+        _ => .None,
+    }
+    let custom = match with_key {
+        .Some(m) => m,
+        .None => custom.clone(),
+    }
+    let custom = concord.ordering.set_at(custom.clone(), at)
+    concord.communitylist.Entry {
+        community_id: community_id,
+        seed: .None,
+        current: concord.communitylist.Snapshot {
+            owner: community_id,
+            owner_salt: [0u8; 32],
+            community_root: [0u8; 32],
+            root_epoch: 0u64,
+            rev: 0u64,
+            control_pk: .None,
+            control_root: .None,
+            channels: [],
+            relays: [],
+            name: "".clone(),
+            community_id: .None,
+            custom: Map.new(),
+        },
+        added_at: 0i64,
+        custom: custom,
+    }
+}
+
+test "seed community order last writer wins" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_pub = ord_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            s.set_order("a1".clone(), 100i64)
+            // An older remote edit must not clobber the newer
+            // local one.
+            seed_order_from_entry(mut s, ord_entry(cid, "a0".clone(), 50i64))
+            assert s.order == "a1"
+            // An equal-timestamp remote edit does not replace
+            // the local one either.
+            seed_order_from_entry(mut s, ord_entry(cid, "a0".clone(), 100i64))
+            assert s.order == "a1"
+            // A newer remote edit wins.
+            seed_order_from_entry(mut s, ord_entry(cid, "a0".clone(), 150i64))
+            assert s.order == "a0"
+            assert s.order_at == 150i64
+            // A session with no order adopts the remote one.
+            let fresh = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            seed_order_from_entry(mut fresh, ord_entry(cid, "Zz".clone(), 10i64))
+            assert fresh.order == "Zz"
+        }
+    }
+}
+
+priv fn ord_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn ord_def(name: str) -> concord.community.ChannelDefinition {
+    concord.community.ChannelDefinition {
+        name: name.clone(),
+        private: false,
+        deleted: false,
+        custom: Map.new(),
+        extra: Map.new(),
+    }
+}
+
+// Live move (opt-in via BLOOD_LIVE_RELAY): moving to front
+// and back reorders, every channel ends up carrying a
+// fractional index, and a held-but-unfolded channel does not
+// fail the reorder (Go: TestMoveChannelReorders +
+// TestMoveChannelSkipsUnfoldedHeldChannel).
+test "live move channel reorders" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = ord_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [relay.clone()], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let pool = nostr.transport.Pool.new()
+            let created1: Option<concord.community.Channel> = try { let (ch, _e) = s.create_channel(mut pool, [relay.clone()], ord_config(), ord_def("one".clone()), concord.wire.Millis { v: 1700000000000i64 }, owner.clone(), 20000u64)?; .Some(ch) } catch {
+                _ => .None,
+            }
+            let created2: Option<concord.community.Channel> = try { let (ch, _e) = s.create_channel(mut pool, [relay.clone()], ord_config(), ord_def("two".clone()), concord.wire.Millis { v: 1700000001000i64 }, owner.clone(), 20000u64)?; .Some(ch) } catch {
+                _ => .None,
+            }
+            let created3: Option<concord.community.Channel> = try { let (ch, _e) = s.create_channel(mut pool, [relay.clone()], ord_config(), ord_def("three".clone()), concord.wire.Millis { v: 1700000002000i64 }, owner.clone(), 20000u64)?; .Some(ch) } catch {
+                _ => .None,
+            }
+            let (first_id, last_id): ([u8; 32], [u8; 32]) = match (created1.clone(), created3.clone()) {
+                (.Some(c1), .Some(c3)) => (c1.id, c3.id),
+                _ => ([0u8; 32], [0u8; 32]),
+            }
+            let creates_ok = created1.clone().is_some() && created2.clone().is_some() && created3.clone().is_some()
+            // A stale held channel with no folded metadata.
+            let _stale_added: bool = try { s.add_channel(concord.community.Channel { id: [0xAAu8; 32], private: false, key: .None, epoch: 0u64 })?; true } catch {
+                _ => false,
+            }
+            let moved_front: bool = try { s.move_channel(mut pool, [relay.clone()], ord_config(), last_id, [0u8; 32], first_id, concord.wire.Millis { v: 1700000100000i64 }, owner.clone(), 20000u64)?; true } catch {
+                _ => false,
+            }
+            let front_id: [u8; 32] = match s.ordered_channels().len() {
+                0u64 => [0u8; 32],
+                _ => s.ordered_channels()[0u64].id,
+            }
+            let before_back: [u8; 32] = match s.ordered_channels().len() {
+                0u64 => [0u8; 32],
+                n => s.ordered_channels()[n - 2u64].id,
+            }
+            let moved_back: bool = try { s.move_channel(mut pool, [relay.clone()], ord_config(), last_id, before_back, [0u8; 32], concord.wire.Millis { v: 1700000200000i64 }, owner.clone(), 20000u64)?; true } catch {
+                _ => false,
+            }
+            let ordered_final = s.ordered_channels()
+            let back_id: [u8; 32] = match ordered_final.len() {
+                0u64 => [0u8; 32],
+                n => ordered_final[n - 1u64].id,
+            }
+            let snapshot = s.channel_order_keys()
+            let moved_key: str = match order_key_of(snapshot.clone(), last_id) {
+                .Some(k) => k,
+                .None => "".clone(),
+            }
+            pool.close("test")
+            assert creates_ok
+            assert moved_front
+            assert front_id == last_id
+            assert moved_back
+            // The unfolded stale channel carries no rank key and
+            // sorts after every keyed channel, so the moved
+            // channel is last among the keyed ones.
+            assert back_id == [0xAAu8; 32]
+            assert ordered_final[ordered_final.len() - 2u64].id == last_id
+            assert concord.community.valid_rank_key(moved_key.clone())
+        }
+    }
+}

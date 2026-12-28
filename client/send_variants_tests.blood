@@ -172,3 +172,161 @@ test "delete message authorizes against the store scan" {
         }
     }
 }
+
+priv fn var_seed(s: Session, cid: [u8; 32], rumor: nostr.Event) -> () needs { nostr.Shim, concord.store.Store } fails { Error, concord.store.Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let scope = s.chat_scope(cid)?
+    concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: rumor.clone() }])?
+    concord.store.Store.put_rumors([concord.store.Rumor { scope: scope, id: rumor.id, event: rumor.clone() }])?
+}
+
+priv fn var_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let with_ms = tags.clone()
+    with_ms.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: with_ms }
+    e.id = e.get_id()
+    e
+}
+
+test "overlong subject truncates on read" {
+    provide { nostr.Shim } {
+        let long = "".clone()
+        let i = 0u64
+        while i < 100u64 {
+            long.push("あ".clone())
+            i += 1u64
+        }
+        let rumor = nostr.Event.new()
+        rumor.tags = nostr.Tags { items: [nostr.Tag { items: ["subject".clone(), long.clone()] }] }
+        let got = subject_of(rumor.clone())
+        assert got.len() <= MaxSubjectBytes
+        assert got.len() != 0u64
+        assert long.starts_with(got.clone())
+        let valid: bool = try { std.text.from_utf8(str_to_bytes(got.clone()))?; true } catch {
+            _ => false,
+        }
+        assert valid
+    }
+}
+
+test "titled post and quote round trip through history" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = var_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = var_session(access.clone(), owner_pub, cid)?
+            let now = concord.wire.Millis { v: 1500000i64 }
+            let alice = var_key(3u8)
+            let alice_pub = alice.public_key()
+            let quoted = var_rumor(alice.clone(), nostr.KindSimpleGroupChatMessage, "quoted".clone(), 1000i64, [])
+            // The quote tag the send path builds.
+            let qtag = quote_tag(QuoteRef { id: quoted.id, author: alice_pub })
+            assert qtag.items[0u64] == "q"
+            assert qtag.items[1u64] == quoted.id.hex()
+            assert qtag.items[3u64] == alice_pub.hex()
+            let titled = var_rumor(alice.clone(), nostr.KindSimpleGroupChatMessage, "body".clone(), 1001i64, [
+                nostr.Tag { items: ["subject".clone(), "Release notes".clone()] },
+                qtag.clone(),
+            ])
+            var_seed(s.clone(), cid, quoted.clone())?
+            var_seed(s.clone(), cid, titled.clone())?
+            let history = s.history(cid, 0u64, now)?
+            assert history.len() == 2u64
+            assert history[1u64].subject == "Release notes"
+            assert history[1u64].quote_id == quoted.id
+            assert history[1u64].quote_author == alice_pub
+            assert history[0u64].subject.len() == 0u64
+            assert history[0u64].quote_id == nostr.ID.zero()
+        }
+    }
+}
+
+test "foreign delete is ignored in history" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_pub = var_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = var_session(access.clone(), owner_pub, cid)?
+            let now = concord.wire.Millis { v: 1500000i64 }
+            let alice = var_key(3u8)
+            let bob = var_key(4u8)
+            let msg = var_rumor(alice.clone(), nostr.KindSimpleGroupChatMessage, "mine".clone(), 1000i64, [])
+            // Bob is neither the author nor a privileged
+            // moderator: his delete must not suppress Alice's
+            // message (Go: TestForeignMessageDeleteIgnored).
+            let foreign_delete = var_rumor(bob.clone(), KindDelete, "".clone(), 1001i64, [
+                nostr.Tag { items: ["e".clone(), msg.id.hex()] },
+                nostr.Tag { items: ["k".clone(), concord.wire.tag_number(nostr.KindSimpleGroupChatMessage.v.to_u64())] },
+            ])
+            var_seed(s.clone(), cid, msg.clone())?
+            var_seed(s.clone(), cid, foreign_delete.clone())?
+            let history = s.history(cid, 0u64, now)?
+            assert history.len() == 1u64
+            assert history[0u64].content == "mine"
+            // Alice's own delete does suppress it.
+            let own_delete = var_rumor(alice.clone(), KindDelete, "".clone(), 1002i64, [
+                nostr.Tag { items: ["e".clone(), msg.id.hex()] },
+                nostr.Tag { items: ["k".clone(), concord.wire.tag_number(nostr.KindSimpleGroupChatMessage.v.to_u64())] },
+            ])
+            var_seed(s.clone(), cid, own_delete.clone())?
+            let after = s.history(cid, 0u64, now)?
+            assert after.len() == 0u64
+        }
+    }
+}
+
+// Live delete round trip (opt-in via BLOOD_LIVE_RELAY):
+// send then delete, and the message leaves history.
+test "live delete message round trip" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = nostr.SecretKey.generate()?
+            let owner_copy = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [81u8; 32]
+            let s = var_session(access.clone(), owner_pub, cid)?
+            let signer = nostr.KeySigner.new(move owner_copy)
+            let pool = nostr.transport.Pool.new()
+            let t0 = concord.wire.Millis { v: 1700000000000i64 }
+            let sent: Option<nostr.Event> = try { let (_w, rumor, _e) = s.send_message_rumor(mut pool, [relay.clone()], var_config(), cid, "delete me".clone(), t0, signer.clone(), 20000u64)?; .Some(rumor) } catch {
+                _ => .None,
+            }
+            let before: Option<u64> = try { .Some(s.history(cid, 0u64, t0)?.len()) } catch {
+                _ => .None,
+            }
+            let rumor = match sent.clone() {
+                .Some(r) => r,
+                .None => {
+                    pool.close("test")
+                    assert false
+                    nostr.Event.new()
+                }
+            }
+            let deleted: bool = try { s.delete_message(mut pool, [relay.clone()], var_config(), cid, rumor.id, concord.wire.Millis { v: 1700000001000i64 }, signer.clone(), 20000u64, t0)?; true } catch {
+                _ => false,
+            }
+            let after: Option<u64> = try { .Some(s.history(cid, 0u64, concord.wire.Millis { v: 1700000001000i64 })?.len()) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            assert before == .Some(1u64)
+            assert deleted
+            assert after == .Some(0u64)
+        }
+    }
+}
