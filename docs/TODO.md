@@ -193,8 +193,11 @@ are this repo's gate (see AGENTS.md).
       Roles v2 landed too (`v2fold.blood`: rank-key authority,
       downward support, sealed Tenures, DAG fork settlement by
       extension/authority/rumor-id, v2 authorize, rolesView;
-      Roster.v2 and Fold.v2 are kept in sync by State).
-      Remaining: v2 writer-set resolution (`v2writer.go`),
+      Roster.v2 and Fold.v2 are kept in sync by State). The v2
+      writing helpers landed too (`v2writer.blood`: BetweenRank,
+      LegacyRankKeys, migration projections, marked rumor
+      builders).
+      Remaining:
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and

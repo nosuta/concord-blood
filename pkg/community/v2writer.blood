@@ -1,0 +1,240 @@
+// Roles v2 writing helpers. Ported from
+// ../concord-go/pkg/community/v2writer.go: rank-key allocation
+// (BetweenRank), the marked v2 rumor builders, and the legacy
+// migration projections.
+namespace concord.community
+
+/// CORD-04 §3's rank-key alphabet, in byte order. Keys are
+/// compared byte by byte, so this ordering is both the authority
+/// order and the insertion space (Go: rankAlphabet).
+pub const RankAlphabet: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+priv fn rank_alphabet_index(b: u8) -> i64 {
+    let alpha = bytes_of(RankAlphabet)
+    let i = 0u64
+    while i < alpha.len() {
+        if alpha[i] == b {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn rank_char_at(i: u64) -> str {
+    let alpha = bytes_of(RankAlphabet)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(alpha[i])
+    bytes_to_owned_str(out)
+}
+
+priv fn rank_str_bytes(s: str) -> Vec<u8> {
+    bytes_of(s)
+}
+
+/// A rank key strictly after a and strictly before b (empty
+/// bounds mean "below all" / "above all"). A key never ends in
+/// "0", so appending "0"*k + a non-zero character finds a key in
+/// any gap: the first non-zero byte after a shared prefix decides
+/// the comparison. The first carry uses "V", the legacy-migration
+/// rank key from CORD-04 §2 (Go: BetweenRank).
+pub fn between_rank(a: str, b: str) -> str fails { Error } {
+    if a.len() != 0u64 && b.len() != 0u64 && a.clone() >= b.clone() {
+        fail .RankSpace
+    }
+    if a.len() == 0u64 && b.len() == 0u64 {
+        return "V".clone()
+    }
+    let alpha_len = RankAlphabet.len()
+    if a.len() == 0u64 {
+        let mut_ch: u64 = 1u64
+        while mut_ch < alpha_len {
+            let cand = rank_char_at(mut_ch)
+            if cand.clone() < b.clone() {
+                return cand
+            }
+            mut_ch += 1u64
+        }
+    } else if b.len() == 0u64 {
+        // Above a: the migration convention is one alphabet digit
+        // up ("V", "W", "X", ...); appending "1" is the fallback
+        // when a already ends at the top of the alphabet.
+        let ab = rank_str_bytes(a.clone())
+        let last = ab[ab.len() - 1u64]
+        let idx = rank_alphabet_index(last)
+        if idx >= 0i64 && (idx + 1i64).to_u64() < alpha_len {
+            let cand = a[0u64..a.len() - 1u64].clone()
+            cand.push(rank_char_at((idx + 1i64).to_u64()))
+            if cand.clone() > a.clone() && valid_rank_key(cand.clone()) {
+                return cand
+            }
+        }
+        if a.len() < 32u64 {
+            let extended = a.clone()
+            extended.push("1")
+            return extended
+        }
+    } else {
+        let zeros = 0u64
+        while zeros + a.len() + 1u64 <= 32u64 {
+            let i: u64 = 1u64
+            while i < alpha_len {
+                let cand = a.clone()
+                let z = 0u64
+                while z < zeros {
+                    cand.push("0")
+                    z += 1u64
+                }
+                cand.push(rank_char_at(i))
+                if cand.clone() < b.clone() {
+                    return cand
+                }
+                i += 1u64
+            }
+            zeros += 1u64
+        }
+    }
+    // The lower bound is the longest key; descending needs an
+    // interior character change. Walk b's bytes looking for room
+    // below it.
+    let bb = rank_str_bytes(b.clone())
+    let i = 0u64
+    while i < bb.len() {
+        let idx = rank_alphabet_index(bb[i])
+        if idx > 1i64 {
+            let cand = b[0u64..i].clone()
+            cand.push(rank_char_at((idx - 1i64).to_u64()))
+            cand.push("1")
+            if (a.len() == 0u64 || cand.clone() > a.clone()) && valid_rank_key(cand.clone()) {
+                return cand
+            }
+        }
+        i += 1u64
+    }
+    fail .RankSpace
+}
+
+/// Assembles a marked vsk 13 Role edition (CORD-04 §2/§1)
+/// (Go: RoleV2Rumor).
+pub fn role_v2_rumor(actor: nostr.PubKey, role: RoleV2, version: u64, prev: Option<[u8; 32]>, vac: Option<Vac>, eb: [u8; 32], created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let content = role.encode()
+    edition_rumor_marked(actor, VskRoleV2, role.role_id, version, prev, bytes_of(content), vac, eb, created_at)?
+}
+
+/// Assembles the marked vsk 15 edition that creates, renames,
+/// reorders or deletes a sidebar Category (CORD-03 §4). Marked is
+/// mandatory: vsk 13..18 are marked in every Community, Roles v2
+/// or not (Go: CategoryRumor).
+pub fn category_rumor(actor: nostr.PubKey, cat: Category, version: u64, prev: Option<[u8; 32]>, vac: Option<Vac>, eb: [u8; 32], created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let content = cat.encode()
+    edition_rumor_marked(actor, VskCategory, cat.category_id, version, prev, bytes_of(content), vac, eb, created_at)?
+}
+
+/// Assembles a marked @everyone edition. Its publication
+/// activates Roles v2; the legacy Channel list must be the
+/// Channels that stood at the switch (CORD-04 §2)
+/// (Go: EveryoneRumor).
+pub fn everyone_rumor(actor: nostr.PubKey, community_id: [u8; 32], everyone: Everyone, version: u64, prev: Option<[u8; 32]>, vac: Option<Vac>, created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let content = everyone.encode()
+    edition_rumor_marked(actor, VskRoleV2, everyone_locator(community_id), version, prev, bytes_of(content), vac, edition_binding(community_id), created_at)?
+}
+
+/// Assembles the marked vsk 16 edition a reduction writes before
+/// (and in the same action as) the strip, ban or Role edit that
+/// lowers a member's authority (CORD-04 §9). The sealer is the
+/// actor: the coordinate binds member and sealer so nobody else
+/// can replace the entry (Go: TenureRumor).
+pub fn tenure_rumor(actor: nostr.PubKey, community_id: [u8; 32], member: nostr.PubKey, standing: SealedStanding, version: u64, prev: Option<[u8; 32]>, vac: Option<Vac>, created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let tenure = Tenure { member: member.bytes, sealed: [standing.clone()] }
+    let content = tenure.encode()
+    let eid = tenure_locator(community_id, member, actor)
+    edition_rumor_marked(actor, VskTenure, eid, version, prev, bytes_of(content), vac, edition_binding(community_id), created_at)?
+}
+
+/// Carries legacy vsk 1 Roles into vsk 13 in the same order
+/// (CORD-04 §2): keyed "V", "W", "X"..., Roles at one legacy
+/// position share a key and stay peers, a carried Role holding any
+/// management bit sets display, and a channel-scoped Role becomes
+/// unscoped (Go: MigrationRoles).
+pub fn migration_roles(legacy: Vec<Role>) -> Vec<RoleV2> {
+    let out: Vec<RoleV2> = []
+    let key = "V".clone()
+    let last_pos: u32 = 0u32
+    for r in legacy.clone() {
+        if out.len() != 0u64 && r.position != last_pos {
+            let next_opt: Option<str> = try { .Some(between_rank(key.clone(), "")?) } catch {
+                _ => .None,
+            }
+            let next: str = match next_opt {
+                .Some(n) => n,
+                .None => {
+                    let fallback = key.clone()
+                    fallback.push("1")
+                    fallback
+                }
+            }
+            key = next
+        }
+        last_pos = r.position
+        out.push(RoleV2 {
+            role_id: r.role_id,
+            name: r.name.clone(),
+            rank: key.clone(),
+            permissions: r.permissions,
+            color: r.color,
+            display: r.permissions & StaffBits != 0u64,
+            mentionable: false,
+            deleted: false,
+            extra: Map.new(),
+        })
+    }
+    out
+}
+
+/// Builds the switching @everyone content from the Community's
+/// standing Channels (CORD-02 §1, CORD-04 §2/§3)
+/// (Go: MigrationEveryone).
+pub fn migration_everyone(channels: Vec<[u8; 32]>) -> Everyone {
+    let ids: Vec<[u8; 32]> = []
+    let taken: u64 = if channels.len() > 256u64 { 256u64 } else { channels.len() }
+    for i in 0..taken {
+        ids.push(channels[i])
+    }
+    Everyone {
+        permissions: EveryoneDefaultPerms,
+        legacy: sort_byte32(ids),
+    }
+}
+
+priv fn sort_byte32(items_in: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i]
+        let j = i
+        while j > 0u64 && id_less(key, items[j - 1u64]) {
+            items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+/// The frozen migration sequence from CORD-04 §2: "V", "W", "X",
+/// ... one key per distinct legacy position
+/// (Go: LegacyRankKeys).
+pub fn legacy_rank_keys(positions: u64) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let key = "V".clone()
+    let i = 0u64
+    while i < positions {
+        if i != 0u64 {
+            key = between_rank(key.clone(), "")?
+        }
+        out.push(key.clone())
+        i += 1u64
+    }
+    out
+}

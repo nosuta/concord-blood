@@ -1,0 +1,91 @@
+// Tests for v2writer.blood (rank allocation, migration
+// projections, and the marked rumor builders). Go exercises these
+// helpers through the fold/refounding suites; the cases here pin
+// the algorithm directly.
+namespace concord.community
+
+test "between rank" {
+    assert between_rank("", "")? == "V"
+    assert between_rank("V", "")? == "W"
+    assert between_rank("", "W")? == "1"
+    assert between_rank("V", "W")? == "V1"
+    assert between_rank("V", "V1")? == "V01"
+    assert between_rank("z", "")? == "z1"
+    let rejected_order: bool = try { between_rank("V", "V")?; false } catch { Error.RankSpace => true, _ => ? }
+    assert rejected_order
+    let rejected_below: bool = try { between_rank("", "0")?; false } catch { Error.RankSpace => true, _ => ? }
+    assert rejected_below
+    // Every result is a valid rank key strictly between the bounds.
+    let pairs: Vec<(str, str)> = [("".clone(), "V".clone()), ("M".clone(), "N".clone()), ("M".clone(), "M1".clone()), ("a9".clone(), "aA".clone())]
+    for (lo, hi) in pairs.clone() {
+        let mid = between_rank(lo.clone(), hi.clone())?
+        assert valid_rank_key(mid.clone())
+        if lo.len() != 0u64 {
+            assert mid.clone() > lo
+        }
+        assert mid.clone() < hi
+    }
+}
+
+test "legacy rank keys" {
+    let keys = legacy_rank_keys(3u64)?
+    assert keys == ["V".clone(), "W".clone(), "X".clone()]
+    assert legacy_rank_keys(0u64)?.len() == 0u64
+}
+
+test "migration roles and everyone" {
+    let legacy: Vec<Role> = [
+        Role { role_id: fold_id(0xa1u8), name: "mods".clone(), position: 5u32, permissions: PermManageRoles, scope_server: true, scope_chan: [0u8; 32], color: 7u32, rank_key: "".clone(), display: false, mentionable: false, deleted: false },
+        Role { role_id: fold_id(0xa2u8), name: "helpers".clone(), position: 5u32, permissions: PermKick, scope_server: false, scope_chan: fold_id(0x77u8), color: 0u32, rank_key: "".clone(), display: false, mentionable: false, deleted: false },
+        Role { role_id: fold_id(0xa3u8), name: "tail".clone(), position: 9u32, permissions: PermKick, scope_server: true, scope_chan: [0u8; 32], color: 0u32, rank_key: "".clone(), display: false, mentionable: false, deleted: false },
+    ]
+    let migrated = migration_roles(legacy.clone())
+    assert migrated.len() == 3u64
+    assert migrated[0u64].rank == "V"
+    assert migrated[1u64].rank == "V"
+    assert migrated[2u64].rank == "W"
+    assert migrated[0u64].display
+    assert !migrated[2u64].display
+
+    let everyone = migration_everyone([fold_id(0x99u8), fold_id(0x02u8), fold_id(0x5cu8)])
+    assert everyone.permissions == EveryoneDefaultPerms
+    assert everyone.legacy == [fold_id(0x02u8), fold_id(0x5cu8), fold_id(0x99u8)]
+}
+
+test "v2 rumor builders" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let owner_pub = owner.public_key()
+
+        // EveryoneRumor activates Roles v2 through State.
+        let everyone = Everyone { permissions: EveryoneDefaultPerms, legacy: [fold_id(0x5cu8)] }
+        let every_rumor = everyone_rumor(owner_pub, cid, everyone, 1u64, .None, .None, nostr.Timestamp { secs: 1700000000i64 })?
+        let every_edition = parse_edition(every_rumor.clone())?
+        assert every_edition.marked
+        assert every_edition.eid == everyone_locator(cid)
+        st.apply_edition(every_rumor)?
+        assert st.roster.roles_v2_active()
+
+        // RoleV2Rumor / CategoryRumor / TenureRumor bind their eids.
+        let role = v2_role(fold_id(0xa1u8), "Mods", "M", PermManageRoles, true)
+        let role_rumor = role_v2_rumor(owner_pub, role.clone(), 1u64, .None, .None, edition_binding(cid), nostr.Timestamp { secs: 1700000001i64 })?
+        let role_edition = parse_edition(role_rumor)?
+        assert role_edition.vsk == VskRoleV2
+        assert role_edition.eid == role.role_id
+        assert role_edition.marked
+
+        let category = Category { category_id: fold_id(0x77u8), name: "Staff".clone(), position: "".clone(), deleted: false, extra: Map.new() }
+        let category_rumor = category_rumor(owner_pub, category.clone(), 1u64, .None, .None, edition_binding(cid), nostr.Timestamp { secs: 1700000002i64 })?
+        let category_edition = parse_edition(category_rumor)?
+        assert category_edition.vsk == VskCategory
+        assert category_edition.eid == category.category_id
+
+        let member = fold_key(7u8).public_key()
+        let standing = SealedStanding { rank: "M".clone(), permissions: PermKick, heads: [fold_id(0x42u8)] }
+        let tenure_rumor = tenure_rumor(owner_pub, cid, member, standing, 1u64, .None, .None, nostr.Timestamp { secs: 1700000003i64 })?
+        let tenure_edition = parse_edition(tenure_rumor)?
+        assert tenure_edition.vsk == VskTenure
+        assert tenure_edition.eid == tenure_locator(cid, member, owner_pub)
+    }
+}
