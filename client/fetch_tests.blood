@@ -1,0 +1,181 @@
+// Reference fetch tests: hint-less refusal gates
+// (FetchNaddr/FetchNevent/PreviewInvite never fall back to
+// configured relays) and live round-trips against a local
+// relay. Adapted from Go's reference_test.go vectors.
+namespace concord.client
+
+priv fn fr_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn fr_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+test "reference fetches refuse hintless and malformed references" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let owner_pub = fr_key(1u8).public_key()
+        let fragment = concord.invite.encode_fragment([9u8; 16], [])?
+        let pool = nostr.transport.Pool.new()
+        let addr_kind = nostr.Kind { v: 30023u16 }
+        let bare_naddr = nostr.nip19.encode_naddr(owner_pub, addr_kind, "doc-1".clone(), [])
+        let no_hints: bool = try { fetch_naddr(mut pool, fr_config(), bare_naddr.clone(), 100u64)?; false } catch {
+            Error.NoRelayHints => true,
+            _ => false,
+        }
+        assert no_hints
+        let extraless: bool = try { fetch_naddr_with_relays(mut pool, [], fr_config(), bare_naddr.clone(), 100u64)?; false } catch {
+            Error.NoRelayHints => true,
+            _ => false,
+        }
+        assert extraless
+        let malformed: bool = try { fetch_naddr(mut pool, fr_config(), "not-a-reference".clone(), 100u64)?; false } catch {
+            Error.Reference => true,
+            _ => false,
+        }
+        assert malformed
+        let wrong_prefix: bool = try { fetch_naddr(mut pool, fr_config(), nostr.nip19.encode_npub(owner_pub), 100u64)?; false } catch {
+            Error.Reference => true,
+            _ => false,
+        }
+        assert wrong_prefix
+        // Kind-0 naddrs are refused by nip19 decode itself
+        // (Go parity: incomplete naddr), before hints.
+        let kind0_naddr = nostr.nip19.encode_naddr(owner_pub, nostr.Kind { v: 0u16 }, "".clone(), ["wss://relay.example".clone()])
+        let kind0_refused: bool = try { fetch_naddr(mut pool, fr_config(), kind0_naddr.clone(), 100u64)?; false } catch {
+            Error.Reference => true,
+            _ => false,
+        }
+        assert kind0_refused
+        let id_bytes: [u8; 32] = [7u8; 32]
+        let event_id = nostr.ID.from_slice(id_bytes) ?? nostr.ID.zero()
+        let bare_nevent = nostr.nip19.encode_nevent(event_id, [], owner_pub)
+        let nevent_no_hints: bool = try { fetch_nevent(mut pool, fr_config(), bare_nevent.clone(), 100u64)?; false } catch {
+            Error.NoRelayHints => true,
+            _ => false,
+        }
+        assert nevent_no_hints
+        // A preview link whose locator and fragment carry no
+        // relay hints is refused before any fetch.
+        let signer_pub = fr_key(2u8).public_key()
+        let link = concord.invite.link("https://app.example".clone(), signer_pub, [], fragment.clone())
+        let preview_no_hints: bool = try { preview_invite(mut pool, fr_config(), link.clone(), 100u64)?; false } catch {
+            Error.NoRelayHints => true,
+            _ => false,
+        }
+        assert preview_no_hints
+        // A hinted reference over a dead relay reads not-found.
+        let hinted = nostr.nip19.encode_naddr(owner_pub, addr_kind, "doc-1".clone(), ["ws://127.0.0.1:1".clone()])
+        let not_found: bool = try { fetch_naddr(mut pool, fr_config(), hinted.clone(), 300u64)?; false } catch {
+            Error.ReferenceNotFound => true,
+            _ => false,
+        }
+        assert not_found
+        pool.close("test")
+    }
+}
+
+// Live reference round-trips (opt-in via BLOOD_LIVE_RELAY):
+// addressable and replaceable naddr fetches, exact nevent
+// fetch, and invite preview from link hints only.
+test "live reference fetches resolve from hints" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = nostr.SecretKey.generate()?
+            let owner_copy = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let owner_pub = owner.public_key()
+            // Addressable event (kind 30023, d=doc-1).
+            let doc = nostr.Event.new()
+            doc.kind = nostr.Kind { v: 30023u16 }
+            doc.pubkey = owner_pub
+            doc.created_at = nostr.Timestamp { secs: 1700000000i64 }
+            doc.content = "hello".clone()
+            doc.tags = nostr.Tags { items: [nostr.Tag { items: ["d".clone(), "doc-1".clone()] }] }
+            doc.id = doc.get_id()
+            let doc_signed: bool = try { doc.sign(owner.clone())?; true } catch {
+                _ => false,
+            }
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [relay.clone()], [], [], concord.wire.Millis { v: 1700000000000i64 })?
+            let c = new_client(default_config())?
+            let _added = c.add_account(owner_copy.clone())?
+            let pool = nostr.transport.Pool.new()
+            let doc_ok: bool = doc_signed && publish_to_relays(mut pool, [relay.clone()], doc.clone(), 20000u64, fr_config())
+            // Replaceable event (kind 3): no d tag applies.
+            // (Kind 0 naddrs are refused by nip19 decode in
+            // both implementations; see the gates test.)
+            let profile_ev = nostr.Event.new()
+            profile_ev.kind = nostr.Kind { v: 3u16 }
+            profile_ev.pubkey = owner_pub
+            profile_ev.created_at = nostr.Timestamp { secs: 1700000001i64 }
+            profile_ev.content = "[]".clone()
+            profile_ev.id = profile_ev.get_id()
+            let _profile_signed: bool = try { profile_ev.sign(owner.clone())?; true } catch {
+                _ => false,
+            }
+            let profile_ok: bool = publish_to_relays(mut pool, [relay.clone()], profile_ev.clone(), 20000u64, fr_config())
+            let doc_naddr = nostr.nip19.encode_naddr(owner_pub, nostr.Kind { v: 30023u16 }, "doc-1".clone(), [relay.clone()])
+            let fetched_doc: Option<nostr.Event> = try { .Some(fetch_naddr(mut pool, fr_config(), doc_naddr.clone(), 20000u64)?) } catch {
+                _ => .None,
+            }
+            let profile_naddr = nostr.nip19.encode_naddr(owner_pub, nostr.Kind { v: 3u16 }, "".clone(), [relay.clone()])
+            let fetched_profile: Option<nostr.Event> = try { .Some(fetch_naddr(mut pool, fr_config(), profile_naddr.clone(), 20000u64)?) } catch {
+                _ => .None,
+            }
+            let doc_nevent = nostr.nip19.encode_nevent(doc.id, [relay.clone()], owner_pub)
+            let fetched_nevent: Option<nostr.Event> = try { .Some(fetch_nevent(mut pool, fr_config(), doc_nevent.clone(), 20000u64)?) } catch {
+                _ => .None,
+            }
+            let created: Option<Invite> = try { let (inv, _evs) = s.create_invite(mut c, mut pool, fr_config(), default_invite_options(), concord.wire.Millis { v: 1700000000000i64 }, owner_copy.clone(), 20000u64)?; .Some(inv) } catch {
+                _ => .None,
+            }
+            let link = match created.clone() {
+                .Some(inv) => inv.url(),
+                .None => "".clone(),
+            }
+            let previewed: Option<concord.invite.Bundle> = if link.len() == 0u64 {
+                .None
+            } else {
+                try { .Some(preview_invite(mut pool, fr_config(), link.clone(), 20000u64)?) } catch {
+                    _ => .None,
+                }
+            }
+            pool.close("test")
+            assert doc_ok
+            assert profile_ok
+            match fetched_doc {
+                .Some(ev) => assert ev.id == doc.id,
+                .None => { assert false },
+            }
+            match fetched_profile {
+                .Some(ev) => assert ev.id == profile_ev.id,
+                .None => { assert false },
+            }
+            match fetched_nevent {
+                .Some(ev) => assert ev.id == doc.id,
+                .None => { assert false },
+            }
+            match previewed {
+                .Some(bundle) => {
+                    assert bundle.community_id == s.community_id
+                    assert bundle.hints.len() != 0u64
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}

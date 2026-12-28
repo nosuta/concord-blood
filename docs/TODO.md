@@ -466,6 +466,24 @@ under option (B).
       spans both epochs (chatPast); Go metadata timer → Blood send
       applies expiration → history expiry filtering. Full Go
       test-suite parity remains tracked at the unit level.
+      Parity audit (2026-12-28): pkg/* is at/above Go test counts
+      (community 128 vs 131, voice 29=29, store 14 vs 16 the only
+      shortfalls); the client gap concentrates in Go's 308 tests
+      vs Blood's ~170. Missing implementations (port next, in
+      order): emoji favorites/packs (emojilists.go, ~500 lines),
+      relay list publishing + sync (relaylists.go; reads exist),
+      reference fetches landed (`client/fetch.blood`
+      FetchNaddr/FetchNevent/PreviewInvite). Test-only gaps where
+      the implementation exists: anchor joins, blossom upload
+      errors, bunker/external signer accounts, grouped members,
+      mentions, message delete matrix, observe author, order
+      moves (7 Go vs 2 Blood), quote/thread-quote round trips,
+      subject truncation, sync chat tails, warmup sweeps,
+      writer scopes, live-group coalescing (Blood subscribes
+      per-scope), liveSince, opened-cache fold, latest-message
+      persisted watermark (Blood rescans the store instead),
+      profile index bounds, channel-overwrite/kick/grant key
+      warnings, leave durability/readopt matrix.
 - [ ] Release/tie-in note: GUI (`../nosuta`) pins concord via blooder;
       publish tags here first, then bump there (same flow as Go).
 

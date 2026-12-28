@@ -7,8 +7,10 @@
 // failures fold to "not found" outcomes instead of errors, and
 // resolution reports a three-way outcome internally so the
 // Discover directory can drop revoked links while keeping
-// transient failures visible. FetchNaddr/FetchNevent/
-// PreviewInvite ride a later slice.
+// transient failures visible. The reference fetches
+// (FetchNaddr/FetchNevent/PreviewInvite) refuse hint-less
+// references instead of falling back to configured relays
+// (Go GUI-58).
 namespace concord.client
 
 /// The outcome of one bundle resolution attempt.
@@ -141,4 +143,141 @@ pub fn resolve_link(mut pool: nostr.transport.Pool, configured_relays: Vec<str>,
         .None => return .None,
     }
     resolve_invite(mut pool, configured_relays.clone(), config.clone(), locator.clone(), fragment.clone(), timeout_ms)
+}
+
+/// Fetches the newest event at the naddr coordinate using
+/// only the relay hints carried by the naddr plus the
+/// caller's extra context relays (Go: FetchNaddrWithRelays).
+/// A coordinate with neither hints nor extra relays is
+/// refused with NoRelayHints rather than fanned out across
+/// every configured relay. The `d` tag applies only to
+/// addressable kinds (30000-39999), so a replaceable
+/// coordinate (kind 0/3/10xxx) matches too.
+pub fn fetch_naddr_with_relays(mut pool: nostr.transport.Pool, extra_relays: Vec<str>, config: http.WsDialConfig, naddr: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    let decoded: Option<(str, nostr.nip19.Decoded)> = try { .Some(nostr.nip19.decode(disc_trim(naddr.clone()))?) } catch {
+        _ => .None,
+    }
+    let (prefix, data) = match decoded {
+        .Some(p) => p,
+        .None => fail .Reference,
+    }
+    if prefix != "naddr" {
+        fail .Reference
+    }
+    let pointer = match data {
+        .Naddr(ptr) => ptr,
+        _ => fail .Reference,
+    }
+    let relays = merge_relays([pointer.relays.clone(), extra_relays.clone()])
+    if relays.len() == 0u64 {
+        fail .NoRelayHints
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([pointer.kind])
+    filter.authors = .Some([pointer.pubkey])
+    if pointer.kind.v >= 30000u16 && pointer.kind.v < 40000u16 {
+        let tags = nostr.TagMap.new()
+        tags.entries.insert("d".clone(), [pointer.identifier.clone()])
+        filter.tags = .Some(tags)
+    }
+    match fetch_newest_disc(mut pool, relays.clone(), filter, timeout_ms, config.clone()) {
+        .Some(ev) => ev,
+        .None => fail .ReferenceNotFound,
+    }
+}
+
+/// Fetches the newest event at the naddr coordinate from
+/// the naddr's own relay hints only (Go: FetchNaddr).
+pub fn fetch_naddr(mut pool: nostr.transport.Pool, config: http.WsDialConfig, naddr: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    fetch_naddr_with_relays(mut pool, [], config.clone(), naddr.clone(), timeout_ms)?
+}
+
+/// Fetches the exact event a nevent points to, from the
+/// nevent's relay hints plus the caller's extra context
+/// relays (Go: FetchNeventWithRelays). Only the event whose
+/// id (and, when the pointer carries them, author and kind)
+/// matches and whose signature verifies is returned; the id
+/// addresses one event, so the first valid copy is canonical.
+pub fn fetch_nevent_with_relays(mut pool: nostr.transport.Pool, extra_relays: Vec<str>, config: http.WsDialConfig, nevent: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    let decoded: Option<(str, nostr.nip19.Decoded)> = try { .Some(nostr.nip19.decode(disc_trim(nevent.clone()))?) } catch {
+        _ => .None,
+    }
+    let (prefix, data) = match decoded {
+        .Some(p) => p,
+        .None => fail .Reference,
+    }
+    if prefix != "nevent" {
+        fail .Reference
+    }
+    let pointer = match data {
+        .Nevent(ptr) => ptr,
+        _ => fail .Reference,
+    }
+    let relays = merge_relays([pointer.relays.clone(), extra_relays.clone()])
+    if relays.len() == 0u64 {
+        fail .NoRelayHints
+    }
+    let filter = nostr.Filter.new()
+    filter.ids = .Some([pointer.id])
+    if pointer.author != nostr.ZeroPK {
+        filter.authors = .Some([pointer.author])
+    }
+    if pointer.kind != nostr.ZeroKind {
+        filter.kinds = .Some([pointer.kind])
+    }
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    for ev in events.clone() {
+        if ev.id != pointer.id {
+            continue
+        }
+        if pointer.author != nostr.ZeroPK && ev.pubkey != pointer.author {
+            continue
+        }
+        if pointer.kind != nostr.ZeroKind && ev.kind != pointer.kind {
+            continue
+        }
+        if !ev.verify_id_and_signature() {
+            continue
+        }
+        return ev.clone()
+    }
+    fail .ReferenceNotFound
+}
+
+/// Fetches the exact event a nevent points to, from the
+/// nevent's own relay hints only (Go: FetchNevent).
+pub fn fetch_nevent(mut pool: nostr.transport.Pool, config: http.WsDialConfig, nevent: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    fetch_nevent_with_relays(mut pool, [], config.clone(), nevent.clone(), timeout_ms)?
+}
+
+/// Resolves a shareable invite link into its open bundle,
+/// fetching only from relays carried by the link itself
+/// (Go: PreviewInvite). A link with no relay hints is
+/// refused with NoRelayHints; a fragment-less link fails in
+/// fragment decoding (invite.Error.Link); a revoked bundle
+/// surfaces invite.Error.Revoked.
+pub fn preview_invite(mut pool: nostr.transport.Pool, config: http.WsDialConfig, link: str, timeout_ms: u64) -> concord.invite.Bundle needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.invite.Error } {
+    let (locator, fragment) = concord.invite.parse_link(link.clone())?
+    let (link_signer, locator_relays) = concord.invite.parse_locator(locator.clone())?
+    let (token, fragment_relays) = concord.invite.decode_fragment(fragment.clone())?
+    let hints = merge_relays([locator_relays.clone(), fragment_relays.clone()])
+    if hints.len() == 0u64 {
+        fail .NoRelayHints
+    }
+    let ev = match fetch_newest_disc(mut pool, hints.clone(), bundle_filter(link_signer), timeout_ms, config.clone()) {
+        .Some(e) => e,
+        .None => fail .ReferenceNotFound,
+    }
+    let token_bytes: Vec<u8> = []
+    let i = 0u64
+    while i < 16u64 {
+        token_bytes.push(token[i])
+        i += 1u64
+    }
+    let bundle = concord.invite.open_bundle_event(ev.clone(), token_bytes.clone())?
+    let opened = bundle.clone()
+    opened.hints = hints.clone()
+    opened
 }

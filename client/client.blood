@@ -64,6 +64,9 @@ pub enum Error {
     JoinRequestClosed,
     JoinRequestNotApproved,
     JoinInviteSuppressed,
+    Reference,
+    ReferenceNotFound,
+    NoRelayHints,
 }
 
 /// A remembered channel display name (Go: Session.names entries).
