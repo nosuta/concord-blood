@@ -502,3 +502,65 @@ test "dissolve gates owner and publish acceptance" {
         }
     }
 }
+
+test "apply dissolved verifies stores and seals once" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = rk_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let comm = access.identity.id
+            let s = rk_session(owner_pub, access.clone())?
+            let ts = nostr.Timestamp { secs: 1700000000i64 }
+            // A tombstone signed by someone else is refused.
+            let foreign = concord.community.dissolved_rumor(rk_key(9u8).public_key(), comm, ts)
+            let refused = s.apply_dissolved(rk_opened(foreign.clone()))
+            assert !s.dissolved()
+            let saw_error = false
+            for ev in refused.clone() {
+                match ev.clone() {
+                    .Error(_) => saw_error = true,
+                    _ => {}
+                }
+            }
+            assert saw_error
+            // The owner's tombstone seals the session, stores
+            // the wrap, and emits DissolvedEvent exactly once.
+            let rumor = concord.community.dissolved_rumor(owner_pub, comm, ts)
+            let emitted = s.apply_dissolved(rk_opened(rumor.clone()))
+            assert s.dissolved()
+            let dissolved_count = 0u64
+            for ev in emitted.clone() {
+                match ev.clone() {
+                    .Dissolved(d) => {
+                        assert d.community == comm
+                        assert d.owner == owner_pub
+                        dissolved_count += 1u64
+                    }
+                    _ => {}
+                }
+            }
+            assert dissolved_count == 1u64
+            let second = s.apply_dissolved(rk_opened(rumor.clone()))
+            assert second.len() == 0u64
+            // The dissolution watch scope is in the live scope set.
+            let scopes = s.scopes()?
+            let found = false
+            let want = concord.community.dissolved_keys(comm)?
+            for sc in scopes.clone() {
+                if sc.plane == PlaneDissolved {
+                    found = true
+                    assert sc.address == want.public_key
+                }
+            }
+            assert found
+            // Ingest through apply_opened on the dissolved plane
+            // is idempotent via the folded mark.
+            let s2 = rk_session(owner_pub, access.clone())?
+            let opened = rk_opened(rumor.clone())
+            let via_plane = s2.apply_opened(PlaneDissolved, [0u8; 32], opened.clone(), concord.wire.Millis { v: 1700000000000i64 })?
+            assert s2.dissolved()
+            assert via_plane.len() == 1u64
+        }
+    }
+}

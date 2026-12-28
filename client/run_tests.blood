@@ -32,11 +32,12 @@ test "run scopes cover control guestbook and channels" {
         let access = concord.community.new_access(owner_pub)?
         let s = run_session(owner_pub, access.clone())?
         let scopes = s.scopes()?
-        // Control + Guestbook + one chat scope per channel.
-        assert scopes.len() == 4u64
+        // Control + Guestbook + Dissolved + one chat scope per channel.
+        assert scopes.len() == 5u64
         let controls = 0u64
         let guests = 0u64
         let chats = 0u64
+        let dissolved = 0u64
         for sc in scopes.clone() {
             assert sc.address != nostr.ZeroPK
             if sc.plane == concord.community.PlaneControl {
@@ -46,11 +47,14 @@ test "run scopes cover control guestbook and channels" {
             } else if sc.plane == concord.community.PlaneChat {
                 chats += 1u64
                 assert sc.has_channel
+            } else if sc.plane == PlaneDissolved {
+                dissolved += 1u64
             }
         }
         assert controls == 1u64
         assert guests == 1u64
         assert chats == 2u64
+        assert dissolved == 1u64
     }
 }
 
@@ -66,8 +70,8 @@ test "run subscribe poll unsubscribe with no relays" {
             let serials: Vec<i64> = try { s.run_subscribe(mut pool, [], config.clone())? } catch {
                 _ => []
             }
-            assert serials.len() == 4u64
-            assert s.subscriptions.len() == 4u64
+            assert serials.len() == 5u64
+            assert s.subscriptions.len() == 5u64
             let emitted = s.run_poll(mut pool, 0u64, concord.wire.Millis { v: 1000000i64 })
             assert emitted.len() == 0u64
             s.run_unsubscribe(mut pool)

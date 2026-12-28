@@ -8,13 +8,18 @@
 // opens wraps (trying alt keys), persists them, and folds them
 // through apply_opened, plus the publish helper send paths
 // will use. Differential sync/cursors (sync.blood), key
-// backfills (backfill.blood), and fetch-based rekey adoption
-// (rekey.blood) have since landed. Still deferred: live
-// dissolution/rekey/access adoption watch scopes in the
-// subscription set, presence expiry sweeps, and the
-// long-running Run driver (frontends pump run_once from a
-// scoped task, calling catch_up_rekeys first).
+// backfills (backfill.blood), fetch-based rekey adoption
+// (rekey.blood), and the dissolution watch scope have since
+// landed. Still deferred: live rekey/access adoption watch
+// scopes in the subscription set, presence expiry sweeps,
+// and the long-running Run driver (frontends pump run_once
+// from a scoped task, calling catch_up_rekeys first).
 namespace concord.client
+
+/// Routing value for the dissolution watch scope (Go:
+/// planeScope.dissolved flag; the scope's plane field is this
+/// client-internal marker, never a wire value).
+pub const PlaneDissolved: u64 = 3u64
 
 /// One stream plane address and its read keys (Go: planeScope,
 /// live subset).
@@ -116,9 +121,10 @@ priv fn writer_scopes(s: Session, channel_id: [u8; 32], primary: PlaneScope) -> 
 }
 
 /// Every plane scope this session reads live: control (when
-/// the address is non-zero), guestbook, and per known channel
-/// its chat scope plus writer scopes (Go: Session.scopes,
-/// minus access/dissolved/rekey adoption scopes).
+/// the address is non-zero), guestbook, the dissolution watch
+/// scope, and per known channel its chat scope plus writer
+/// scopes (Go: Session.scopes, minus the live rekey/access
+/// adoption watch scopes).
 pub fn Session.scopes(s: Session) -> Vec<PlaneScope> needs { nostr.Shim } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let out: Vec<PlaneScope> = []
     let ctrl = concord.community.control_keys(s.access.clone())?
@@ -139,6 +145,15 @@ pub fn Session.scopes(s: Session) -> Vec<PlaneScope> needs { nostr.Shim } fails 
         has_channel: false,
         address: guest.address,
         keys: guest.read_view(),
+        alt_keys: [],
+    })
+    let dissolved_keys = concord.community.dissolved_keys(s.community_id)?
+    out.push(PlaneScope {
+        plane: PlaneDissolved,
+        channel_id: [0u8; 32],
+        has_channel: false,
+        address: dissolved_keys.public_key,
+        keys: dissolved_keys,
         alt_keys: [],
     })
     for ch in s.channels() {

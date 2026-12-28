@@ -839,7 +839,9 @@ pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], op
         return []
     }
     let emitted: Vec<ClientEvent> = []
-    if plane == concord.community.PlaneControl {
+    if plane == PlaneDissolved {
+        emitted = s.apply_dissolved(opened.clone())
+    } else if plane == concord.community.PlaneControl {
         let outcome: Vec<ClientEvent> = try { s.apply_edition_buffered(opened.rumor.clone(), true)? } catch {
             _ => [error_event(s.community_id, "edition".clone(), "edition apply failed".clone())],
         }

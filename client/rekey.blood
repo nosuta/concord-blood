@@ -969,9 +969,8 @@ pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool
 /// Seals the community read-only with the owner's signed
 /// dissolution tombstone (Go: Dissolve, CORD-02 §9). Terminal:
 /// there is no un-dissolve. The tombstone wrap is stored and
-/// the session seals locally; other clients fold it on sync
-/// (Blood's own ingest of the dissolution plane rides a later
-/// slice).
+/// the session seals locally via apply_dissolved, the same
+/// path sync/live ingestion takes.
 pub fn Session.dissolve(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     if s.account != s.access.identity.owner {
@@ -985,9 +984,34 @@ pub fn Session.dissolve(mut s: Session, mut pool: nostr.transport.Pool, relays: 
     if !publish_to_relays(mut pool, relays.clone(), wrap.clone(), timeout_ms, config.clone()) {
         fail .PublishFailed
     }
+    let opened = concord.stream.Opened { wrap: wrap.clone(), seal: wrap.clone(), rumor: rumor.clone() }
+    s.apply_dissolved(opened)
+}
+
+/// Whether an owner-signed dissolution tombstone has sealed
+/// this session read-only (Go: Session.Dissolved).
+pub fn Session.dissolved(s: Session) -> bool {
+    s.dissolved
+}
+
+/// Verifies and records an owner-signed dissolution tombstone,
+/// sealing the session read-only (Go: applyDissolved, CORD-02
+/// §9). Idempotent: a closed or already-dissolved session
+/// ignores further tombstones.
+pub fn Session.apply_dissolved(mut s: Session, opened: concord.stream.Opened) -> Vec<ClientEvent> needs { concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
-    let scope = concord.store.Scope { community: s.community_id, address: wrap.pubkey }
-    let stored: bool = try { concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: wrap.clone() }])?; true } catch {
+    if s.closed || s.dissolved {
+        return emitted
+    }
+    let verified: bool = try { concord.community.verify_dissolved(opened.rumor.clone(), s.access.identity.owner, s.community_id)?; true } catch {
+        _ => false,
+    }
+    if !verified {
+        emitted.push(error_event(s.community_id, "dissolution".clone(), "verify dissolved failed".clone()))
+        return emitted
+    }
+    let scope = concord.store.Scope { community: s.community_id, address: opened.wrap.pubkey }
+    let stored: bool = try { concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: opened.wrap.clone() }])?; true } catch {
         _ => false,
     }
     if !stored {
