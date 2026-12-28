@@ -1,0 +1,103 @@
+// Ported from ../concord-go/pkg/community/permissions_test.go
+// (TestChannelPermissionsResolution and
+// TestChannelPermissionsPrivateAndSync; the snapshot test lands
+// with the snapshot slice). The edition builder helpers live in
+// fold_tests.blood (same package).
+namespace concord.community
+
+// Folds an owner-signed marked edition of any vsk (Go:
+// applyV2Edition). Each entity starts at version 1.
+priv fn apply_v2_edition(mut s: State, owner: nostr.SecretKey, cid: [u8; 32], vsk: u64, eid: [u8; 32], content: str) -> () needs { nostr.Shim } fails { Error } {
+    let rumor = edition_rumor_marked(owner.public_key(), vsk, eid, 1u64, .None, bytes_of(content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+    s.apply_edition(rumor)?
+}
+
+priv fn permissions_test_state() -> (State, Access, nostr.SecretKey) needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let owner = fold_key(1u8)
+    let access = new_access(owner.public_key())?
+    let st = new_state(access.clone(), concord.wire.Millis { v: 0i64 })?
+    (st, access, owner)
+}
+
+test "channel permissions resolution" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let member = fold_key(7u8).public_key()
+        let role_id = fold_id(0xa1u8)
+        let (ed, _h1) = build_edition(fold_key(1u8), VskRole, role_id, 1u64, .None, .None, role_json(role_id, 5u32, PermSendMessages | PermViewChannel | PermManageRoles))?
+        st.apply_edition(ed.rumor.clone())?
+        let (ged, _h2) = build_edition(fold_key(1u8), VskGrant, grant_locator(cid, member), 1u64, .None, .None, grant_json(member, [role_id]))?
+        st.apply_edition(ged.rumor.clone())?
+        let ch = fold_id(0x5cu8)
+        assert st.can_in_channel(member, ch, PermSendMessages | PermViewChannel)
+
+        // @everyone deny SEND_MESSAGES, then a Role allow: the Role wins.
+        let everyone = everyone_locator(cid)
+        let deny_content = Acl { scope: ch, kind: AclEveryone, target_id: [0u8; 32], allow: 0u64, deny: PermSendMessages }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskAcl, acl_locator(cid, ch, AclEveryone, everyone), deny_content)?
+        assert !st.can_in_channel(member, ch, PermSendMessages)
+        let allow_content = Acl { scope: ch, kind: AclRole, target_id: role_id, allow: PermSendMessages, deny: 0u64 }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskAcl, acl_locator(cid, ch, AclRole, role_id), allow_content)?
+        assert st.can_in_channel(member, ch, PermSendMessages)
+
+        // The member's own overwrite has the last word.
+        let member_deny = Acl { scope: ch, kind: AclMember, target_id: member.bytes, allow: 0u64, deny: PermSendMessages }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskAcl, acl_locator(cid, ch, AclMember, member.bytes), member_deny)?
+        assert !st.can_in_channel(member, ch, PermSendMessages)
+
+        // A member overwrite naming someone else is ignored.
+        let other = fold_id(0x99u8)
+        let other_deny = Acl { scope: ch, kind: AclMember, target_id: other, allow: 0u64, deny: PermViewChannel }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskAcl, acl_locator(cid, ch, AclMember, other), other_deny)?
+        assert st.can_in_channel(member, ch, PermViewChannel)
+
+        // Losing VIEW_CHANNEL clears only channel-decided bits;
+        // server bits (MANAGE_ROLES from the Role) survive.
+        let p = st.channel_permissions(member, ch)
+        assert p & PermManageRoles != 0u64
+
+        // A banned member has no permissions; the owner holds everything.
+        let banned = Banlist { members: [member] }.encode()?
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskBanlist, banlist_locator(cid), banned)?
+        assert st.channel_permissions(member, ch) == 0u64
+        assert st.channel_permissions(owner.public_key(), ch) == std.u64.MAX
+    }
+}
+
+test "channel permissions private and sync" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let member = fold_key(7u8).public_key()
+        let role_id = fold_id(0xa1u8)
+        let (ed, _h1) = build_edition(fold_key(1u8), VskRole, role_id, 1u64, .None, .None, role_json(role_id, 5u32, PermManageRoles))?
+        st.apply_edition(ed.rumor.clone())?
+        let (ged, _h2) = build_edition(fold_key(1u8), VskGrant, grant_locator(cid, member), 1u64, .None, .None, grant_json(member, [role_id]))?
+        st.apply_edition(ged.rumor.clone())?
+        let ch = fold_id(0x5cu8)
+        let def = ChannelDefinition.new("secret")
+        def.private = true
+        let private_rumor = channel_rumor(owner.public_key(), ch, 1u64, .None, def, .None, nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(private_rumor)?
+        let everyone = everyone_locator(cid)
+        // @everyone cannot open a Private Channel.
+        let allow = Acl { scope: ch, kind: AclEveryone, target_id: [0u8; 32], allow: PermViewChannel, deny: 0u64 }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskAcl, acl_locator(cid, ch, AclEveryone, everyone), allow)?
+        assert !st.can_in_channel(member, ch, PermViewChannel)
+        // A Role can.
+        let role_allow = Acl { scope: ch, kind: AclRole, target_id: role_id, allow: PermViewChannel, deny: 0u64 }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskAcl, acl_locator(cid, ch, AclRole, role_id), role_allow)?
+        assert st.can_in_channel(member, ch, PermViewChannel)
+
+        // A synced Category's overwrites replace the Channel's own.
+        let category_id = fold_id(0x77u8)
+        let cat = Category { category_id: category_id, name: "Staff".clone(), position: "".clone(), deleted: false, extra: Map.new() }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskCategory, category_id, cat)?
+        let sync = Sync { channel: ch, sync_to: .Some(category_id) }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskSync, sync_locator(cid, ch), sync)?
+        let cat_deny = Acl { scope: category_id, kind: AclRole, target_id: role_id, allow: 0u64, deny: PermViewChannel }.encode()
+        apply_v2_edition(mut st, fold_key(1u8), cid, VskAcl, acl_locator(cid, category_id, AclRole, role_id), cat_deny)?
+        assert !st.can_in_channel(member, ch, PermViewChannel)
+    }
+}

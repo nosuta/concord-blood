@@ -175,9 +175,12 @@ are this repo's gate (see AGENTS.md).
       mirror, ACLs, Categories, and Syncs, plus active-channel/
       audit views and the Fold invite-link aggregation; the
       v2entities codecs are byte-pinned to Vector's vectors and
-      the Fold's Category terminal-deletion check is in).
-      Remaining: Writers ledger projection, permissions
-      resolution, guestbook, sealed channels,
+      the Fold's Category terminal-deletion check is in, and
+      permissions resolution landed (`permissions.blood`:
+      channel_permissions with Discord-order overwrites, private
+      and sync handling, can_review_join_requests).
+      Remaining: Writers ledger projection, guestbook,
+      sealed channels,
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and
