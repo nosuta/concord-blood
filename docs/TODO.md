@@ -470,10 +470,13 @@ under option (B).
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests
       vs Blood's ~170. Missing implementations (port next, in
-      order): emoji favorites/packs (emojilists.go, ~500 lines),
-      relay list publishing + sync (relaylists.go; reads exist),
-      reference fetches landed (`client/fetch.blood`
-      FetchNaddr/FetchNevent/PreviewInvite). Test-only gaps where
+      order): relay list publishing + sync (relaylists.go; reads
+      exist), blossom upload, bunker/external signer accounts.
+      Emoji favorites landed too (`client/emojilists.blood`:
+      list+set resolution with private arrays, favorite toggles
+      preserving private items). Reference fetches landed
+      (`client/fetch.blood` FetchNaddr/FetchNevent/PreviewInvite).
+      Test-only gaps where
       the implementation exists: anchor joins, blossom upload
       errors, bunker/external signer accounts, grouped members,
       mentions, message delete matrix, observe author, order

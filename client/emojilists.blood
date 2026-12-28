@@ -1,0 +1,712 @@
+// NIP-51 emoji lists and kind-30030 emoji sets: resolving
+// the account's favorites (public tags plus the NIP-44
+// private array) and toggling pack pointers in the list.
+// Ported from ../concord-go/client/emojilists.go.
+//
+// Blood adaptation: relays and the account signer are
+// explicit parameters (Go reads them off the client config /
+// keyring); accountRelays becomes the caller's relay set
+// plus an explicit discovery set for the first-install
+// fallback. Fetch failures fold to empty favorites and
+// toggle failures to false (the local state is never
+// partially written: an undecryptable private array refuses
+// the toggle untouched, as in Go).
+namespace concord.client
+
+/// NIP-51 kind-10030 user emoji list (Go: KindEmojiList).
+pub const KindEmojiList: nostr.Kind = nostr.Kind { v: 10030u16 }
+
+/// NIP-51 kind-30030 emoji set (Go: KindEmojiSet).
+pub const KindEmojiSet: nostr.Kind = nostr.Kind { v: 30030u16 }
+
+/// Caps how many kind-30030 sets one resolution follows
+/// (Go: maxEmojiSets).
+pub const MaxEmojiSets: u64 = 50u64
+
+/// One resolved kind-30030 emoji set (Go: EmojiSet).
+pub struct EmojiSet {
+    pub author: nostr.PubKey,
+    pub identifier: str,
+    /// The canonical `30030:<pubkey>:<d>` coordinate.
+    pub address: str,
+    pub title: str,
+    pub emojis: Vec<CustomEmoji>,
+}
+
+/// The account's emoji list resolved into sets plus the
+/// list-level definitions (Go: EmojiFavorites).
+pub struct EmojiFavorites {
+    /// Resolved sets in list order; unfetchable or empty
+    /// sets are omitted.
+    pub sets: Vec<EmojiSet>,
+    /// Every kind-30030 coordinate the list references,
+    /// including sets that could not be fetched.
+    pub addresses: Vec<str>,
+    /// Every definition deduplicated by shortcode (first
+    /// wins), ready for a composer suggestion list.
+    pub emojis: Vec<CustomEmoji>,
+}
+
+priv struct EmojiSetRef {
+    pub author: nostr.PubKey,
+    pub identifier: str,
+    pub hints: Vec<str>,
+}
+
+/// The canonical kind-30030 coordinate of a set (Go:
+/// emojiSetAddress).
+pub fn emoji_set_address(pk: nostr.PubKey, identifier: str) -> str {
+    let out = "30030:".clone()
+    out.push(pk.hex())
+    out.push(":".clone())
+    out.push(identifier.clone())
+    out
+}
+
+/// Splits a NIP-01 `kind:pubkey:d` address pointer; the
+/// identifier may contain colons (Go: parseEventAddress).
+priv fn parse_event_address(value: str) -> Option<(nostr.Kind, nostr.PubKey, str)> needs { nostr.Shim } {
+    let b: [u8] = value.clone()
+    let c1 = 0u64
+    while c1 < b.len() && b[c1] != 58u8 {
+        c1 += 1u64
+    }
+    if c1 >= b.len() {
+        return .None
+    }
+    let c2 = c1 + 1u64
+    while c2 < b.len() && b[c2] != 58u8 {
+        c2 += 1u64
+    }
+    if c2 >= b.len() {
+        return .None
+    }
+    let kind_text = value[0u64..c1].clone()
+    let kind_num: Option<u64> = try { .Some(std.text.parse_u64(kind_text.clone())?) } catch {
+        _ => .None,
+    }
+    let kind_num = match kind_num {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if kind_num > 4294967295u64 {
+        return .None
+    }
+    let pk_text = value[c1 + 1u64..c2].clone()
+    let lower = lower_ascii_str(pk_text.clone())
+    let pk: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(lower.clone())?) } catch {
+        _ => .None,
+    }
+    let pk = match pk {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    .Some((nostr.Kind { v: kind_num.to_u16() }, pk, value[c2 + 1u64..b.len()].clone()))
+}
+
+priv fn lower_ascii_str(s: str) -> str {
+    let b: [u8] = s.clone()
+    let out: Vec<u8> = []
+    for c in b {
+        if c >= 65u8 && c <= 90u8 {
+            out.push(c + 32u8)
+        } else {
+            out.push(c)
+        }
+    }
+    let text: str = try { std.text.from_utf8(out)? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+/// The address pointers of an emoji list, deduplicated in
+/// list order with relay hints validated (Go:
+/// emojiSetRefsOf). Malformed pointers are skipped.
+priv fn emoji_set_refs_of(tags: Vec<nostr.Tag>) -> Vec<EmojiSetRef> needs { nostr.Shim } {
+    let out: Vec<EmojiSetRef> = []
+    let seen: Vec<str> = []
+    for tag in tags.clone() {
+        if tag.items.len() < 2u64 || tag.items[0u64] != "a" {
+            continue
+        }
+        let parsed = parse_event_address(tag.items[1u64].clone())
+        let (kind, pk, identifier) = match parsed {
+            .Some(p) => p,
+            .None => continue,
+        }
+        if kind != KindEmojiSet {
+            continue
+        }
+        let key = emoji_set_address(pk, identifier.clone())
+        let dup = false
+        for prior in seen.clone() {
+            if prior == key {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(key.clone())
+        let hints: Vec<str> = []
+        let hi = 2u64
+        while hi < tag.items.len() {
+            let hint = disc_trim(tag.items[hi].clone())
+            if hint.len() != 0u64 && nostr.is_valid_relay_url(hint.clone()) {
+                hints.push(nostr.normalize_url(hint.clone()))
+            }
+            hi += 1u64
+        }
+        out.push(EmojiSetRef { author: pk, identifier: identifier.clone(), hints: hints })
+    }
+    out
+}
+
+priv fn tag_first_value(tags: Vec<nostr.Tag>, name: str) -> str {
+    for tag in tags.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == name {
+            return tag.items[1u64].clone()
+        }
+    }
+    "".clone()
+}
+
+/// Parses a NIP-51 private tag array (a JSON array of
+/// string arrays). None when the plaintext is not exactly
+/// that shape (Go: the json.Unmarshal into Tags).
+priv fn parse_private_tags(plain: str) -> Option<Vec<nostr.Tag>> {
+    let text = disc_trim(plain.clone())
+    if text.len() == 0u64 {
+        return .None
+    }
+    let b: [u8] = text.clone()
+    if b[0u64] != 91u8 {
+        return .None
+    }
+    let out: Vec<nostr.Tag> = []
+    let i = 1u64
+    while i < b.len() {
+        while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8 || b[i] == 44u8) {
+            i += 1u64
+        }
+        if i >= b.len() {
+            return .None
+        }
+        if b[i] == 93u8 {
+            i += 1u64
+            break
+        }
+        if b[i] != 91u8 {
+            return .None
+        }
+        let end = fold_value_end(b, i)
+        if end <= i {
+            return .None
+        }
+        let span_bytes: Vec<u8> = []
+        let j = i
+        while j < end {
+            span_bytes.push(b[j])
+            j += 1u64
+        }
+        let span: str = try { std.text.from_utf8(span_bytes)? } catch {
+            _ => return .None,
+        }
+        let items = private_tag_items(span.clone())
+        let items = match items {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push(nostr.Tag { items: items })
+        i = end
+    }
+    // Only trailing whitespace may follow the closing bracket.
+    while i < b.len() {
+        if b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn private_tag_items(span: str) -> Option<Vec<str>> {
+    let b: [u8] = span.clone()
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 34u8 {
+            match held_scan_string(b, i) {
+                .Some((value, after)) => {
+                    out.push(value.clone())
+                    i = after
+                    continue
+                }
+                .None => return .None,
+            }
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Renders a tag array as the JSON the private content
+/// carries (Go: json.Marshal of Tags).
+priv fn encode_tags_json(tags: Vec<nostr.Tag>) -> str {
+    let out = "[".clone()
+    let first_tag = true
+    for tag in tags.clone() {
+        if !first_tag {
+            out.push(",".clone())
+        }
+        first_tag = false
+        out.push("[".clone())
+        let first_item = true
+        for item in tag.items.clone() {
+            if !first_item {
+                out.push(",".clone())
+            }
+            first_item = false
+            out.push("\"${json_escape(item.clone())}\"".clone())
+        }
+        out.push("]".clone())
+    }
+    out.push("]".clone())
+    out
+}
+
+/// An emoji list event's public tags plus, when the event
+/// is the account's own and its content decrypts, its
+/// NIP-51 private tag array (Go: emojiListTags).
+priv fn emoji_list_tags(ev: nostr.Event, account: nostr.PubKey, signer: nostr.KeySigner) -> Vec<nostr.Tag> needs { nostr.Shim } {
+    let tags = ev.tags.items.clone()
+    let content = disc_trim(ev.content.clone())
+    if content.len() == 0u64 || ev.pubkey != account {
+        return tags
+    }
+    let plain: Option<str> = try { .Some(signer.decrypt(ev.content.clone(), account)?) } catch {
+        _ => .None,
+    }
+    let plain = match plain {
+        .Some(p) => p,
+        .None => return tags,
+    }
+    let private = match parse_private_tags(plain) {
+        .Some(v) => v,
+        .None => return tags,
+    }
+    let merged = tags.clone()
+    for tag in private.clone() {
+        merged.push(tag.clone())
+    }
+    merged
+}
+
+/// The NIP-30 definitions an event carries: public `emoji`
+/// tags plus, for the account's own events, the decrypted
+/// private array (Go: emojiDefinitions).
+priv fn emoji_definitions(ev: nostr.Event, account: nostr.PubKey, signer: nostr.KeySigner) -> Vec<CustomEmoji> needs { nostr.Shim } {
+    emoji_tags_of(emoji_list_tags(ev.clone(), account, signer))
+}
+
+/// Parses a kind-30030 event into its NIP-30 view (Go:
+/// EmojiSetFromEvent). None for another kind, a missing
+/// `d` identifier, or no valid emoji.
+pub fn emoji_set_from_event(ev: nostr.Event) -> Option<EmojiSet> {
+    if ev.kind != KindEmojiSet {
+        return .None
+    }
+    let identifier = tag_first_value(ev.tags.items.clone(), "d".clone())
+    if identifier.len() == 0u64 {
+        return .None
+    }
+    let emojis = emoji_tags_of(ev.tags.items.clone())
+    if emojis.len() == 0u64 {
+        return .None
+    }
+    .Some(EmojiSet {
+        author: ev.pubkey,
+        identifier: identifier.clone(),
+        address: emoji_set_address(ev.pubkey, identifier.clone()),
+        title: disc_trim(tag_first_value(ev.tags.items.clone(), "title".clone())),
+        emojis: emojis,
+    })
+}
+
+priv fn dedupe_emoji_lists(lists: Vec<Vec<CustomEmoji>>) -> Vec<CustomEmoji> {
+    let out: Vec<CustomEmoji> = []
+    let seen: Vec<str> = []
+    for list in lists.clone() {
+        for emoji in list.clone() {
+            let dup = false
+            for prior in seen.clone() {
+                if prior == emoji.shortcode {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            seen.push(emoji.shortcode.clone())
+            out.push(emoji.clone())
+        }
+    }
+    out
+}
+
+/// Resolves referenced kind-30030 sets in one relay query;
+/// the newest valid event per coordinate wins and the
+/// returned order follows refs (Go: fetchEmojiSets).
+priv fn fetch_emoji_sets(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, refs_in: Vec<EmojiSetRef>, timeout_ms: u64) -> Vec<EmojiSet> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let out: Vec<EmojiSet> = []
+    if refs_in.len() == 0u64 {
+        return out
+    }
+    let refs = if refs_in.len() > MaxEmojiSets {
+        refs_in.slice(0u64, MaxEmojiSets)
+    } else {
+        refs_in.clone()
+    }
+    let authors: Vec<nostr.PubKey> = []
+    let identifiers: Vec<str> = []
+    let hints: Vec<str> = []
+    for r in refs.clone() {
+        let dup_author = false
+        for a in authors.clone() {
+            if a == r.author {
+                dup_author = true
+            }
+        }
+        if !dup_author {
+            authors.push(r.author)
+        }
+        let dup_id = false
+        for existing in identifiers.clone() {
+            if existing == r.identifier {
+                dup_id = true
+            }
+        }
+        if !dup_id {
+            identifiers.push(r.identifier.clone())
+        }
+        for hint in r.hints.clone() {
+            hints.push(hint.clone())
+        }
+    }
+    if authors.len() == 0u64 || identifiers.len() == 0u64 {
+        return out
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([KindEmojiSet])
+    filter.authors = .Some(authors.clone())
+    let tags = nostr.TagMap.new()
+    tags.entries.insert("d".clone(), identifiers.clone())
+    filter.tags = .Some(tags)
+    let fetch_relays = merge_relays([relays.clone(), hints.clone()])
+    let events: Vec<nostr.Event> = try { pool.fetch(fetch_relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let newest_keys: Vec<str> = []
+    let newest_events: Vec<nostr.Event> = []
+    for ev in events.clone() {
+        if ev.kind != KindEmojiSet || !ev.verify_id_and_signature() {
+            continue
+        }
+        let d = tag_first_value(ev.tags.items.clone(), "d".clone())
+        let key = emoji_set_address(ev.pubkey, d.clone())
+        let wanted = false
+        for r in refs.clone() {
+            if emoji_set_address(r.author, r.identifier.clone()) == key {
+                wanted = true
+            }
+        }
+        if !wanted {
+            continue
+        }
+        let idx: Option<u64> = .None
+        let i = 0u64
+        while i < newest_keys.len() {
+            if newest_keys[i] == key {
+                idx = .Some(i)
+            }
+            i += 1u64
+        }
+        match idx {
+            .Some(k) => {
+                if newest_events[k].created_at.secs >= ev.created_at.secs {
+                    continue
+                }
+                newest_events[k] = ev.clone()
+            }
+            .None => {
+                newest_keys.push(key.clone())
+                newest_events.push(ev.clone())
+            }
+        }
+    }
+    for r in refs.clone() {
+        let key = emoji_set_address(r.author, r.identifier.clone())
+        let idx: Option<u64> = .None
+        let i = 0u64
+        while i < newest_keys.len() {
+            if newest_keys[i] == key {
+                idx = .Some(i)
+            }
+            i += 1u64
+        }
+        let ev = match idx {
+            .Some(k) => newest_events[k].clone(),
+            .None => continue,
+        }
+        let emojis = emoji_definitions(ev.clone(), account, signer.clone())
+        if emojis.len() == 0u64 {
+            continue
+        }
+        out.push(EmojiSet {
+            author: r.author,
+            identifier: r.identifier.clone(),
+            address: key.clone(),
+            title: disc_trim(tag_first_value(ev.tags.items.clone(), "title".clone())),
+            emojis: emojis,
+        })
+    }
+    out
+}
+
+/// Resolves the account's NIP-51 emoji list (kind 10030)
+/// and the kind-30030 sets it points at (Go:
+/// EmojiFavorites). Public items come from the tags;
+/// private items from the self-encrypted content. A
+/// missing list yields empty favorites. When the list is
+/// not on the account relays, the discovery set is tried
+/// as a fallback (and then also searched for the sets).
+pub fn Client.emoji_favorites(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, discovery_relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, timeout_ms: u64) -> EmojiFavorites needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let empty = EmojiFavorites { sets: [], addresses: [], emojis: [] }
+    if relays.len() == 0u64 {
+        return empty
+    }
+    let list_filter = nostr.Filter.new()
+    list_filter.kinds = .Some([KindEmojiList])
+    list_filter.authors = .Some([account])
+    let list_ev: Option<nostr.Event> = fetch_newest_disc(mut pool, relays.clone(), list_filter.clone(), timeout_ms, config.clone())
+    let used_discovery = false
+    let list_ev: Option<nostr.Event> = match list_ev.clone() {
+        .Some(ev) => .Some(ev),
+        .None => {
+            if discovery_relays.len() != 0u64 {
+                let merged = merge_relays([relays.clone(), discovery_relays.clone()])
+                let retry: Option<nostr.Event> = fetch_newest_disc(mut pool, merged.clone(), list_filter.clone(), timeout_ms, config.clone())
+                match retry.clone() {
+                    .Some(ev2) => {
+                        used_discovery = true
+                        .Some(ev2)
+                    }
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let list_ev = match list_ev {
+        .Some(ev) => ev,
+        .None => return empty,
+    }
+    let list_tags = emoji_list_tags(list_ev.clone(), account, signer.clone())
+    let list_emojis = emoji_tags_of(list_tags.clone())
+    let set_relays = if used_discovery {
+        merge_relays([relays.clone(), discovery_relays.clone()])
+    } else {
+        relays.clone()
+    }
+    let refs = emoji_set_refs_of(list_tags.clone())
+    let sets = fetch_emoji_sets(mut pool, set_relays.clone(), config.clone(), account, signer.clone(), refs.clone(), timeout_ms)
+    let lists: Vec<Vec<CustomEmoji>> = [list_emojis.clone()]
+    for set in sets.clone() {
+        lists.push(set.emojis.clone())
+    }
+    let addresses: Vec<str> = []
+    for r in refs.clone() {
+        addresses.push(emoji_set_address(r.author, r.identifier.clone()))
+    }
+    EmojiFavorites {
+        sets: sets,
+        addresses: addresses,
+        emojis: dedupe_emoji_lists(lists),
+    }
+}
+
+priv fn contains_emoji_set_address(tags: Vec<nostr.Tag>, address: str) -> bool needs { nostr.Shim } {
+    for tag in tags.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == "a" {
+            match parse_event_address(tag.items[1u64].clone()) {
+                .Some((kind, pk, identifier)) => {
+                    if kind == KindEmojiSet && emoji_set_address(pk, identifier.clone()) == address {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn remove_emoji_set_address(tags: Vec<nostr.Tag>, address: str) -> Vec<nostr.Tag> needs { nostr.Shim } {
+    let out: Vec<nostr.Tag> = []
+    for tag in tags.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == "a" {
+            match parse_event_address(tag.items[1u64].clone()) {
+                .Some((kind, pk, identifier)) => {
+                    if kind == KindEmojiSet && emoji_set_address(pk, identifier.clone()) == address {
+                        continue
+                    }
+                }
+                .None => {}
+            }
+        }
+        out.push(tag.clone())
+    }
+    out
+}
+
+priv fn parse_emoji_pack_naddr(naddr: str) -> Option<nostr.EntityPointer> needs { nostr.Shim } {
+    let decoded: Option<(str, nostr.nip19.Decoded)> = try { .Some(nostr.nip19.decode(disc_trim(naddr.clone()))?) } catch {
+        _ => .None,
+    }
+    let (prefix, data) = match decoded {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if prefix != "naddr" {
+        return .None
+    }
+    match data {
+        .Naddr(ptr) => {
+            if ptr.kind != KindEmojiSet {
+                return .None
+            }
+            .Some(ptr)
+        }
+        _ => .None,
+    }
+}
+
+/// The canonical `30030:<pubkey>:<d>` coordinate of a
+/// kind-30030 naddr (Go: EmojiSetAddressFromNaddr).
+pub fn emoji_set_address_from_naddr(naddr: str) -> str needs { nostr.Shim } fails { Error } {
+    match parse_emoji_pack_naddr(naddr.clone()) {
+        .Some(ptr) => emoji_set_address(ptr.pubkey, ptr.identifier.clone()),
+        .None => fail .Reference,
+    }
+}
+
+/// Adds or removes a kind-30030 set coordinate from the
+/// account's NIP-51 emoji list and republishes it (Go:
+/// SetEmojiPackFavorite). The newest list is edited in
+/// place: public tags are preserved, private items are
+/// decrypted, edited, and re-encrypted. A list whose
+/// private content cannot be decrypted fails untouched
+/// (false), because publishing a replacement would drop
+/// the user's private favorites. Returns whether the list
+/// now reflects the requested state (an already-matching
+/// state is a successful no-op).
+pub fn Client.set_emoji_pack_favorite(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, naddr: str, favorite: bool, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    if relays.len() == 0u64 {
+        return false
+    }
+    let pointer = match parse_emoji_pack_naddr(naddr.clone()) {
+        .Some(ptr) => ptr,
+        .None => return false,
+    }
+    let address = emoji_set_address(pointer.pubkey, pointer.identifier.clone())
+    let list_filter = nostr.Filter.new()
+    list_filter.kinds = .Some([KindEmojiList])
+    list_filter.authors = .Some([account])
+    let fetched: Option<nostr.Event> = fetch_newest_disc(mut pool, relays.clone(), list_filter, timeout_ms, config.clone())
+    let list_ev: nostr.Event = match fetched.clone() {
+        .Some(ev) => ev,
+        .None => {
+            if !favorite {
+                return true
+            }
+            nostr.Event.new()
+        }
+    }
+    let public_tags = list_ev.tags.items.clone()
+    let private_tags: Vec<nostr.Tag> = []
+    let content = list_ev.content.clone()
+    if disc_trim(content.clone()).len() != 0u64 {
+        let plain: Option<str> = try { .Some(signer.decrypt(content.clone(), account)?) } catch {
+            _ => .None,
+        }
+        let plain = match plain {
+            .Some(p) => p,
+            .None => return false,
+        }
+        let parsed = parse_private_tags(plain.clone())
+        let parsed = match parsed {
+            .Some(v) => v,
+            .None => return false,
+        }
+        private_tags = parsed
+    }
+    let public_has = contains_emoji_set_address(public_tags.clone(), address.clone())
+    let private_has = contains_emoji_set_address(private_tags.clone(), address.clone())
+    if favorite {
+        if public_has || private_has {
+            return true
+        }
+        let tag_items: Vec<str> = ["a".clone(), address.clone()]
+        for relay in pointer.relays.clone() {
+            let hint = disc_trim(relay.clone())
+            if hint.len() != 0u64 && nostr.is_valid_relay_url(hint.clone()) {
+                tag_items.push(nostr.normalize_url(hint.clone()))
+            }
+        }
+        public_tags.push(nostr.Tag { items: tag_items })
+    } else {
+        if !public_has && !private_has {
+            return true
+        }
+        public_tags = remove_emoji_set_address(public_tags.clone(), address.clone())
+        if private_has {
+            private_tags = remove_emoji_set_address(private_tags.clone(), address.clone())
+            if private_tags.len() == 0u64 {
+                content = "".clone()
+            } else {
+                let encrypted: Option<str> = try { .Some(signer.encrypt(encode_tags_json(private_tags.clone()), account)?) } catch {
+                    _ => .None,
+                }
+                let encrypted = match encrypted {
+                    .Some(v) => v,
+                    .None => return false,
+                }
+                content = encrypted
+            }
+        }
+    }
+    let at_ms = if at.v == 0i64 {
+        nostr.Timestamp.now().secs * 1000i64
+    } else {
+        at.v
+    }
+    let created_at = at_ms / 1000i64
+    if list_ev.created_at.secs >= created_at {
+        created_at = list_ev.created_at.secs + 1i64
+    }
+    let ev = nostr.Event.new()
+    ev.kind = KindEmojiList
+    ev.pubkey = account
+    ev.created_at = nostr.Timestamp { secs: created_at }
+    ev.tags = nostr.Tags { items: public_tags.clone() }
+    ev.content = content.clone()
+    let signed: bool = try { signer.sign_event(mut ev)?; true } catch {
+        _ => false,
+    }
+    if !signed {
+        return false
+    }
+    publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone())
+}

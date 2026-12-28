@@ -1,0 +1,301 @@
+// Emoji list tests: set preview parsing, pack address
+// parsing, live resolution of list+sets (including the
+// private NIP-44 array), and favorite toggling. Adapted
+// from Go's emoji_favorites_test.go vectors.
+namespace concord.client
+
+priv fn em_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn em_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn em_signed_event(sk: nostr.SecretKey, kind: nostr.Kind, tags: Vec<nostr.Tag>, content: str, created: i64) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let ev = nostr.Event.new()
+    ev.kind = kind
+    ev.pubkey = sk.public_key()
+    ev.created_at = nostr.Timestamp { secs: created }
+    ev.tags = nostr.Tags { items: tags.clone() }
+    ev.content = content.clone()
+    ev.id = ev.get_id()
+    ev.sign(sk)?
+    ev
+}
+
+priv fn em_tag(items: Vec<str>) -> nostr.Tag {
+    nostr.Tag { items: items.clone() }
+}
+
+test "emoji set from event and pack address parsing" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let pack = em_key(82u8)
+        let ev: Option<nostr.Event> = try { .Some(em_signed_event(pack.clone(), KindEmojiSet, [em_tag(["d".clone(), "cats".clone()]), em_tag(["title".clone(), "Cats".clone()]), em_tag(["emoji".clone(), "cat".clone(), "https://example.com/cat.png".clone()])], "".clone(), 100i64)?) } catch {
+            _ => .None,
+        }
+        let ev = match ev {
+            .Some(e) => e,
+            .None => return,
+        }
+        match emoji_set_from_event(ev.clone()) {
+            .Some(set) => {
+                assert set.title == "Cats"
+                assert set.identifier == "cats"
+                assert set.author == pack.public_key()
+                assert set.address == emoji_set_address(pack.public_key(), "cats".clone())
+                assert set.emojis.len() == 1u64
+                assert set.emojis[0u64].shortcode == "cat"
+            }
+            .None => { assert false },
+        }
+        // Wrong kind, missing d, and no valid emoji all refuse.
+        let wrong_kind: Option<nostr.Event> = try { .Some(em_signed_event(pack.clone(), KindEmojiList, [em_tag(["d".clone(), "cats".clone()]), em_tag(["emoji".clone(), "cat".clone(), "https://example.com/cat.png".clone()])], "".clone(), 100i64)?) } catch {
+            _ => .None,
+        }
+        match wrong_kind {
+            .Some(e2) => match emoji_set_from_event(e2.clone()) {
+                .Some(_s) => { assert false },
+                .None => {}
+            },
+            .None => { assert false },
+        }
+        let no_d: Option<nostr.Event> = try { .Some(em_signed_event(pack.clone(), KindEmojiSet, [em_tag(["emoji".clone(), "cat".clone(), "https://example.com/cat.png".clone()])], "".clone(), 100i64)?) } catch {
+            _ => .None,
+        }
+        match no_d {
+            .Some(e3) => match emoji_set_from_event(e3.clone()) {
+                .Some(_s) => { assert false },
+                .None => {}
+            },
+            .None => { assert false },
+        }
+        let bad_url: Option<nostr.Event> = try { .Some(em_signed_event(pack.clone(), KindEmojiSet, [em_tag(["d".clone(), "cats".clone()]), em_tag(["emoji".clone(), "cat".clone(), "ftp://example.com/cat.png".clone()])], "".clone(), 100i64)?) } catch {
+            _ => .None,
+        }
+        match bad_url {
+            .Some(e4) => match emoji_set_from_event(e4.clone()) {
+                .Some(_s) => { assert false },
+                .None => {}
+            },
+            .None => { assert false },
+        }
+        // Pack address derivation + refusals.
+        let naddr = nostr.nip19.encode_naddr(pack.public_key(), KindEmojiSet, "cats".clone(), ["wss://pack.example".clone()])
+        let addr: Option<str> = try { .Some(emoji_set_address_from_naddr(naddr.clone())?) } catch {
+            _ => .None,
+        }
+        match addr {
+            .Some(a) => assert a == emoji_set_address(pack.public_key(), "cats".clone()),
+            .None => { assert false },
+        }
+        let wrong_kind_naddr = nostr.nip19.encode_naddr(pack.public_key(), KindEmojiList, "cats".clone(), [])
+        let wrong_refused: bool = try { emoji_set_address_from_naddr(wrong_kind_naddr.clone())?; false } catch {
+            _ => true,
+        }
+        assert wrong_refused
+        // Private tag array codec round-trip.
+        let tags: Vec<nostr.Tag> = [em_tag(["emoji".clone(), "secret".clone(), "https://example.com/secret.png".clone()]), em_tag(["a".clone(), "30030:abc:cats".clone()])]
+        let encoded = encode_tags_json(tags.clone())
+        match parse_private_tags(encoded.clone()) {
+            .Some(parsed) => {
+                assert parsed.len() == 2u64
+                assert parsed[0u64].items[1u64] == "secret"
+                assert parsed[1u64].items[1u64] == "30030:abc:cats"
+            }
+            .None => { assert false },
+        }
+        match parse_private_tags("not json".clone()) {
+            .Some(_v) => { assert false },
+            .None => {}
+        }
+    }
+}
+
+// Live resolution (opt-in via BLOOD_LIVE_RELAY): list +
+// sets flatten in order with dedupe, private items decrypt.
+test "live emoji favorites resolve list and sets" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+        if relay.len() == 0u64 {
+            return
+        }
+        let account_key = nostr.SecretKey.generate()?
+        let account_copy = match nostr.SecretKey.from_slice(account_key.bytes()) {
+            .Some(copy) => copy,
+            .None => return,
+        }
+        let account = account_key.public_key()
+        let pack_author = nostr.SecretKey.generate()?
+        let pack_pub = pack_author.public_key()
+        let signer = nostr.KeySigner.new(move account_copy)
+        let c = new_client(default_config())?
+        let coordinate = emoji_set_address(pack_pub, "cats".clone())
+        let list_ev = em_signed_event(account_key.clone(), KindEmojiList, [
+            em_tag(["emoji".clone(), "listonly".clone(), "https://example.com/list.png".clone()]),
+            em_tag(["a".clone(), coordinate.clone(), "wss://pack.example".clone()]),
+            em_tag(["a".clone(), coordinate.clone()]),
+            em_tag(["a".clone(), "not-an-address".clone()]),
+            em_tag(["a".clone(), "30030:not-a-key:cats".clone()]),
+        ], "".clone(), 100i64)?
+        let old_set = em_signed_event(pack_author.clone(), KindEmojiSet, [
+            em_tag(["d".clone(), "cats".clone()]),
+            em_tag(["title".clone(), "Old cats".clone()]),
+            em_tag(["emoji".clone(), "old".clone(), "https://example.com/old.png".clone()]),
+        ], "".clone(), 50i64)?
+        let new_set = em_signed_event(pack_author.clone(), KindEmojiSet, [
+            em_tag(["d".clone(), "cats".clone()]),
+            em_tag(["title".clone(), "Cats".clone()]),
+            em_tag(["emoji".clone(), "cat".clone(), "https://example.com/cat.png".clone()]),
+            em_tag(["emoji".clone(), "listonly".clone(), "https://example.com/ignored.png".clone()]),
+        ], "".clone(), 100i64)?
+        let pool = nostr.transport.Pool.new()
+        let published = publish_to_relays(mut pool, [relay.clone()], list_ev.clone(), 20000u64, em_config())
+            && publish_to_relays(mut pool, [relay.clone()], old_set.clone(), 20000u64, em_config())
+            && publish_to_relays(mut pool, [relay.clone()], new_set.clone(), 20000u64, em_config())
+        let favorites: Option<EmojiFavorites> = .Some(c.emoji_favorites(mut pool, [relay.clone()], [], em_config(), account, signer.clone(), 20000u64))
+        // Private list form: content is the self-encrypted
+        // tag array carrying the same account's secret emoji.
+        let private_plain = encode_tags_json([em_tag(["emoji".clone(), "secret".clone(), "https://example.com/secret.png".clone()])])
+        let private_content: Option<str> = try { .Some(signer.encrypt(private_plain.clone(), account)?) } catch {
+            _ => .None,
+        }
+        let private_published = false
+        match private_content.clone() {
+            .Some(content) => {
+                let priv_list: Option<nostr.Event> = try { .Some(em_signed_event(account_key.clone(), KindEmojiList, [], content.clone(), 200i64)?) } catch {
+                    _ => .None,
+                }
+                match priv_list {
+                    .Some(ev) => private_published = publish_to_relays(mut pool, [relay.clone()], ev.clone(), 20000u64, em_config()),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let private_favorites: Option<EmojiFavorites> = .Some(c.emoji_favorites(mut pool, [relay.clone()], [], em_config(), account, signer.clone(), 20000u64))
+        pool.close("test")
+        assert published
+        assert private_published
+        match favorites {
+            .Some(fav) => {
+                assert fav.sets.len() == 1u64
+                assert fav.sets[0u64].title == "Cats"
+                assert fav.sets[0u64].identifier == "cats"
+                assert fav.sets[0u64].author == pack_pub
+                assert fav.addresses.len() == 1u64
+                assert fav.addresses[0u64] == coordinate
+                assert fav.emojis.len() == 2u64
+                assert fav.emojis[0u64].shortcode == "listonly"
+                assert fav.emojis[0u64].url == "https://example.com/list.png"
+                assert fav.emojis[1u64].shortcode == "cat"
+            }
+            .None => { assert false },
+        }
+        match private_favorites {
+            .Some(fav) => {
+                // Newest list (created 200) wins: only the
+                // private definition remains.
+                assert fav.emojis.len() == 1u64
+                assert fav.emojis[0u64].shortcode == "secret"
+                assert fav.addresses.len() == 0u64
+            }
+            .None => { assert false },
+        }
+        let _ = account_key
+    }
+}
+
+// Live favorite toggling (opt-in via BLOOD_LIVE_RELAY):
+// star creates the list with the hint kept, unstar removes
+// it, private items survive both directions.
+test "live set emoji pack favorite toggles" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let account_key = nostr.SecretKey.generate()?
+            let account_copy = match nostr.SecretKey.from_slice(account_key.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let account = account_key.public_key()
+            let pack_author = nostr.SecretKey.generate()?
+            let pack_pub = pack_author.public_key()
+            let signer = nostr.KeySigner.new(move account_copy)
+            let c = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            let naddr = nostr.nip19.encode_naddr(pack_pub, KindEmojiSet, "cats".clone(), ["wss://pack.example".clone()])
+            let address = emoji_set_address(pack_pub, "cats".clone())
+            // Seed a list with a public emoji and a private
+            // secret emoji, created_at 100.
+            let private_plain = encode_tags_json([em_tag(["emoji".clone(), "secret".clone(), "https://example.com/secret.png".clone()])])
+            let seeded = false
+            let enc: Option<str> = try { .Some(signer.encrypt(private_plain.clone(), account)?) } catch {
+                _ => .None,
+            }
+            match enc.clone() {
+                .Some(content) => {
+                    let list_ev: Option<nostr.Event> = try { .Some(em_signed_event(account_key.clone(), KindEmojiList, [em_tag(["emoji".clone(), "public".clone(), "https://example.com/public.png".clone()])], content.clone(), 100i64)?) } catch {
+                        _ => .None,
+                    }
+                    match list_ev {
+                        .Some(ev) => seeded = publish_to_relays(mut pool, [relay.clone()], ev.clone(), 20000u64, em_config()),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let favorited: bool = c.set_emoji_pack_favorite(mut pool, [relay.clone()], em_config(), account, naddr.clone(), true, concord.wire.Millis { v: 1700000000000i64 }, signer.clone(), 20000u64)
+            let after_fav: Option<EmojiFavorites> = .Some(c.emoji_favorites(mut pool, [relay.clone()], [], em_config(), account, signer.clone(), 20000u64))
+            let unfavorited: bool = c.set_emoji_pack_favorite(mut pool, [relay.clone()], em_config(), account, naddr.clone(), false, concord.wire.Millis { v: 1700000001000i64 }, signer.clone(), 20000u64)
+            let after_unfav: Option<EmojiFavorites> = .Some(c.emoji_favorites(mut pool, [relay.clone()], [], em_config(), account, signer.clone(), 20000u64))
+            pool.close("test")
+            assert seeded
+            assert favorited
+            assert unfavorited
+            match after_fav {
+                .Some(fav) => {
+                    assert fav.addresses.len() == 1u64
+                    assert fav.addresses[0u64] == address
+                    // Private items and the public emoji survive.
+                    let has_public = false
+                    let has_secret = false
+                    for e in fav.emojis.clone() {
+                        if e.shortcode == "public" {
+                            has_public = true
+                        }
+                        if e.shortcode == "secret" {
+                            has_secret = true
+                        }
+                    }
+                    assert has_public
+                    assert has_secret
+                }
+                .None => { assert false },
+            }
+            match after_unfav {
+                .Some(fav) => {
+                    assert fav.addresses.len() == 0u64
+                    let has_secret = false
+                    for e in fav.emojis.clone() {
+                        if e.shortcode == "secret" {
+                            has_secret = true
+                        }
+                    }
+                    assert has_secret
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}
