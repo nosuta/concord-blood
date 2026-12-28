@@ -6,5 +6,6 @@ Package {
         Dep { name: "concord.community", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.stream", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.ephemeral", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.join", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

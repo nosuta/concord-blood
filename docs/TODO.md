@@ -235,8 +235,11 @@ are this repo's gate (see AGENTS.md).
       Control/Guestbook application paths, grouped-member and other
       read views), as did the Client registry (`client/registry.blood`:
       Config normalization, local keyring, session registration and
-      lookup). Remaining: event bus, store persistence/warm-open
-      caches, Run loops, external signers, and chat-plane fold.
+      lookup), as did the event bus (`client/events.blood`: the closed
+      ClientEvent payload set and the value Bus with poll/drop/close
+      semantics, wired into Client). Remaining: store
+      persistence/warm-open caches, Run loops, external signers,
+      Session event emission, and chat-plane fold.
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior.

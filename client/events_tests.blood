@@ -1,0 +1,124 @@
+// Event bus tests: fan-out, drop-on-full accounting, poll
+// draining, unsubscribe/close semantics, and Client wiring.
+namespace concord.client
+
+priv fn timer_ev(secs: u64) -> ClientEvent {
+    .Timer(TimerEvent {
+        community: [0u8; 32],
+        channel: [0u8; 32],
+        author: nostr.ZeroPK,
+        timer_seconds: secs,
+        at: concord.wire.Millis { v: 0i64 },
+    })
+}
+
+priv fn ready_ev() -> ClientEvent {
+    .Ready(ReadyEvent {
+        community: [0u8; 32],
+        account: nostr.ZeroPK,
+        members: [],
+        channels: [],
+    })
+}
+
+test "bus delivers and drops on full buffers" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let b = new_bus()
+        let s1 = b.subscribe(2u64)
+        // A buffer below 1 is raised to 1.
+        let s2 = b.subscribe(0u64)
+        assert b.subscriber_count() == 2u64
+
+        let d0 = b.publish(timer_ev(1u64))
+        assert d0.len() == 0u64
+        assert b.buffered_events() == 2u64
+
+        // The second publish overflows only the capacity-1 queue.
+        let d1 = b.publish(timer_ev(2u64))
+        assert d1.len() == 1u64
+        assert b.dropped_count() == 1u64
+
+        let got1 = b.poll(s1)
+        assert got1.len() == 2u64
+        match got1[0u64].clone() {
+            .Timer(t) => assert t.timer_seconds == 1u64,
+            _ => { assert false },
+        }
+        match got1[1u64].clone() {
+            .Timer(t) => assert t.timer_seconds == 2u64,
+            _ => { assert false },
+        }
+        // Polling drains the queue.
+        assert b.poll(s1).len() == 0u64
+
+        let got2 = b.poll(s2)
+        assert got2.len() == 1u64
+        match got2[0u64].clone() {
+            .Timer(t) => assert t.timer_seconds == 1u64,
+            _ => { assert false },
+        }
+
+        b.reset_dropped()
+        assert b.dropped_count() == 0u64
+    }
+}
+
+test "bus unsubscribe and close" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let b = new_bus()
+        let sa = b.subscribe(4u64)
+        let sb = b.subscribe(4u64)
+        let _ = b.publish(timer_ev(1u64))
+
+        assert b.unsubscribe(sa)
+        assert !b.unsubscribe(sa)
+        assert !b.is_subscribed(sa)
+        assert b.subscriber_count() == 1u64
+
+        let _ = b.publish(timer_ev(2u64))
+        // The unsubscribed queue keeps only what arrived before.
+        let got_a = b.poll(sa)
+        assert got_a.len() == 1u64
+        match got_a[0u64].clone() {
+            .Timer(t) => assert t.timer_seconds == 1u64,
+            _ => { assert false },
+        }
+        assert b.poll(sb).len() == 2u64
+
+        b.close_bus()
+        assert b.is_closed()
+        assert b.subscriber_count() == 0u64
+        // Publishing on a closed bus is a silent no-op.
+        assert b.publish(timer_ev(3u64)).len() == 0u64
+        assert b.dropped_count() == 0u64
+
+        // Subscribing to a closed bus starts closed, not live.
+        let late = b.subscribe(1u64)
+        assert !b.is_subscribed(late)
+        assert b.poll(late).len() == 0u64
+        b.close_bus()
+    }
+}
+
+test "client bus wiring" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let c = new_client(default_config())?
+        let sid = c.subscribe_default()
+        assert c.bus.subscriber_count() == 1u64
+
+        let dropped = c.publish_event(ready_ev())
+        assert dropped.len() == 0u64
+        let got = c.poll_events(sid)
+        assert got.len() == 1u64
+        match got[0u64].clone() {
+            .Ready(r) => assert r.members.len() == 0u64,
+            _ => { assert false },
+        }
+
+        // Closing the client retires its bus.
+        c.close_client()
+        assert c.bus.is_closed()
+        assert c.publish_event(ready_ev()).len() == 0u64
+        assert c.poll_events(sid).len() == 0u64
+    }
+}

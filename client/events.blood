@@ -1,0 +1,471 @@
+// Event bus and event payloads. Ported from
+// ../concord-go/client/events.go.
+//
+// Blood adaptation: Go's channel-backed Bus becomes a value Bus
+// holding per-subscriber queues. Delivery is by poll: publish
+// appends to each live subscriber queue up to its capacity and
+// returns the events dropped for full queues (Go invokes a drop
+// callback and counts Dropped; the callback rides the task-based
+// frontend wiring). The payload structs mirror Go's closed Event
+// set; the emoji/media/thread/DM behaviors that produce them land
+// in their own slices.
+namespace concord.client
+
+/// A NIP-30 custom emoji definition (`:shortcode:` to image URL),
+/// carried by chat and reaction events (Go: CustomEmoji).
+pub struct CustomEmoji {
+    pub shortcode: str,
+    pub url: str,
+}
+
+/// A NIP-92 `imeta` attachment carried by a chat message
+/// (Go: MediaAttachment).
+pub struct MediaAttachment {
+    pub url: str,
+    pub mime: str,
+    pub name: str,
+    pub size: u64,
+    pub dim: str,
+    pub blurhash: str,
+    pub algorithm: str,
+    pub key: str,
+    pub nonce: str,
+    pub hash: str,
+    pub fallbacks: Vec<str>,
+}
+
+/// One opened kind-1111 threaded reply (Go: ThreadReply).
+pub struct ThreadReply {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub content: str,
+    pub at: concord.wire.Millis,
+    pub expires_at: nostr.Timestamp,
+    pub id: nostr.ID,
+    pub root: nostr.ID,
+    pub parent: nostr.ID,
+    pub root_author: nostr.PubKey,
+    pub parent_author: nostr.PubKey,
+    pub quote_id: nostr.ID,
+    pub quote_author: nostr.PubKey,
+    pub emojis: Vec<CustomEmoji>,
+    pub media: Vec<MediaAttachment>,
+    pub mentions_everyone: bool,
+    pub tags: nostr.Tags,
+}
+
+/// One direct message (Go: DmMessage).
+pub struct DmMessage {
+    pub id: nostr.ID,
+    pub wrap_id: nostr.ID,
+    pub peer: nostr.PubKey,
+    pub author: nostr.PubKey,
+    pub recipient: nostr.PubKey,
+    pub content: str,
+    pub at: concord.wire.Millis,
+    pub outgoing: bool,
+}
+
+/// One chat message opened from a channel's stream
+/// (Go: MessageEvent). expires_at is the NIP-40 deadline in unix
+/// seconds, or zero for a durable message.
+pub struct MessageEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub content: str,
+    pub at: concord.wire.Millis,
+    pub expires_at: nostr.Timestamp,
+    pub quote_id: nostr.ID,
+    pub quote_author: nostr.PubKey,
+    pub subject: str,
+    pub emojis: Vec<CustomEmoji>,
+    pub media: Vec<MediaAttachment>,
+    pub rumor: nostr.Event,
+    pub role_mentions: Vec<concord.community.RoleMention>,
+    pub mentions_everyone: bool,
+}
+
+/// One live kind-1111 threaded reply (Go: ThreadReplyEvent).
+pub struct ThreadReplyEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub reply: ThreadReply,
+}
+
+/// One NIP-25 reaction added to or retracted from a message
+/// (Go: ReactionEvent).
+pub struct ReactionEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub target: nostr.ID,
+    pub author: nostr.PubKey,
+    pub id: nostr.ID,
+    pub key: str,
+    pub url: str,
+    pub at: concord.wire.Millis,
+    pub removed: bool,
+}
+
+/// An epoch advance: the session adopted new root material
+/// (Go: RefoundedEvent). sever marks a containment rotation.
+pub struct RefoundedEvent {
+    pub community: [u8; 32],
+    pub epoch: u64,
+    pub removed: Vec<nostr.PubKey>,
+    pub sever: bool,
+}
+
+/// The owner published a dissolution tombstone (Go: DissolvedEvent).
+pub struct DissolvedEvent {
+    pub community: [u8; 32],
+    pub owner: nostr.PubKey,
+}
+
+/// A CORD-08 timer notice (Go: TimerEvent).
+pub struct TimerEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub timer_seconds: u64,
+    pub at: concord.wire.Millis,
+}
+
+/// One accepted CORD-07 voice presence announcement
+/// (Go: PresenceEvent).
+pub struct PresenceEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub joined: bool,
+    pub identity: str,
+    pub broker: str,
+    pub at: concord.wire.Millis,
+    pub verified: bool,
+    pub transport: str,
+    pub endpoint: str,
+    pub relay: str,
+    pub other_transport: bool,
+}
+
+/// One accepted typing indicator (Go: TypingEvent).
+pub struct TypingEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub until: concord.wire.Millis,
+    pub at: concord.wire.Millis,
+}
+
+/// A coalesced Guestbook change (Go: MembershipEvent).
+pub struct MembershipEvent {
+    pub community: [u8; 32],
+    pub member: nostr.PubKey,
+    pub present: bool,
+    pub kicked: bool,
+    pub at: concord.wire.Millis,
+    pub rumor: nostr.Event,
+}
+
+/// One accepted Control Plane edition (Go: EditionEvent).
+pub struct EditionEvent {
+    pub community: [u8; 32],
+    pub entry: concord.community.AuditEntry,
+}
+
+/// The outcome of a differential sync pass (Go: SyncEvent).
+/// channel is the zero id for a full/state sync.
+pub struct SyncEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub stored: u64,
+    pub cursor: nostr.Timestamp,
+}
+
+/// Kind-0 metadata was refreshed for these pubkeys (Go: ProfilesEvent).
+pub struct ProfilesEvent {
+    pub pubkeys: Vec<nostr.PubKey>,
+}
+
+/// A fresh fold of the community's CORD-09 Join Inbox
+/// (Go: JoinInboxEvent).
+pub struct JoinInboxEvent {
+    pub account: nostr.PubKey,
+    pub community: [u8; 32],
+    pub epoch: u64,
+    pub inbox: nostr.PubKey,
+    pub view: concord.join.InboxView,
+}
+
+/// A session is open with its initial views computed
+/// (Go: ReadyEvent).
+pub struct ReadyEvent {
+    pub community: [u8; 32],
+    pub account: nostr.PubKey,
+    pub members: Vec<nostr.PubKey>,
+    pub channels: Vec<concord.community.ChannelMetadata>,
+}
+
+/// One direct message opened, sent, or received (Go: DmEvent).
+pub struct DmEvent {
+    pub account: nostr.PubKey,
+    pub peer: nostr.PubKey,
+    pub message: DmMessage,
+}
+
+/// A recoverable failure (Go: ErrorEvent; the error text rides
+/// as a string in Blood).
+pub struct ErrorEvent {
+    pub community: [u8; 32],
+    pub op: str,
+    pub err: str,
+}
+
+/// A voice directive observed in a call (Go: DirectiveEvent).
+pub struct DirectiveEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub target: nostr.PubKey,
+    pub verb: str,
+    pub to: Option<[u8; 32]>,
+    pub at: concord.wire.Millis,
+}
+
+/// A previously shown message was withdrawn (Go: MessageRetractedEvent).
+pub struct MessageRetractedEvent {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub id: nostr.ID,
+    pub author: nostr.PubKey,
+}
+
+/// Everything the engine publishes to a frontend (Go: Event).
+/// The variant set is closed; producers are internal.
+pub enum ClientEvent {
+    Message(MessageEvent),
+    ThreadReply(ThreadReplyEvent),
+    Reaction(ReactionEvent),
+    Refounded(RefoundedEvent),
+    Dissolved(DissolvedEvent),
+    Timer(TimerEvent),
+    Presence(PresenceEvent),
+    Typing(TypingEvent),
+    Membership(MembershipEvent),
+    Edition(EditionEvent),
+    Sync(SyncEvent),
+    Profiles(ProfilesEvent),
+    JoinInbox(JoinInboxEvent),
+    Ready(ReadyEvent),
+    Dm(DmEvent),
+    Error(ErrorEvent),
+    Directive(DirectiveEvent),
+    MessageRetracted(MessageRetractedEvent),
+}
+
+/// One bus consumer's queue (Go: Subscription's channel).
+pub struct SubscriptionState {
+    pub id: u64,
+    pub capacity: u64,
+    pub queue: Vec<ClientEvent>,
+    pub closed: bool,
+}
+
+/// The fan-out bus: subscriber queues, the drop count, and the
+/// retired flag (Go: Bus).
+pub struct Bus {
+    pub subs: Vec<SubscriptionState>,
+    pub next_id: u64,
+    pub dropped: u64,
+    pub closed: bool,
+}
+
+/// An empty event bus (Go: NewBus).
+pub fn new_bus() -> Bus {
+    Bus {
+        subs: [],
+        next_id: 1u64,
+        dropped: 0u64,
+        closed: false,
+    }
+}
+
+priv fn bus_find(b: Bus, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < b.subs.len() {
+        if b.subs[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Registers a consumer with the given buffer and returns its id
+/// (Go: Bus.Subscribe). A buffer below 1 becomes 1. On a closed
+/// bus the subscription starts closed, so a frontend re-subscribes
+/// to the replacement engine instead of hanging.
+pub fn Bus.subscribe(mut b: Bus, buffer: u64) -> u64 {
+    let capacity: u64 = if buffer < 1u64 { 1u64 } else { buffer }
+    let id = b.next_id
+    b.next_id += 1u64
+    b.subs.push(SubscriptionState {
+        id: id,
+        capacity: capacity,
+        queue: [],
+        closed: b.closed,
+    })
+    id
+}
+
+/// Drains one subscriber's queued events (Go: receiving on
+/// Subscription.Events; buffered events remain readable after
+/// the subscription or bus closes). Unknown ids drain empty.
+pub fn Bus.poll(mut b: Bus, id: u64) -> Vec<ClientEvent> {
+    match bus_find(b.clone(), id) {
+        .Some(idx) => {
+            let drained = b.subs[idx].queue.clone()
+            b.subs[idx].queue = []
+            drained
+        }
+        .None => [],
+    }
+}
+
+/// Detaches one subscription (Go: Subscription.Close). Idempotent
+/// in effect: a second call reports false. Buffered events stay
+/// drainable through poll.
+pub fn Bus.unsubscribe(mut b: Bus, id: u64) -> bool {
+    match bus_find(b.clone(), id) {
+        .Some(idx) => {
+            if b.subs[idx].closed {
+                return false
+            }
+            b.subs[idx].closed = true
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Whether a subscription id is live (present and not closed).
+pub fn Bus.is_subscribed(b: Bus, id: u64) -> bool {
+    let i = 0u64
+    while i < b.subs.len() {
+        if b.subs[i].id == id {
+            return !b.subs[i].closed
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Delivers an event to every live subscriber without blocking
+/// (Go: Bus.Publish). Returns the events dropped for full
+/// subscriber queues, one entry per full queue; each drop also
+/// increments the dropped count. A closed bus drops silently.
+pub fn Bus.publish(mut b: Bus, ev: ClientEvent) -> Vec<ClientEvent> {
+    let dropped_out: Vec<ClientEvent> = []
+    if b.closed {
+        return dropped_out
+    }
+    let i = 0u64
+    while i < b.subs.len() {
+        if !b.subs[i].closed {
+            if b.subs[i].queue.len() < b.subs[i].capacity {
+                b.subs[i].queue.push(ev.clone())
+            } else {
+                b.dropped += 1u64
+                dropped_out.push(ev.clone())
+            }
+        }
+        i += 1u64
+    }
+    dropped_out
+}
+
+/// Retires the bus and ends every subscription (Go: Bus.Close).
+/// Idempotent; buffered events remain drainable through poll.
+pub fn Bus.close_bus(mut b: Bus) -> () {
+    if b.closed {
+        return ()
+    }
+    b.closed = true
+    let i = 0u64
+    while i < b.subs.len() {
+        b.subs[i].closed = true
+        i += 1u64
+    }
+}
+
+/// Whether the bus is retired.
+pub fn Bus.is_closed(b: Bus) -> bool {
+    b.closed
+}
+
+/// How many deliveries were skipped due to full buffers
+/// (Go: Bus.Dropped).
+pub fn Bus.dropped_count(b: Bus) -> u64 {
+    b.dropped
+}
+
+/// Clears the drop count (Go: Bus.ResetDropped).
+pub fn Bus.reset_dropped(mut b: Bus) -> () {
+    b.dropped = 0u64
+}
+
+/// How many live subscriptions the bus holds
+/// (Go: Bus.SubscriberCount).
+pub fn Bus.subscriber_count(b: Bus) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < b.subs.len() {
+        if !b.subs[i].closed {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// How many events wait in subscriber buffers
+/// (Go: Bus.BufferedEvents).
+pub fn Bus.buffered_events(b: Bus) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < b.subs.len() {
+        n += b.subs[i].queue.len()
+        i += 1u64
+    }
+    n
+}
+
+// ---- Client bus wiring ----
+
+/// Opens a bus subscription with the configured default buffer
+/// (Go: Client.Subscribe).
+pub fn Client.subscribe_default(mut c: Client) -> u64 {
+    let buffer = c.config.bus_buffer
+    let bus = c.bus.clone()
+    let id = bus.subscribe(buffer)
+    c.bus = bus
+    id
+}
+
+/// Publishes an event on the client's bus, returning any drops
+/// (Go: Bus.Publish through Client).
+pub fn Client.publish_event(mut c: Client, ev: ClientEvent) -> Vec<ClientEvent> {
+    let bus = c.bus.clone()
+    let dropped_out = bus.publish(ev)
+    c.bus = bus
+    dropped_out
+}
+
+/// Drains one of the client's subscriptions (Go: Subscription.Events).
+pub fn Client.poll_events(mut c: Client, id: u64) -> Vec<ClientEvent> {
+    let bus = c.bus.clone()
+    let drained = bus.poll(id)
+    c.bus = bus
+    drained
+}

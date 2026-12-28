@@ -57,11 +57,13 @@ pub struct AccountRecord {
     pub secret: nostr.SecretKey,
 }
 
-/// The engine facade registry: effective Config, keyring, and the
-/// open sessions, one per (account, community) pair.
+/// The engine facade registry: effective Config, keyring, the
+/// event bus, and the open sessions, one per (account, community)
+/// pair.
 pub struct Client {
     pub config: Config,
     pub accounts: Vec<AccountRecord>,
+    pub bus: Bus,
     pub sessions: Vec<Session>,
     pub closed: bool,
 }
@@ -82,6 +84,7 @@ pub fn new_client(config: Config) -> Client fails { Error } {
     Client {
         config: cfg,
         accounts: [],
+        bus: new_bus(),
         sessions: [],
         closed: false,
     }
@@ -326,14 +329,17 @@ pub fn Client.remove_session(mut c: Client, account: nostr.PubKey, community_id:
     }
 }
 
-/// Closes the registry and drops every registered session
-/// (Go: Client.Close, minus bus/store teardown). Idempotent.
-/// Handed-out Session values are independent Blood copies and
-/// are not marked by this call.
+/// Closes the registry, retires the bus, and drops every
+/// registered session (Go: Client.Close, minus store teardown).
+/// Idempotent. Handed-out Session values are independent Blood
+/// copies and are not marked by this call.
 pub fn Client.close_client(mut c: Client) -> () {
     if c.closed {
         return ()
     }
     c.closed = true
     c.sessions = []
+    let bus = c.bus.clone()
+    bus.close_bus()
+    c.bus = bus
 }

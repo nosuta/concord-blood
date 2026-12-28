@@ -5,7 +5,8 @@
 // application paths and read views; the Client registry (Config,
 // local keyring, session registration) lives in registry.blood.
 // Deferred to follow-up slices (documented at their Go sites):
-// the event bus, store persistence and warm-open caches beyond
+// Session event emission onto the bus (events.blood), store
+// persistence and warm-open caches beyond
 // State.snapshot, the Run subscription loops over the relay pool,
 // chat application (messages/threads/reactions/latest/frontiers),
 // presence and typing folds, writer held-post rejudgement, key
