@@ -1,0 +1,186 @@
+// Ported from ../concord-go/pkg/community/roster_ops_test.go and
+// fold_test.go (TestRolePositionZeroRefused), adapted to drive the
+// Roster directly: the Go tests go through State.ApplyEdition,
+// whose Fold authorization lands in the next slice
+// (TestRoleAndGrantOutrank and TestAuditLog stay there).
+namespace concord.community
+
+priv fn roster_owner_key() -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 1u8
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn roster_member_key() -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = 2u8
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn roster_first_byte_id(first: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0u64] = first
+    out
+}
+
+test "role rumor round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = roster_owner_key().public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let role_id = new_role_id()?
+        let role = Role {
+            role_id: role_id,
+            name: "mods".clone(),
+            position: 5u32,
+            permissions: PermManageRoles | PermKick,
+            scope_server: true,
+            scope_chan: [0u8; 32],
+            color: 3u32,
+            rank_key: "".clone(),
+            display: false,
+            mentionable: false,
+            deleted: false,
+        }
+        let rumor = role_rumor(owner, role.clone(), 1u64, .None, .None, nostr.Timestamp { secs: 1i64 })?
+        let edition = parse_edition(rumor)?
+        roster.apply(edition)?
+        let folded = roster.roles()
+        assert folded.len() == 1u64
+        assert folded[0u64] == role
+
+        // A channel-scoped role keeps its channel binding.
+        let channel_id = roster_first_byte_id(0xabu8)
+        let scoped_role = Role {
+            role_id: roster_first_byte_id(0x99u8),
+            name: "channel-mod".clone(),
+            position: 6u32,
+            permissions: 0u64,
+            scope_server: false,
+            scope_chan: channel_id,
+            color: 0u32,
+            rank_key: "".clone(),
+            display: false,
+            mentionable: false,
+            deleted: false,
+        }
+        let scoped = role_rumor(owner, scoped_role, 1u64, .None, .None, nostr.Timestamp { secs: 2i64 })?
+        roster.apply(parse_edition(scoped)?)?
+        let found = false
+        for r in roster.roles() {
+            if r.role_id == roster_first_byte_id(0x99u8) {
+                found = r.scope_chan == channel_id && !r.scope_server
+            }
+        }
+        assert found
+    }
+}
+
+test "grant rumor round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = roster_owner_key().public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let member = roster_member_key().public_key()
+        let role_id = roster_first_byte_id(0xb1u8)
+        let role_rumor_ev = role_rumor(owner, Role {
+            role_id: role_id,
+            name: "mods".clone(),
+            position: 5u32,
+            permissions: PermBan,
+            scope_server: false,
+            scope_chan: [0u8; 32],
+            color: 0u32,
+            rank_key: "".clone(),
+            display: false,
+            mentionable: false,
+            deleted: false,
+        }, 1u64, .None, .None, nostr.Timestamp { secs: 1i64 })?
+        roster.apply(parse_edition(role_rumor_ev)?)?
+
+        let grant = Grant { member: member, role_ids: [role_id], control_wrap: [1u8, 2u8, 3u8] }
+        let rumor = grant_rumor(owner, access.identity.id, grant, 1u64, .None, .None, nostr.Timestamp { secs: 2i64 })?
+        assert rumor.tags.items[1u64].items[1u64] == hex32(grant_locator(access.identity.id, member))
+        roster.apply(parse_edition(rumor)?)?
+        let (pos, perms) = roster.rank(member)
+        assert pos == 5u32
+        assert perms & PermBan != 0u64
+
+        // An empty role_ids is a revoke: the member drops back to last.
+        let revoke = Grant { member: member, role_ids: [], control_wrap: [] }
+        let revoke_rumor = grant_rumor(owner, access.identity.id, revoke, 2u64, .None, .None, nostr.Timestamp { secs: 3i64 })?
+        roster.apply(parse_edition(revoke_rumor)?)?
+        let (revoked_pos, revoked_perms) = roster.rank(member)
+        assert revoked_pos == std.u32.MAX
+        assert revoked_perms == 0u64
+    }
+}
+
+test "role and grant validate" {
+    let empty_name = Role { role_id: [0u8; 32], name: "".clone(), position: 1u32, permissions: 0u64, scope_server: true, scope_chan: [0u8; 32], color: 0u32, rank_key: "".clone(), display: false, mentionable: false, deleted: false }
+    let rejected_name: bool = try { empty_name.encode()?; false } catch { Error.RoleDefinition => true, _ => ? }
+    assert rejected_name
+    let zero_position = Role { role_id: [0u8; 32], name: "x".clone(), position: 0u32, permissions: 0u64, scope_server: true, scope_chan: [0u8; 32], color: 0u32, rank_key: "".clone(), display: false, mentionable: false, deleted: false }
+    let rejected_position: bool = try { zero_position.encode()?; false } catch { Error.RoleDefinition => true, _ => ? }
+    assert rejected_position
+    let fine = Role { role_id: [0u8; 32], name: "x".clone(), position: 1u32, permissions: 0u64, scope_server: true, scope_chan: [0u8; 32], color: 0u32, rank_key: "".clone(), display: false, mentionable: false, deleted: false }
+    let _encoded = fine.encode()?
+
+    let wide = Grant { member: nostr.ZeroPK, role_ids: [], control_wrap: [] }
+    for _i in 0..(MaxRolesPerGrant + 1u64) {
+        wide.role_ids.push([0u8; 32])
+    }
+    let rejected_wide: bool = try { wide.encode()?; false } catch { Error.GrantDefinition => true, _ => ? }
+    assert rejected_wide
+    let empty_grant = Grant { member: nostr.ZeroPK, role_ids: [], control_wrap: [] }
+    let _revoke = empty_grant.encode()?
+}
+
+test "role position zero refused" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = roster_owner_key().public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let role_id = roster_first_byte_id(0xb1u8)
+        let content = "{\"role_id\":\"${hex32(role_id)}\",\"name\":\"x\",\"position\":0,\"permissions\":\"${PermManageRoles}\",\"scope\":{\"kind\":\"server\"},\"color\":0}"
+        let rumor = edition_rumor(owner, VskRole, role_id, 1u64, .None, bytes_of(content), .None, nostr.Timestamp { secs: 1i64 })?
+        let edition = parse_edition(rumor)?
+        let rejected: bool = try { roster.apply(edition)?; false } catch { Error.RoleDefinition => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "roster role cap" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = roster_owner_key().public_key()
+        let access = new_access(owner)?
+        let roster = new_roster(access.identity.id, owner)
+        let i = 1u64
+        while i <= MaxRoles + 1u64 {
+            let id: [u8; 32] = [0u8; 32]
+            id[31u64] = i.to_u8()
+            let rumor = role_rumor(owner, Role {
+                role_id: id,
+                name: "r".clone(),
+                position: i.to_u32(),
+                permissions: PermKick,
+                scope_server: true,
+                scope_chan: [0u8; 32],
+                color: 0u32,
+                rank_key: "".clone(),
+                display: false,
+                mentionable: false,
+                deleted: false,
+            }, 1u64, .None, .None, nostr.Timestamp { secs: i.to_i64() })?
+            roster.apply(parse_edition(rumor)?)?
+            i += 1u64
+        }
+        let roles = roster.roles()
+        assert roles.len() == MaxRoles
+        let highest: [u8; 32] = [0u8; 32]
+        highest[31u64] = (MaxRoles + 1u64).to_u8()
+        for r in roles {
+            assert r.role_id != highest
+        }
+    }
+}

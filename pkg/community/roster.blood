@@ -1,0 +1,387 @@
+// The Roster. Ported from ../concord-go/pkg/community/fold.go
+// (the Roster type and its v1 Role/Grant projection).
+//
+// Before a Community activates Roles v2 it uses the legacy vsk 1
+// position order; once @everyone stands in a vsk 13 fold, the v2
+// view (rank keys, downward support, Tenures) becomes the
+// authority. The v2 projection lands with the Fold slice; the
+// v2 hooks below report inactive until then. Both views share the
+// vsk 3 Grant storage.
+//
+// The Fold chain acceptance (Accept/authorize) that feeds this
+// roster lands in the next slice; Roster.Apply here folds one
+// already-verified edition, as Go's Roster.Apply does.
+namespace concord.community
+
+/// Roster resolves ranks and permissions over the folded
+/// Role/Grant state (Go: Roster). Storage is by role_id / member
+/// (the Grant coordinate is derived from the member, CORD-02 A.6).
+pub struct Roster {
+    pub roles: Vec<Role>,
+    pub grants: Vec<Grant>,
+    pub owner: nostr.PubKey,
+    pub community_id: [u8; 32],
+}
+
+/// Builds an owner-rooted roster view. The community_id binds
+/// Grant coordinates (CORD-02 A.6) (Go: NewRoster).
+pub fn new_roster(community_id: [u8; 32], owner: nostr.PubKey) -> Roster {
+    Roster { roles: [], grants: [], owner: owner, community_id: community_id }
+}
+
+/// Reports whether an @everyone edition has switched this
+/// Community to rank-key authority (CORD-04 §2). Always false
+/// until the Roles v2 fold lands (Go: Roster.RolesV2Active).
+pub fn Roster.roles_v2_active(r: Roster) -> bool {
+    false
+}
+
+/// A member's rank key and Role bits before a reduction, for the
+/// Tenure the reduction must write (CORD-04 §9). Inactive until
+/// the Roles v2 fold lands (Go: Roster.V2Standing).
+pub fn Roster.v2_standing(r: Roster, member: nostr.PubKey) -> (str, u64, bool) {
+    ("".clone(), 0u64, false)
+}
+
+/// The Control heads a reduction must seal (CORD-04 §9).
+/// Inactive until the Roles v2 fold lands
+/// (Go: Roster.V2SealedHeads).
+pub fn Roster.v2_sealed_heads(r: Roster, member: nostr.PubKey) -> Vec<[u8; 32]> {
+    []
+}
+
+/// Folds one verified edition (Role or Grant) into the roster
+/// (Go: Roster.Apply).
+pub fn Roster.apply(mut r: Roster, e: Edition) -> () fails { Error } {
+    match e.vsk {
+        VskRole => r.apply_role(e)?,
+        VskGrant => r.apply_grant(e)?,
+        // The v2 projection (including @everyone activation) is fed
+        // by Fold, which knows the edition hash Tenures cite.
+        VskRoleV2 => {}
+        VskTenure => {}
+        _ => fail .InvalidRoster,
+    }
+}
+
+priv fn Roster.apply_role(mut r: Roster, e: Edition) -> () fails { Error } {
+    let role = decode_role(e.clone())?
+    if role.role_id != e.eid { fail .RoleDefinition }
+    // No role may claim position 0: the owner alone is position 0.
+    if role.position == 0u32 { fail .RoleDefinition }
+    // A Community carries at most 100 Roles: every client folds the
+    // 100 lowest role_ids and ignores the rest, deterministically
+    // (CORD-04 §2).
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < r.roles.len() {
+        if r.roles[i].role_id == e.eid { existing = .Some(i) }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => {
+            r.roles[idx] = role
+        }
+        .None => {
+            if r.roles.len() >= MaxRoles {
+                let max_idx = 0u64
+                let j = 1u64
+                while j < r.roles.len() {
+                    if id_less(r.roles[max_idx].role_id, r.roles[j].role_id) {
+                        max_idx = j
+                    }
+                    j += 1u64
+                }
+                if !id_less(e.eid, r.roles[max_idx].role_id) {
+                    return ()
+                }
+                let kept: Vec<Role> = []
+                let k = 0u64
+                while k < r.roles.len() {
+                    if k != max_idx { kept.push(r.roles[k].clone()) }
+                    k += 1u64
+                }
+                r.roles = kept
+            }
+            r.roles.push(role)
+        }
+    }
+}
+
+priv fn Roster.apply_grant(mut r: Roster, e: Edition) -> () fails { Error } {
+    let grant = decode_grant(content_str(e.content.clone()))?
+    if grant_locator(r.community_id, grant.member) != e.eid {
+        fail .GrantDefinition
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < r.grants.len() {
+        if r.grants[i].member == grant.member { existing = .Some(i) }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => {
+            r.grants[idx] = grant
+        }
+        .None => r.grants.push(grant),
+    }
+}
+
+/// Parses the vsk 1 content JSON (Go: decodeRole).
+pub fn decode_role(e: Edition) -> Role fails { Error } {
+    let text = content_str(e.content.clone())
+    let .Some(fields) = scan_object(text) else { fail .RoleDefinition }
+    let role_id_text = match field_raw(fields.clone(), "role_id") {
+        .Some(raw) => {
+            let .Some(s) = decode_str(raw) else { fail .RoleDefinition }
+            s
+        }
+        .None => "".clone(),
+    }
+    let .Some(role_id) = parse_hex32(role_id_text) else { fail .RoleDefinition }
+    let name = match field_raw(fields.clone(), "name") {
+        .Some(raw) => {
+            if raw == "null" {
+                "".clone()
+            } else {
+                let .Some(s) = decode_str(raw) else { fail .RoleDefinition }
+                s
+            }
+        }
+        .None => "".clone(),
+    }
+    if name.len() > 64u64 { fail .RoleDefinition }
+    // Position rides Go's float64 any: a JSON number that is a
+    // whole uint32, nothing else.
+    let position: u32 = match field_raw(fields.clone(), "position") {
+        .Some(raw) => {
+            let value: Option<f64> = try { .Some(std.json.decode<f64>(raw)?) } catch {
+                _ => .None,
+            }
+            match value {
+                .Some(n) => {
+                    if n < 0.0 || n != std.f64.trunc(n) || n > 4294967295.0 {
+                        fail .RoleDefinition
+                    }
+                    n.to_u32()
+                }
+                .None => fail .RoleDefinition,
+            }
+        }
+        .None => fail .RoleDefinition,
+    }
+    let permissions: u64 = match field_raw(fields.clone(), "permissions") {
+        .Some(raw) => {
+            try { parse_permissions_raw(raw)? } catch {
+                _ => fail .RoleDefinition,
+            }
+        }
+        .None => fail .RoleDefinition,
+    }
+    let role = Role {
+        role_id: role_id,
+        name: name,
+        position: position,
+        permissions: permissions,
+        scope_server: false,
+        scope_chan: [0u8; 32],
+        color: 0u32,
+        rank_key: "".clone(),
+        display: false,
+        mentionable: false,
+        deleted: false,
+    }
+    match field_raw(fields.clone(), "color") {
+        .Some(raw) => {
+            if raw != "null" {
+                let color: Option<u32> = try { .Some(std.json.decode<u32>(raw)?) } catch {
+                    _ => .None,
+                }
+                match color {
+                    .Some(c) => role.color = c,
+                    .None => fail .RoleDefinition,
+                }
+            }
+        }
+        .None => {}
+    }
+    let scope_raw = match field_raw(fields, "scope") {
+        .Some(raw) => raw,
+        .None => fail .RoleDefinition,
+    }
+    if scope_raw == "null" { fail .RoleDefinition }
+    let .Some(scope) = scan_object(scope_raw) else { fail .RoleDefinition }
+    let kind = match field_raw(scope.clone(), "kind") {
+        .Some(raw) => {
+            let .Some(s) = decode_str(raw) else { fail .RoleDefinition }
+            s
+        }
+        .None => "".clone(),
+    }
+    match kind.clone() {
+        "server" => {
+            role.scope_server = true
+        }
+        "channel" => {
+            let chan_text = match field_raw(scope, "channel_id") {
+                .Some(raw) => {
+                    let .Some(s) = decode_str(raw) else { fail .RoleDefinition }
+                    s
+                }
+                .None => "".clone(),
+            }
+            let .Some(chan_id) = parse_hex32(chan_text) else { fail .RoleDefinition }
+            role.scope_chan = chan_id
+        }
+        _ => fail .RoleDefinition,
+    }
+    role
+}
+
+priv fn find_role(r: Roster, id: [u8; 32]) -> Option<Role> {
+    for role in r.roles.clone() {
+        if role.role_id == id { return .Some(role.clone()) }
+    }
+    .None
+}
+
+priv fn find_grant(r: Roster, member: nostr.PubKey) -> Option<Grant> {
+    for grant in r.grants.clone() {
+        if grant.member == member { return .Some(grant.clone()) }
+    }
+    .None
+}
+
+/// The member's position (lower is higher) and effective
+/// permission union. The owner is 0 with every bit; a roleless
+/// member is last (u32 max) with no bits (Go: Roster.Rank, v1 view).
+pub fn Roster.rank(r: Roster, member: nostr.PubKey) -> (u32, u64) {
+    if member == r.owner {
+        return (0u32, std.u64.MAX)
+    }
+    let position: u32 = std.u32.MAX
+    let permissions: u64 = 0u64
+    match find_grant(r.clone(), member) {
+        .Some(grant) => {
+            for id in grant.role_ids.clone() {
+                match find_role(r.clone(), id) {
+                    .Some(role) => {
+                        permissions |= role.permissions
+                        if role.position < position {
+                            position = role.position
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if grant.role_ids.len() == 0u64 {
+                return (std.u32.MAX, 0u64)
+            }
+            (position, permissions)
+        }
+        .None => (std.u32.MAX, 0u64),
+    }
+}
+
+/// Reports whether actor holds the required bit and strictly
+/// outranks target (equal cannot act on equal; CORD-04 §3)
+/// (Go: Roster.CanAct, v1 view).
+pub fn Roster.can_act(r: Roster, actor: nostr.PubKey, target: nostr.PubKey, required: u64) -> bool {
+    let (actor_pos, actor_perms) = r.rank(actor)
+    if actor_pos == std.u32.MAX {
+        return false
+    }
+    if actor_perms & required != required {
+        return false
+    }
+    let (target_pos, _target_perms) = r.rank(target)
+    actor_pos < target_pos
+}
+
+priv fn role_order_before(a: Role, b: Role) -> bool {
+    if a.position != b.position {
+        return a.position < b.position
+    }
+    id_less(a.role_id, b.role_id)
+}
+
+priv fn sort_roles(items_in: Vec<Role>) -> Vec<Role> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && role_order_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+/// Every folded Role, ordered by position then role_id
+/// (Go: Roster.Roles, v1 view).
+pub fn Roster.roles(r: Roster) -> Vec<Role> {
+    sort_roles(r.roles.clone())
+}
+
+/// The pubkeys that currently hold at least one live Role in the
+/// folded roster, sorted by pubkey bytes (Go: Roster.GrantedMembers,
+/// v1 view).
+pub fn Roster.granted_members(r: Roster) -> Vec<nostr.PubKey> {
+    let out: Vec<nostr.PubKey> = []
+    for grant in r.grants.clone() {
+        if grant.member == nostr.ZeroPK { continue }
+        let live = false
+        for id in grant.role_ids.clone() {
+            match find_role(r.clone(), id) {
+                .Some(role) => {
+                    if !role.deleted { live = true }
+                }
+                .None => {}
+            }
+        }
+        if live {
+            let dup = false
+            for seen in out.clone() {
+                if seen == grant.member { dup = true }
+            }
+            if !dup { out.push(grant.member) }
+        }
+    }
+    // Byte-order sort (insertion; rosters are small).
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64].hex() > key.hex() {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// The roles a member currently holds, ordered by position then
+/// role_id. A member with no Grant (or the owner, who holds every
+/// role by definition) yields nothing (Go: Roster.MemberRoles,
+/// v1 view).
+pub fn Roster.member_roles(r: Roster, member: nostr.PubKey) -> Vec<Role> {
+    match find_grant(r.clone(), member) {
+        .Some(grant) => {
+            let out: Vec<Role> = []
+            for id in grant.role_ids.clone() {
+                match find_role(r.clone(), id) {
+                    .Some(role) => out.push(role),
+                    .None => {}
+                }
+            }
+            sort_roles(out)
+        }
+        .None => [],
+    }
+}

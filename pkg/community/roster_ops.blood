@@ -1,0 +1,179 @@
+// Role/Grant operations. Ported from
+// ../concord-go/pkg/community/roster_ops.go (Role/Grant encode,
+// rumors, fresh ids) plus the content decoders from fold.go.
+//
+// The roster that folds these editions is in roster.blood; the
+// Fold chain acceptance that authorizes them lands next.
+namespace concord.community
+
+/// The member ceiling on Roles held (CORD-04 §2)
+/// (Go: MaxRolesPerGrant).
+pub const MaxRolesPerGrant: u64 = 64u64
+
+/// The Community ceiling on folded Roles: clients keep the 100
+/// lowest role_ids and ignore the rest (CORD-04 §2) (Go: MaxRoles).
+pub const MaxRoles: u64 = 100u64
+
+/// CORD-03 §4's fold cap for Categories (Go: MaxCategories).
+pub const MaxCategories: u64 = 100u64
+
+/// Mints the random 32-byte role_id a new Role is created with
+/// (CORD-04 §2) (Go: NewRoleID).
+pub fn new_role_id() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    random32()?
+}
+
+/// Mints the random 32-byte id of a new Category. The id is the
+/// edition's eid: the vsk 15 content has no id field (CORD-03 §4)
+/// (Go: NewCategoryID).
+pub fn new_category_id() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    random32()?
+}
+
+priv fn b64_std(data: Vec<u8>) -> str {
+    let encoded_len = std.enc.base64_encoded_len(data.len(), std.enc.Base64.Standard)
+    let out: Vec<u8> = []
+    for _ in 0..encoded_len { out.push(0u8) }
+    let _n = std.enc.base64_encode_into(data, std.enc.Base64.Standard, mut out.view_of_mut())
+    str_of_bytes_local(out)
+}
+
+priv fn str_of_bytes_local(data: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in data { out.push_byte(c) }
+    bytes_to_owned_str(out)
+}
+
+priv fn b64_std_decode(s: str) -> Option<Vec<u8>> {
+    // Go: base64StdDecode — standard encoding, then raw (unpadded).
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(s, std.enc.Base64.Standard)?) } catch {
+        _ => .None,
+    }
+    match decoded {
+        .Some(d) => .Some(d),
+        .None => {
+            try { .Some(std.enc.base64_decode_vec(s, std.enc.Base64.StandardNoPad)?) } catch {
+                _ => .None,
+            }
+        }
+    }
+}
+
+/// Validates and renders the vsk 1 content: hex role_id,
+/// decimal-string permissions (normative, CORD-04 §3), and the
+/// server/channel scope (Go: Role.Encode).
+pub fn Role.encode(r: Role) -> str fails { Error } {
+    if r.name.len() == 0u64 || r.name.len() > MaxMetadataName {
+        fail .RoleDefinition
+    }
+    if r.position == 0u32 {
+        fail .RoleDefinition
+    }
+    let out = "{\"role_id\":"
+    out.push(quote_str(hex32(r.role_id)))
+    out.push(",\"name\":")
+    out.push(quote_str(r.name.clone()))
+    out.push(",\"position\":${r.position}")
+    out.push(",\"permissions\":")
+    out.push(quote_str("${r.permissions}"))
+    out.push(",\"scope\":")
+    if r.scope_server {
+        out.push("{\"kind\":\"server\"}")
+    } else {
+        out.push("{\"kind\":\"channel\",\"channel_id\":")
+        out.push(quote_str(hex32(r.scope_chan)))
+        out.push("}")
+    }
+    out.push(",\"color\":${r.color}")
+    out.push("}")
+    out
+}
+
+/// Builds the relay-ready vsk 1 edition rumor for a Role. The
+/// caller seals it plaintext on the Control Plane; the owner needs
+/// no vac, a MANAGE_ROLES holder cites their Grant
+/// (Go: RoleRumor).
+pub fn role_rumor(actor: nostr.PubKey, role: Role, version: u64, prev: Option<[u8; 32]>, vac: Option<Vac>, created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let content = role.encode()?
+    edition_rumor(actor, VskRole, role.role_id, version, prev, bytes_of(content), vac, created_at)?
+}
+
+/// Validates and renders the vsk 3 content. An empty role_ids is a
+/// revoke (CORD-04 §2); control_wrap is the optional staff write
+/// key, base64-encoded pairwise ciphertext (Go: Grant.Encode).
+pub fn Grant.encode(g: Grant) -> str fails { Error } {
+    if g.role_ids.len() > MaxRolesPerGrant {
+        fail .GrantDefinition
+    }
+    let out = "{\"member\":"
+    out.push(quote_str(g.member.hex()))
+    out.push(",\"role_ids\":[")
+    let first = true
+    for id in g.role_ids.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(hex32(id)))
+    }
+    out.push("]")
+    if g.control_wrap.len() != 0u64 {
+        out.push(",\"control_wrap\":")
+        out.push(quote_str(b64_std(g.control_wrap.clone())))
+    }
+    out.push("}")
+    out
+}
+
+/// Parses the vsk 3 content into a Grant. It is the inverse of
+/// Grant.encode for readers that inspect an edition before folding
+/// it (Go: DecodeGrant).
+pub fn decode_grant(content: str) -> Grant fails { Error } {
+    let .Some(fields) = scan_object(content) else { fail .GrantDefinition }
+    let member_text = match field_raw(fields.clone(), "member") {
+        .Some(raw) => {
+            let .Some(s) = decode_str(raw) else { fail .GrantDefinition }
+            s
+        }
+        .None => "".clone(),
+    }
+    let .Some(member_bytes) = parse_hex32(member_text) else { fail .GrantDefinition }
+    let member = nostr.PubKey { bytes: member_bytes }
+    let grant = Grant { member: member, role_ids: [], control_wrap: [] }
+    match field_raw(fields.clone(), "role_ids") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(items) = scan_array(raw) else { fail .GrantDefinition }
+                if items.len() > MaxRolesPerGrant { fail .GrantDefinition }
+                for item in items {
+                    let .Some(s) = decode_str(item) else { fail .GrantDefinition }
+                    let .Some(id) = parse_hex32(s) else { fail .GrantDefinition }
+                    grant.role_ids.push(id)
+                }
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields, "control_wrap") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(s) = decode_str(raw) else { fail .GrantDefinition }
+                match b64_std_decode(s) {
+                    .Some(w) => grant.control_wrap = w,
+                    .None => fail .GrantDefinition,
+                }
+            }
+        }
+        .None => {}
+    }
+    grant
+}
+
+/// Builds the relay-ready vsk 3 edition rumor for a grant or
+/// revoke, at the member's derived Grant coordinate (CORD-04 §2)
+/// (Go: GrantRumor).
+pub fn grant_rumor(actor: nostr.PubKey, community_id: [u8; 32], grant: Grant, version: u64, prev: Option<[u8; 32]>, vac: Option<Vac>, created_at: nostr.Timestamp) -> nostr.Event fails { Error } {
+    let content = grant.encode()?
+    edition_rumor(actor, VskGrant, grant_locator(community_id, grant.member), version, prev, bytes_of(content), vac, created_at)?
+}

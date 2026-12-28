@@ -13,8 +13,10 @@ namespace concord.community
 /// ErrNotEdition, ErrEditionHash, ErrVersion, ErrTimestamp,
 /// ErrUnverified, ErrChannelDefinition, ErrChannelDeleted,
 /// ErrBanlistTooLarge, ErrRegistry, ErrReadOnly, ErrNoControlRoot,
-/// and the plain validation errors of the entity codecs, each folded
-/// into the nearest variant).
+/// ErrRoleDefinition, ErrGrantDefinition, ErrCategoryDefinition,
+/// ErrCategoryDeleted, ErrChainBroken, ErrUnauthorized,
+/// ErrUnranked, and the plain validation errors of the entity
+/// codecs, each folded into the nearest variant).
 @derive(Eq, Show)
 pub enum Error {
     Identity,
@@ -40,6 +42,14 @@ pub enum Error {
     InvalidPermissions,
     MediaDecrypt,
     InvalidPlane,
+    RoleDefinition,
+    GrantDefinition,
+    CategoryDefinition,
+    CategoryDeleted,
+    ChainBroken,
+    Unauthorized,
+    Unranked,
+    InvalidRoster,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

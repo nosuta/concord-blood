@@ -163,7 +163,10 @@ are this repo's gate (see AGENTS.md).
       vectors pin it), `timer` notices, `history` planes. Golden
       vectors: A.6 coordinates, Vector media cts, channel/metadata
       codecs from the Go tests.
-- [ ] `pkg/community` fold: Roster (v1 + Roles v2), Fold chain
+- [ ] `pkg/community` fold: Roster v1 landed (`roster.blood` +
+      `roster_ops.blood`: Role/Grant encode/decode/rumors, rank/
+      can_act, the 100-role cap; Roles v2 hooks report inactive).
+      Remaining: the Fold chain
       acceptance/authority, State projection (channels/categories/
       ACLs/syncs/writers, permissions resolution), guestbook,
       sealed channels, compaction/refounding seed paths

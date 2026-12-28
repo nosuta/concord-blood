@@ -127,8 +127,9 @@ backends; Syncer deferred (needs the transport Fetcher). Phase 5
 foundation done: `pkg/community` wire layer (edition, access,
 roles, locators, planes, entities, channel, banlist, registry,
 media incl. manual arbitrary-nonce AES-GCM, timer, history); the
-fold (Roster/Fold/State, Roles v2, compaction/refounding) is
-next, and the `invite` direct/list layers/`join` unblock on
+fold is next in slices (Roster v1 landed; Fold/State, Roles v2,
+compaction/refounding remain), and the `invite` direct/list
+layers/`join` unblock on
 it (`pins`, voice KeysFor/Room, rekey RollAccess/Vac, discover,
 and the invite link/bundle layers already landed on the
 foundation). `docs/TODO.md` holds the
