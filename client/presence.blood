@@ -69,3 +69,85 @@ pub fn Session.call_rendezvous(mut s: Session, channel_id: [u8; 32], own_origin:
     }
     concord.voice.decide(keys.signer.public_key.bytes, own_origin.clone(), brokers.clone())?
 }
+
+/// How often a joined participant re-announces presence, in
+/// milliseconds (Go: voice.Heartbeat = 30s). Frontends pump
+/// start_call on this cadence from their scoped task.
+pub const VoiceHeartbeatMs: i64 = 30000i64
+
+/// Tunables for one call presence announcement (Go:
+/// CallOptions). The broker origin and SFU identity are
+/// obtained by the frontend from the broker (../av) before
+/// calling; the engine only handles presence.
+pub struct CallOptions {
+    pub channel: [u8; 32],
+    pub broker: str,
+    pub identity: str,
+}
+
+/// Publishes one call presence announcement (Go:
+/// Session.announce): joined carries the call's identity and
+/// broker, left carries neither.
+pub fn Session.announce_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, verb: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let identity = if verb == concord.voice.VerbJoined {
+        opts.identity.clone()
+    } else {
+        "".clone()
+    }
+    let broker = if verb == concord.voice.VerbJoined {
+        opts.broker.clone()
+    } else {
+        "".clone()
+    }
+    s.send_presence(mut pool, relays.clone(), config.clone(), opts.channel, verb.clone(), identity, broker, at, signer, timeout_ms)?
+}
+
+/// Announces joined presence for a call (Go:
+/// Session.StartCall's announce step). Presence is
+/// best-effort (CORD-07 §4): a publish failure surfaces as
+/// an error event and never fails the call setup. Go blocks
+/// re-announcing every Heartbeat until its context cancels
+/// (then announces left); Blood frontends drive start_call
+/// on the VoiceHeartbeatMs cadence and leave_call at
+/// teardown from their scoped task, which is the same wire
+/// behavior without an engine-held timer.
+pub fn Session.start_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let announced: Option<(nostr.Event, Vec<ClientEvent>)> = try { .Some(s.announce_call(mut pool, relays.clone(), config.clone(), opts.clone(), concord.voice.VerbJoined.clone(), at, signer.clone(), timeout_ms)?) } catch {
+        _ => .None,
+    }
+    match announced {
+        .Some((_wrap, evs)) => evs,
+        .None => [error_event(s.community_id, "call".clone(), "announce joined presence failed".clone())],
+    }
+}
+
+/// Announces that the local account left a call, best-effort
+/// (Go: Session.LeaveCall).
+pub fn Session.leave_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let opts = CallOptions { channel: channel_id, broker: "".clone(), identity: "".clone() }
+    let announced: Option<(nostr.Event, Vec<ClientEvent>)> = try { .Some(s.announce_call(mut pool, relays.clone(), config.clone(), opts.clone(), concord.voice.VerbLeft.clone(), at, signer.clone(), timeout_ms)?) } catch {
+        _ => .None,
+    }
+    match announced {
+        .Some((_wrap, evs)) => evs,
+        .None => [error_event(s.community_id, "call".clone(), "announce left presence failed".clone())],
+    }
+}
+
+/// A fresh per-sender frame sealer for a Channel and SFU
+/// identity (Go: Session.FrameSealer; bot-side media layer —
+/// the GUI layers media in Dart).
+pub fn Session.frame_sealer(s: Session, channel_id: [u8; 32], identity: str) -> concord.voice.FrameSealer needs { nostr.Shim, std.sys.Random } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let keys = s.voice_keys(channel_id)?
+    let sender = concord.voice.sender_key_for(keys.clone(), identity.clone())?
+    concord.voice.new_frame_sealer(concord.voice.frame_key(sender))?
+}
+
+/// Decrypts a frame published by identity on a Channel,
+/// deriving the sender key from the media root (Go:
+/// Session.OpenFrame).
+pub fn Session.open_frame(s: Session, channel_id: [u8; 32], identity: str, frame: [u8]) -> Vec<u8> needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, nostr.nip44.Nip44Error } {
+    let keys = s.voice_keys(channel_id)?
+    let sender = concord.voice.sender_key_for(keys.clone(), identity.clone())?
+    concord.voice.open_frame(concord.voice.frame_key(sender), frame.clone())?
+}

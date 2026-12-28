@@ -349,6 +349,14 @@ are this repo's gate (see AGENTS.md).
       the live inbox subscription loop rides the frontend Run
       task). pkg/join gained an inline-predicate view variant
       so client closures can capture session state.
+      Call lifecycle landed too (`client/presence.blood`
+      CallOptions/announce_call/start_call/leave_call as
+      best-effort one-shot announce steps frontends pump on
+      the VoiceHeartbeatMs cadence, plus frame_sealer/
+      open_frame session wrappers; the SFU broker itself is
+      ../av per the Phase 7 decision, and chat-plane
+      subscriptions now also carry kind 21059 ephemeral wraps
+      so presence/typing/directives arrive live).
       Presence expiry surface landed too (`client/presence.blood`:
       VoiceKeys/VoiceRoom/SenderKey plus CallParticipants and
       CallRendezvous — expiry is read-side via the tracker's

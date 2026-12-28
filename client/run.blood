@@ -274,6 +274,11 @@ pub fn Session.run_subscribe(mut s: Session, mut pool: nostr.transport.Pool, rel
             _ => nostr.Timestamp { secs: 0i64 }
         }
         let filter = wrap_filter(scope.address, since)
+        if scope.plane == concord.community.PlaneChat {
+            // Chat also carries ephemeral wraps (presence,
+            // typing, directives; Go: liveGroups' kinds).
+            filter.kinds = .Some([nostr.KindGiftWrap, concord.giftwrap.KindEphemeralWrap])
+        }
         let serial = pool.subscribe(relays.clone(), filter, "concord".clone(), config.clone())
         serials.push(serial)
         s.subscriptions.push(RunSubscription { scope: scope.clone(), serial: serial })

@@ -120,6 +120,186 @@ test "call participants leave and identity conflict" {
     }
 }
 
+test "frame seal across sessions" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = pv_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let a = pv_session(owner_pub, access.clone(), cid)?
+        let b = pv_session(pv_key(2u8).public_key(), access.clone(), cid)?
+        let sealer = a.frame_sealer(cid, "identity-x".clone())?
+        let plain: [u8] = "media payload"
+        let frame = sealer.seal(plain)?
+        let got = b.open_frame(cid, "identity-x".clone(), frame.clone())?
+        assert got == plain
+        // A different identity is a different key domain.
+        let wrong: bool = try { b.open_frame(cid, "identity-y".clone(), frame.clone())?; false } catch {
+            _ => true,
+        }
+        assert wrong
+        // Empty identity refuses at the session layer too.
+        let empty: bool = try { a.frame_sealer(cid, "".clone())?; false } catch {
+            _ => true,
+        }
+        assert empty
+    }
+}
+
+test "start and leave call are best effort without relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = pv_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = pv_session(owner_pub, access.clone(), cid)?
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let config = http.WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5000u64,
+                client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+            }
+            let at = concord.wire.Millis { v: 1000000i64 }
+            let opts = CallOptions { channel: cid, broker: "https://a.example".clone(), identity: "id-1".clone() }
+            // No relays: both announces fail as error events
+            // (op "call"), never as call failures (Go:
+            // StartCall's best-effort announce).
+            let joined = s.start_call(mut pool, [], config.clone(), opts.clone(), at, signer.clone(), 100u64)
+            let left = s.leave_call(mut pool, [], config.clone(), cid, concord.wire.Millis { v: 1001000i64 }, signer.clone(), 100u64)
+            pool.close("test")
+            assert joined.len() == 1u64
+            match joined[0u64].clone() {
+                .Error(e) => assert e.op == "call",
+                _ => { assert false },
+            }
+            assert left.len() == 1u64
+            match left[0u64].clone() {
+                .Error(e) => assert e.op == "call",
+                _ => { assert false },
+            }
+        }
+    }
+}
+
+// Live call presence (opt-in via BLOOD_LIVE_RELAY): session
+// A announces joined/left; session B observes the
+// participant appear and vanish through its Run pump.
+test "live call presence through run poll" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = nostr.SecretKey.generate()?
+            let owner_copy = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [71u8; 32]
+            let t0 = concord.wire.Millis { v: 1700000000000i64 }
+            let a = pv_session(owner_pub, access.clone(), cid)?
+            let b = pv_session(owner_pub, access.clone(), cid)?
+            let client_b = new_client(default_config())?
+            let signer_copy = nostr.SecretKey.from_slice(owner.bytes()) ?? nostr.SecretKey.zero()
+            let signer = nostr.KeySigner.new(move signer_copy)
+            let config = http.WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5000u64,
+                client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+            }
+            let pool_a = nostr.transport.Pool.new()
+            let pool_b = nostr.transport.Pool.new()
+            let subscribed: Option<Vec<i64>> = try { .Some(b.run_subscribe(mut pool_b, [relay.clone()], config.clone())?) } catch {
+                _ => .None,
+            }
+            let opts = CallOptions { channel: cid, broker: "https://a.example".clone(), identity: "id-a".clone() }
+            let joined = a.start_call(mut pool_a, [relay.clone()], config.clone(), opts.clone(), t0, signer.clone(), 20000u64)
+            let polled1 = b.run_poll(mut client_b, mut pool_b, [relay.clone()], config.clone(), 700u64, t0, owner_copy.clone())
+            let parts1 = b.call_participants(cid, t0)
+            // Re-subscribe before the leave announcement so
+            // the relay has a live listener for the ephemeral
+            // wrap (nak mutes unheard ephemerals).
+            b.run_unsubscribe(mut pool_b)
+            let resubscribed: Option<Vec<i64>> = try { .Some(b.run_subscribe(mut pool_b, [relay.clone()], config.clone())?) } catch {
+                _ => .None,
+            }
+            let pool_a2 = nostr.transport.Pool.new()
+            let left = a.leave_call(mut pool_a2, [relay.clone()], config.clone(), cid, concord.wire.Millis { v: 1700000001000i64 }, signer.clone(), 20000u64)
+            let polled2 = b.run_poll(mut client_b, mut pool_b, [relay.clone()], config.clone(), 700u64, concord.wire.Millis { v: 1700000001000i64 }, owner_copy.clone())
+            let parts2 = b.call_participants(cid, concord.wire.Millis { v: 1700000001000i64 })
+            pool_a.close("test-a")
+            pool_a2.close("test-a2")
+            pool_b.close("test-b")
+            match subscribed.clone() {
+                .Some(serials) => assert serials.len() != 0u64,
+                .None => { assert false },
+            }
+            let polled_presence = 0u64
+            for ev in polled1.clone() {
+                match ev.clone() {
+                    .Presence(_p) => polled_presence += 1u64,
+                    _ => {}
+                }
+            }
+            let joined_error = false
+            let joined_presence = 0u64
+            for ev in joined.clone() {
+                match ev.clone() {
+                    .Error(e) => {
+                        if e.op == "call" {
+                            joined_error = true
+                        }
+                    }
+                    .Presence(_p) => joined_presence += 1u64,
+                    _ => {}
+                }
+            }
+            assert !joined_error
+            assert joined_presence == 1u64
+            assert polled_presence == 1u64
+            assert parts1.len() == 1u64
+            assert parts1[0u64].author == owner_pub
+            assert parts1[0u64].identity == "id-a"
+            let left_presence = 0u64
+            for ev in polled2.clone() {
+                match ev.clone() {
+                    .Presence(_p) => left_presence += 1u64,
+                    _ => {}
+                }
+            }
+            let left_error = false
+            for ev in left.clone() {
+                match ev.clone() {
+                    .Error(e) => {
+                        if e.op == "call" {
+                            left_error = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match resubscribed.clone() {
+                .Some(serials) => assert serials.len() != 0u64,
+                .None => { assert false },
+            }
+            assert !left_error
+            assert left_presence == 1u64
+            assert parts2.len() == 0u64
+            let _ = joined
+            let _ = left
+            let _ = polled1
+            let _ = polled2
+        }
+    }
+}
+
 test "call rendezvous converges and ages out" {
     provide { nostr.Shim, std.sys.Random.Live } {
         let owner = pv_key(1u8)
