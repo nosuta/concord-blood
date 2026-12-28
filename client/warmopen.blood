@@ -9,7 +9,7 @@
 // session is re-persisted and announced with a ReadyEvent.
 namespace concord.client
 
-priv fn warmopen_patch(mut c: Client, account: nostr.PubKey, id: [u8; 32], name: str, order: str, order_at: i64, prior: Option<concord.community.Access>, past: Vec<ChatPastScope>) -> () {
+priv fn warmopen_patch(mut c: Client, account: nostr.PubKey, id: [u8; 32], name: str, order: str, order_at: i64, prior: Option<concord.community.Access>, past: Vec<ChatPastScope>, now: concord.wire.Millis) -> () needs { nostr.Shim, concord.store.Store } {
     let idx_found: Option<u64> = .None
     let i = 0u64
     while i < c.sessions.len() {
@@ -33,6 +33,14 @@ priv fn warmopen_patch(mut c: Client, account: nostr.PubKey, id: [u8; 32], name:
             }
             if past.len() != 0u64 {
                 sess.chat_past = past.clone()
+            }
+            // Fold the persisted state (snapshot when it
+            // matches the stored wraps, else a store fold) so
+            // read views are populated without a network
+            // round-trip (Go: OpenSession's Load). Best-effort:
+            // the session still opens unfolded on failure.
+            let _loaded: bool = try { sess.load(now)?; true } catch {
+                _ => false,
             }
             c.sessions[idx] = sess
         }
@@ -97,7 +105,7 @@ priv fn restore_ref(mut c: Client, r: SessionRef, now: concord.wire.Millis) -> b
     // Retained superseded Chat Plane scopes keep pre-rotation
     // history readable across a restart (CORD-06).
     let past = load_chat_past(id, account)
-    warmopen_patch(mut c, account, id, name.clone(), order, order_at, prior_ok, past)
+    warmopen_patch(mut c, account, id, name.clone(), order, order_at, prior_ok, past, now)
     // Re-persist outside any registry lock equivalent: on
     // failure the registration is dropped, as in Go.
     let sess: Session = match c.session_for(account, id) {

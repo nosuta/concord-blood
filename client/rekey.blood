@@ -190,6 +190,9 @@ pub fn Session.adopt_access(mut s: Session, to: concord.community.Access, channe
     s.seen_ids = []
     s.folded_ids = []
     s.latest = []
+    s.loaded = false
+    s.fold_snapshot_saved = false
+    s.fold_snapshot_digest = "".clone()
     s.dissolved = false
     s.epoch_at = concord.wire.Millis { v: 0i64 }
     s.adopt_public_channels()

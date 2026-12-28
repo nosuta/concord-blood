@@ -163,6 +163,13 @@ pub struct Session {
     /// A catch-up advanced the epoch since the last take
     /// (Go: rekeysAdopted).
     pub rekeys_adopted: bool,
+    /// The persisted fold snapshot was restored or folded
+    /// this session (Go: Session.loaded).
+    pub loaded: bool,
+    /// Memoized fold-snapshot persist state (Go:
+    /// foldSnapshotSaved/foldSnapshotDigest).
+    pub fold_snapshot_saved: bool,
+    pub fold_snapshot_digest: str,
     /// True while a held post is re-applied quietly (Go:
     /// Session.quietHeld).
     pub quiet_held: bool,
@@ -209,6 +216,9 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         quiet_held: false,
         rekeys_checked_at: concord.wire.Millis { v: 0i64 },
         rekeys_adopted: false,
+        loaded: false,
+        fold_snapshot_saved: false,
+        fold_snapshot_digest: "".clone(),
     }
 }
 

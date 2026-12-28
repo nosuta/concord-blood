@@ -252,6 +252,20 @@ priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<
         }
     }
     s.adopt_public_channels()
+    // Persist the fold snapshot for the state planes this pass
+    // covered (Go: sync's persistFoldSnapshot + loaded mark).
+    // Chat-only passes (sync_channel) skip it: their scopes
+    // cover no state wraps, so the digest would be empty.
+    let has_state = false
+    for sc in scopes.clone() {
+        if sc.plane != concord.community.PlaneChat {
+            has_state = true
+        }
+    }
+    if has_state {
+        s.persist_fold_snapshot(fold_state_scopes(scopes.clone()))
+        s.loaded = true
+    }
     let sync_event = ClientEvent.Sync(SyncEvent {
         community: s.community_id,
         channel: [0u8; 32],

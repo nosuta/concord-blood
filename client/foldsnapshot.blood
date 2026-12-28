@@ -1,0 +1,423 @@
+// Persisted fold snapshot: warm-open restore without
+// re-folding every stored wrap. Ported from
+// ../concord-go/client/foldsnapshot.go and the Load path in
+// session.go.
+//
+// The blob is Go's envelope byte-for-byte —
+// {"version":1,"digest":"<hex>","state":<state snapshot>} under
+// concord/fold/<account>/<community> — so either implementation
+// restores the other's snapshot. The digest covers the sorted
+// wrap ids of the state planes (Control, Guestbook,
+// Dissolution); a mismatch discards the snapshot and folds
+// normally. Chat planes are history and never snapshotted.
+namespace concord.client
+
+/// Tags the persisted fold snapshot; a mismatch discards it
+/// and the client folds normally (Go: foldSnapshotVersion).
+pub const FoldSnapshotVersion: u64 = 1u64
+
+/// Blob key of the persisted fold snapshot (Go:
+/// foldSnapshotKey; account first, unlike the scoped keys).
+pub fn fold_snapshot_key(account: nostr.PubKey, community_id: [u8; 32]) -> str {
+    "concord/fold/${account.hex()}/${persist_hex32(community_id)}".clone()
+}
+
+/// The scopes the fold snapshot covers: everything except the
+/// chat planes (Go: foldStateScopes).
+priv fn fold_state_scopes(scopes: Vec<PlaneScope>) -> Vec<PlaneScope> {
+    let out: Vec<PlaneScope> = []
+    for sc in scopes.clone() {
+        if sc.plane != concord.community.PlaneChat {
+            out.push(sc.clone())
+        }
+    }
+    out
+}
+
+priv fn fold_id_less(a: nostr.ID, b: nostr.ID) -> bool {
+    a.hex() < b.hex()
+}
+
+/// Hashes the sorted ids of the wraps stored for the given
+/// scopes, returning (digest, sorted ids). None when any store
+/// read fails, so callers fall back to folding (Go:
+/// foldDigest).
+priv fn fold_digest(s: Session, scopes: Vec<PlaneScope>) -> Option<(str, Vec<nostr.ID>)> needs { concord.store.Store } {
+    let ids: Vec<nostr.ID> = []
+    for sc in scopes.clone() {
+        let scope = concord.store.Scope { community: s.community_id, address: sc.address }
+        let scope_ids: Option<Vec<nostr.ID>> = try { .Some(concord.store.Store.ids(scope.clone(), concord.store.Query.new())?) } catch {
+            _ => .None,
+        }
+        match scope_ids {
+            .Some(list) => {
+                for id in list.clone() {
+                    ids.push(id.clone())
+                }
+            }
+            .None => return .None,
+        }
+    }
+    // Insertion sort by id bytes (hex order == byte order).
+    let i = 1u64
+    while i < ids.len() {
+        let key_id = ids[i].clone()
+        let j = i
+        while j > 0u64 && fold_id_less(key_id.clone(), ids[j - 1u64].clone()) {
+            ids[j] = ids[j - 1u64].clone()
+            j -= 1u64
+        }
+        ids[j] = key_id
+        i += 1u64
+    }
+    let data: Vec<u8> = []
+    for id in ids.clone() {
+        let b: [u8] = id.bytes
+        let k = 0u64
+        while k < b.len() {
+            data.push(b[k])
+            k += 1u64
+        }
+    }
+    .Some((persist_hex32(std.crypto.sha256(data.clone())), ids))
+}
+
+/// Extracts one top-level field's raw JSON value from an
+/// envelope object, scanning with string/escape awareness so
+/// nested state JSON survives verbatim.
+priv fn fold_envelope_field(text: str, key: str) -> Option<str> {
+    let b: [u8] = text
+    let depth = 0i64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    let pending_key: Option<str> = .None
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+                if depth == 1i64 {
+                    // A completed top-level string may be a key:
+                    // peek past whitespace for ':'.
+                    let j = i + 1u64
+                    while j < b.len() && (b[j] == 32u8 || b[j] == 9u8 || b[j] == 10u8 || b[j] == 13u8) {
+                        j += 1u64
+                    }
+                    if j < b.len() && b[j] == 58u8 {
+                        // Recover the just-closed string content:
+                        // walk back to its opening quote.
+                        let open_idx = 0u64
+                        let back = i
+                        let seen_esc = false
+                        while back > 0u64 {
+                            back -= 1u64
+                            if seen_esc {
+                                seen_esc = false
+                                continue
+                            }
+                            if b[back] == 92u8 {
+                                seen_esc = true
+                                continue
+                            }
+                            if b[back] == 34u8 {
+                                open_idx = back
+                                break
+                            }
+                        }
+                        let content_bytes: Vec<u8> = []
+                        let ci = open_idx + 1u64
+                        while ci < i {
+                            content_bytes.push(b[ci])
+                            ci += 1u64
+                        }
+                        let content: str = try { std.text.from_utf8(content_bytes)? } catch {
+                            _ => "".clone(),
+                        }
+                        pending_key = .Some(content)
+                        // Land on the colon so the value capture
+                        // below processes it next iteration.
+                        i = j
+                        continue
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 {
+            in_str = true
+            i += 1u64
+            continue
+        }
+        if c == 123u8 || c == 91u8 {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if c == 125u8 || c == 93u8 {
+            depth -= 1i64
+            i += 1u64
+            continue
+        }
+        if depth == 1i64 && c == 58u8 {
+            match pending_key.clone() {
+                .Some(want) => {
+                    if want == key {
+                        // Capture the balanced value starting here.
+                        let vstart = i + 1u64
+                        let v = vstart
+                        while v < b.len() && (b[v] == 32u8 || b[v] == 9u8 || b[v] == 10u8 || b[v] == 13u8) {
+                            v += 1u64
+                        }
+                        let vend = fold_value_end(b, v)
+                        let out_bytes: Vec<u8> = []
+                        let vi = v
+                        while vi < vend {
+                            out_bytes.push(b[vi])
+                            vi += 1u64
+                        }
+                        let value: str = try { std.text.from_utf8(out_bytes)? } catch {
+                            _ => "".clone(),
+                        }
+                        return .Some(value)
+                    }
+                    pending_key = .None
+                }
+                .None => {}
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fold_value_end(b: [u8], start: u64) -> u64 {
+    if start >= b.len() {
+        return start
+    }
+    let c = b[start]
+    if c == 34u8 {
+        let i = start + 1u64
+        let esc = false
+        while i < b.len() {
+            if esc {
+                esc = false
+            } else if b[i] == 92u8 {
+                esc = true
+            } else if b[i] == 34u8 {
+                return i + 1u64
+            }
+            i += 1u64
+        }
+        return b.len()
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth = 0i64
+        let in_str = false
+        let esc = false
+        let i = start
+        while i < b.len() {
+            let ch = b[i]
+            if in_str {
+                if esc {
+                    esc = false
+                } else if ch == 92u8 {
+                    esc = true
+                } else if ch == 34u8 {
+                    in_str = false
+                }
+            } else if ch == 34u8 {
+                in_str = true
+            } else if ch == 123u8 || ch == 91u8 {
+                depth += 1i64
+            } else if ch == 125u8 || ch == 93u8 {
+                depth -= 1i64
+                if depth == 0i64 {
+                    return i + 1u64
+                }
+            }
+            i += 1u64
+        }
+        return b.len()
+    }
+    let i = start
+    while i < b.len() && b[i] != 44u8 && b[i] != 125u8 && b[i] != 93u8 && b[i] != 10u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn fold_envelope_unquote(raw: str) -> Option<str> {
+    let decoded: Option<str> = try { .Some(std.json.decode<str>(raw.clone())?) } catch {
+        _ => .None,
+    }
+    decoded
+}
+
+/// Restores the persisted fold when it matches the stored
+/// wraps, marking them folded so the live wire skips
+/// re-opening them. False (no error) when there is no usable
+/// snapshot, leaving the caller to fold normally (Go:
+/// restoreFoldSnapshot).
+pub fn Session.restore_fold_snapshot(mut s: Session, scopes: Vec<PlaneScope>) -> bool needs { nostr.Shim, concord.store.Store } {
+    let key = fold_snapshot_key(s.account, s.community_id)
+    let raw_opt: Option<Vec<u8>> = try { concord.store.Store.blob(key.clone())? } catch {
+        _ => .None,
+    }
+    let raw = match raw_opt {
+        .Some(bytes) => {
+            if bytes.len() == 0u64 {
+                return false
+            }
+            bytes
+        }
+        .None => return false,
+    }
+    let text: str = try { std.text.from_utf8(raw.clone())? } catch {
+        _ => return false,
+    }
+    let version_raw = match fold_envelope_field(text.clone(), "version".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let version = match cli_parse_i64_pub(version_raw.clone()) {
+        .Some(n) => n,
+        .None => return false,
+    }
+    if version != FoldSnapshotVersion.to_i64() {
+        return false
+    }
+    let digest_want = match fold_envelope_field(text.clone(), "digest".clone()) {
+        .Some(raw_digest) => match fold_envelope_unquote(raw_digest.clone()) {
+            .Some(d) => d,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    let (digest, ids) = match fold_digest(s.clone(), scopes.clone()) {
+        .Some(pair) => pair,
+        .None => return false,
+    }
+    if digest_want != digest {
+        return false
+    }
+    let state_raw = match fold_envelope_field(text.clone(), "state".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let restored: Option<concord.community.State> = try { .Some(concord.community.restore_state(state_raw.clone())?) } catch {
+        _ => .None,
+    }
+    let state = match restored {
+        .Some(st) => st,
+        .None => {
+            let _deleted: bool = try { concord.store.Store.delete_blob(key.clone())?; true } catch {
+                _ => false,
+            }
+            return false
+        }
+    }
+    // The snapshot must describe the access this session holds.
+    if state.access.control_pk != s.access.control_pk || state.access.root_epoch != s.access.root_epoch || state.access.community_root != s.access.community_root || state.access.identity.id != s.access.identity.id {
+        return false
+    }
+    s.state = state
+    for id in ids.clone() {
+        session_mark_folded(mut s, id.clone())
+    }
+    s.loaded = true
+    s.fold_snapshot_saved = true
+    s.fold_snapshot_digest = digest.clone()
+    true
+}
+
+/// Parses a plain decimal integer (the envelope version).
+/// Kept local so the client package needs no CLI helpers.
+priv fn cli_parse_i64_pub(s: str) -> Option<i64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let b: [u8] = s
+    let neg = b[0u64] == 45u8
+    let start = if neg { 1u64 } else { 0u64 }
+    if start >= b.len() {
+        return .None
+    }
+    let value = 0u64
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        value = value * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    if neg {
+        .Some(0i64 - value.to_i64())
+    } else {
+        .Some(value.to_i64())
+    }
+}
+
+/// Writes the current folded state and the digest of the wraps
+/// it covers. Best-effort: a store failure only costs a
+/// re-fold later. Skips the re-marshal when the wraps are
+/// unchanged since the last persist (Go: persistFoldSnapshot).
+pub fn Session.persist_fold_snapshot(mut s: Session, scopes: Vec<PlaneScope>) -> () needs { nostr.Shim, concord.store.Store } {
+    let (digest, _ids) = match fold_digest(s.clone(), scopes.clone()) {
+        .Some(pair) => pair,
+        .None => return (),
+    }
+    if s.fold_snapshot_saved && s.fold_snapshot_digest == digest {
+        return ()
+    }
+    let state_json: Option<str> = try { .Some(s.state.snapshot()?) } catch {
+        _ => .None,
+    }
+    let state_text = match state_json {
+        .Some(t) => t,
+        .None => return (),
+    }
+    let envelope = "{\"version\":${FoldSnapshotVersion},\"digest\":\"${digest}\",\"state\":${state_text}}".clone()
+    let stored: bool = try { concord.store.Store.put_blob(fold_snapshot_key(s.account, s.community_id), str_to_bytes(envelope.clone()))?; true } catch {
+        _ => false,
+    }
+    if stored {
+        s.fold_snapshot_saved = true
+        s.fold_snapshot_digest = digest.clone()
+    }
+}
+
+/// Loads the session's folded state (Go: Session.Load): the
+/// persisted snapshot when it matches the stored wraps,
+/// otherwise a store fold of the state planes, persisted for
+/// next time. Returns whether the snapshot was restored.
+/// Folding requires the caller to have synced wraps into the
+/// store; live ingestion keeps the state current afterwards.
+pub fn Session.load(mut s: Session, now: concord.wire.Millis) -> bool needs { nostr.Shim, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    if s.loaded {
+        return false
+    }
+    let scopes = s.scopes()?
+    let state_scopes = fold_state_scopes(scopes.clone())
+    if s.restore_fold_snapshot(state_scopes.clone()) {
+        s.adopt_public_channels()
+        s.loaded = true
+        return true
+    }
+    for sc in state_scopes.clone() {
+        let _evs = fold_scope_wraps(mut s, sc.clone(), now)
+    }
+    s.adopt_public_channels()
+    s.persist_fold_snapshot(state_scopes.clone())
+    s.loaded = true
+    false
+}

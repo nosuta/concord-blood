@@ -322,6 +322,10 @@ are this repo's gate (see AGENTS.md).
       catch-up walk with throttling, sever link retirement, and
       the Refound send path over the staged publication; live
       rekey watch scopes in the Run set remain).
+      Fold snapshot persistence landed too
+      (`client/foldsnapshot.blood`: persisted state snapshot
+      with wrap-set digest, byte-identical Go envelope, Load
+      restore-or-fold wired into warm-open and sync).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so

@@ -477,10 +477,10 @@ priv fn cli_keygen() -> bool needs { nostr.Shim, std.sys.Random, std.sys.Stdio }
     true
 }
 
-/// Restores (if needed) and opens one session, folding stored
-/// wraps store-only (Go: sessionFor + Load). The returned
-/// session is a working copy; callers persist it when they
-/// mutate registration state.
+/// Restores (if needed) and opens one session, loading its
+/// folded state store-only (snapshot or fold; Go: sessionFor +
+/// Load). The returned session is a working copy; callers
+/// persist it when they mutate registration state.
 priv fn cli_open_session(mut c: concord.client.Client, mut pool: nostr.transport.Pool, me: nostr.PubKey, comm: [u8; 32], now: concord.wire.Millis) -> Option<concord.client.Session> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let opened: bool = try { c.restore_session(me, comm, now)? } catch {
         _ => false,
@@ -491,7 +491,7 @@ priv fn cli_open_session(mut c: concord.client.Client, mut pool: nostr.transport
         .None => return .None,
     }
     let folded: concord.client.Session = sess.clone()
-    let _fold: bool = try { folded.sync_state(mut pool, [], cli_ws_config(), 100u64, now)?; true } catch {
+    let _loaded: bool = try { folded.load(now)?; true } catch {
         _ => false,
     }
     .Some(folded)

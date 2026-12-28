@@ -1,0 +1,146 @@
+// Fold snapshot tests: persist/restore round-trip, digest
+// and access mismatches, corrupt-blob discard, and Load.
+// Adapted from Go's foldsnapshot_test.go vectors.
+namespace concord.client
+
+priv fn fs_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn fs_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn fs_seeded() -> (nostr.SecretKey, nostr.PubKey, concord.community.Access, Session) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let owner = fs_key(1u8)
+    let owner_pub = owner.public_key()
+    let access = concord.community.new_access(owner_pub)?
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    let pool = nostr.transport.Pool.new()
+    let meta = concord.community.Metadata {
+        name: "Vector".clone(),
+        description: "".clone(),
+        relays: [],
+        icon: .None,
+        banner: .None,
+        message_expiration: 0u64,
+        custom: Map.new(),
+    }
+    let seeded: bool = try { s.set_metadata(mut pool, [], fs_config(), meta.clone(), concord.wire.Millis { v: 1000000i64 }, owner.clone(), 100u64, true)?; true } catch {
+        _ => false,
+    }
+    pool.close("test")
+    assert seeded
+    (owner, owner_pub, access, s)
+}
+
+test "persist and restore fold snapshot round-trips" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let (_owner, owner_pub, access, s) = fs_seeded()?
+            let comm = access.identity.id
+            let scopes = s.scopes()?
+            let state_scopes = fold_state_scopes(scopes.clone())
+            assert state_scopes.len() == 3u64
+            s.persist_fold_snapshot(state_scopes.clone())
+            assert s.fold_snapshot_saved
+            let key = fold_snapshot_key(owner_pub, comm)
+            let raw = concord.store.Store.blob(key.clone())?
+            match raw.clone() {
+                .Some(bytes) => assert bytes.len() != 0u64,
+                .None => { assert false },
+            }
+            // A fresh session over the same store restores.
+            let s2 = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let restored = s2.restore_fold_snapshot(state_scopes.clone())
+            assert restored
+            assert s2.fold_snapshot_saved
+            match s2.metadata() {
+                .Some(m) => assert m.name == "Vector",
+                .None => { assert false },
+            }
+            // Load on a snapshot-restored session is a no-op
+            // second time (already loaded).
+            let again = s2.load(concord.wire.Millis { v: 1000000i64 })?
+            assert !again
+        }
+    }
+}
+
+test "load folds from store and persists for next open" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let (_owner, owner_pub, access, s) = fs_seeded()?
+            // No snapshot persisted yet: Load folds the stored
+            // wraps and persists one.
+            let s2 = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let was_restored = s2.load(concord.wire.Millis { v: 1000000i64 })?
+            assert !was_restored
+            assert s2.loaded
+            match s2.metadata() {
+                .Some(m) => assert m.name == "Vector",
+                .None => { assert false },
+            }
+            let key = fold_snapshot_key(owner_pub, access.identity.id)
+            let raw = concord.store.Store.blob(key.clone())?
+            match raw {
+                .Some(bytes) => assert bytes.len() != 0u64,
+                .None => { assert false },
+            }
+            // The next session restores instead of folding.
+            let s3 = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let restored = s3.load(concord.wire.Millis { v: 1000000i64 })?
+            assert restored
+        }
+    }
+}
+
+test "fold snapshot rejects digest access and version mismatches" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let (owner, owner_pub, access, s) = fs_seeded()?
+            let comm = access.identity.id
+            let scopes = s.scopes()?
+            let state_scopes = fold_state_scopes(scopes.clone())
+            s.persist_fold_snapshot(state_scopes.clone())
+            let key = fold_snapshot_key(owner_pub, comm)
+            let good_raw: Vec<u8> = match concord.store.Store.blob(key.clone())? {
+                .Some(b) => b,
+                .None => {
+                    assert false
+                    []
+                }
+            }
+            // Extra stored wrap: the digest no longer matches.
+            let ctrl = concord.community.control_keys(access.clone())?
+            let extra = nostr.Event.new()
+            extra.kind = nostr.KindGiftWrap
+            extra.pubkey = ctrl.address
+            extra.created_at = nostr.Timestamp { secs: 1001i64 }
+            extra.content = "x".clone()
+            extra.id = extra.get_id()
+            concord.store.Store.put([concord.store.Event { scope: concord.store.Scope { community: comm, address: ctrl.address }, event: extra.clone() }])?
+            let s2 = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            assert !s2.restore_fold_snapshot(state_scopes.clone())
+            // Restore the blob over a rolled access: the digest
+            // matches again but the access does not.
+            concord.store.Store.delete(concord.store.Scope { community: comm, address: ctrl.address }, extra.id)?
+            concord.store.Store.put_blob(key.clone(), good_raw.clone())?
+            let rolled = concord.community.roll_access(access.clone())?
+            let s3 = new_session(owner_pub, rolled.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            assert !s3.restore_fold_snapshot(state_scopes.clone())
+            // A wrong-version snapshot is refused on restore.
+            concord.store.Store.put_blob(key.clone(), str_to_bytes("{\"version\":2,\"digest\":\"\",\"state\":{}}".clone()))?
+            let s4 = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            assert !s4.restore_fold_snapshot(state_scopes.clone())
+            let _ = owner
+        }
+    }
+}
