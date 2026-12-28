@@ -1,0 +1,91 @@
+// Discover directory tests: listing validation, removal
+// gates, and empty-relay reads. Live publish/resolve legs are
+// covered by the CLI smoke checks against a local relay.
+namespace concord.client
+
+priv fn dp_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn dp_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn dp_link(signer: nostr.PubKey) -> str needs { nostr.Shim, std.sys.Random } fails { concord.invite.Error } {
+    let locator = concord.invite.locator(signer, [])
+    let token: [u8; 16] = [7u8; 16]
+    let fragment = concord.invite.encode_fragment(token, [])?
+    "${locator}#${fragment}".clone()
+}
+
+test "publish discover listing validates link and relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let owner = dp_key(1u8)
+        let owner_pub = owner.public_key()
+        let now = concord.wire.Millis { v: 1700000000000i64 }
+        let good = dp_link(dp_key(9u8).public_key())?
+        let pool = nostr.transport.Pool.new()
+        // A malformed link is refused before any publish.
+        let bad_link: bool = try { publish_discover_listing(mut pool, [], dp_config(), owner_pub, owner.clone(), "not a link".clone(), now, 100u64)?; false } catch {
+            _ => true,
+        }
+        assert bad_link
+        // A well-formed link with no relays cannot publish.
+        let no_relays: bool = try { publish_discover_listing(mut pool, [], dp_config(), owner_pub, owner.clone(), good.clone(), now, 100u64)?; false } catch {
+            _ => true,
+        }
+        assert no_relays
+        // Negative timestamps are refused.
+        let neg_ts: bool = try { publish_discover_listing(mut pool, ["ws://localhost:10547".clone()], dp_config(), owner_pub, owner.clone(), good.clone(), concord.wire.Millis { v: -1i64 }, 100u64)?; false } catch {
+            _ => true,
+        }
+        assert neg_ts
+        pool.close("test")
+    }
+}
+
+test "remove discover listings gates ids" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let owner = dp_key(1u8)
+        let owner_pub = owner.public_key()
+        let pool = nostr.transport.Pool.new()
+        let now = concord.wire.Millis { v: 1700000000000i64 }
+        let zero_id: bool = try { remove_discover_listings(mut pool, [], dp_config(), owner_pub, owner.clone(), [nostr.ID.zero()], now, 100u64)?; false } catch {
+            _ => true,
+        }
+        assert zero_id
+        let empty: bool = try { remove_discover_listings(mut pool, [], dp_config(), owner_pub, owner.clone(), [], now, 100u64)?; false } catch {
+            _ => true,
+        }
+        assert empty
+        pool.close("test")
+    }
+}
+
+test "discover page and resolve fold empty without relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let good = dp_link(dp_key(9u8).public_key())?
+        let pool = nostr.transport.Pool.new()
+        let page = discover_page(mut pool, [], dp_config(), DiscoverOptions { limit: 0u64, resolve: true, until: 0i64 }, 100u64)
+        assert page.invites.len() == 0u64
+        assert page.next_cursor == 0i64
+        let bad_link: Option<concord.invite.Bundle> = resolve_link(mut pool, [], dp_config(), "not a link".clone(), 100u64)
+        match bad_link {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        let unresolved: Option<concord.invite.Bundle> = resolve_link(mut pool, [], dp_config(), good.clone(), 100u64)
+        match unresolved {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        pool.close("test")
+    }
+}

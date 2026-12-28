@@ -1,0 +1,313 @@
+// Discover directory publishing and reading. Ported from
+// ../concord-go/client/discoverpublish.go and discover.go
+// (PublishDiscoverListing, RemoveDiscoverListings,
+// RemoveDiscoverListingsForLinks, DiscoverPage/DiscoverInvites).
+//
+// Blood adaptation: the pool, relays, account, and author key
+// are explicit parameters (Go reads them off the client), and
+// fetch/publish failures fold to empty pages / PublishFailed
+// instead of Go's error returns, matching sync's tolerance.
+// Resolution runs sequentially (Go fans out to six workers;
+// the bound is a latency optimization, not a semantic).
+namespace concord.client
+
+/// Bounds a Discover read when the caller's limit is unset
+/// (Go: DefaultDiscoverLimit).
+pub const DefaultDiscoverLimit: u64 = 100u64
+
+/// Tunables for a Discover directory fetch (Go:
+/// DiscoverOptions).
+pub struct DiscoverOptions {
+    pub limit: u64,
+    pub resolve: bool,
+    /// Unix-second upper bound for keyset pagination; 0 reads
+    /// the newest page.
+    pub until: i64,
+}
+
+/// One public community listing from the Discover directory
+/// (Go: DiscoveredInvite). bundle is set only when the listing
+/// was resolved; resolve_err records why it was not ("" = none).
+pub struct DiscoveredInvite {
+    pub link: str,
+    pub link_signer: nostr.PubKey,
+    pub announcement: nostr.Event,
+    pub bundle: Option<concord.invite.Bundle>,
+    pub resolve_err: str,
+}
+
+/// One keyset page of the Discover directory, newest first
+/// (Go: DiscoverPage).
+pub struct DiscoverPage {
+    pub invites: Vec<DiscoveredInvite>,
+    /// The oldest announcement time on this page when a full
+    /// page came back, else 0 (pass it back as until; the
+    /// boundary listing repeats, so de-duplicate by signer).
+    pub next_cursor: i64,
+}
+
+priv fn disc_trim(s: str) -> str {
+    let b: [u8] = s
+    let start = 0u64
+    let end = b.len()
+    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
+        start += 1u64
+    }
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    let out: Vec<u8> = []
+    let i = start
+    while i < end {
+        out.push(b[i])
+        i += 1u64
+    }
+    let text: str = try { std.text.from_utf8(out)? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+priv fn disc_dedupe(events: Vec<nostr.Event>) -> Vec<nostr.Event> {
+    let out: Vec<nostr.Event> = []
+    for ev in events.clone() {
+        let dup = false
+        for prior in out.clone() {
+            if prior.id == ev.id {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(ev.clone())
+        }
+    }
+    out
+}
+
+priv fn disc_drain(mut pool: nostr.transport.Pool, relays: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let out: Vec<nostr.Event> = []
+    for ev in wraps.clone() {
+        if ev.verify_id_and_signature() {
+            out.push(ev.clone())
+        }
+    }
+    disc_dedupe(out)
+}
+
+priv fn disc_sign_announcement(author_key: nostr.SecretKey, kind: nostr.Kind, account: nostr.PubKey, at: concord.wire.Millis, content: str, tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { Error, std.os.Errno, std.Malformed } {
+    match author_key.public_key() {
+        pk => {
+            if pk != account {
+                fail .WrongAuthor
+            }
+        }
+    }
+    let ev = nostr.Event.new()
+    ev.kind = kind
+    ev.pubkey = account
+    ev.created_at = nostr.Timestamp { secs: at.v / 1000i64 }
+    ev.content = content.clone()
+    ev.tags = nostr.Tags { items: tags.clone() }
+    ev.sign(author_key.clone())?
+    ev
+}
+
+/// Announces a public community in the Discover directory: a
+/// kind-3314 event whose content is the shareable invite link
+/// and nothing else (Go: PublishDiscoverListing). Fails
+/// DiscoverListing for an unparseable link or timestamp,
+/// PublishFailed when no relay accepts.
+pub fn publish_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, link: str, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.invite.Error, std.os.Errno, std.Malformed } {
+    let trimmed = disc_trim(link.clone())
+    let valid: bool = try { concord.invite.parse_link(trimmed.clone())?; true } catch {
+        _ => false,
+    }
+    if !valid {
+        fail Error.DiscoverListing
+    }
+    if at.v < 0i64 {
+        fail Error.DiscoverListing
+    }
+    let ev = disc_sign_announcement(author_key.clone(), concord.discover.KindCommunityAnnouncement, account, at, trimmed.clone(), [])?
+    if !publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    ev
+}
+
+/// Un-lists several of the account's own announcements with
+/// one NIP-09 deletion (Go: RemoveDiscoverListings). Duplicate
+/// ids collapse; a zero or empty set fails DiscoverListing.
+pub fn remove_discover_listings(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, announcement_ids: Vec<nostr.ID>, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, std.os.Errno, std.Malformed } {
+    let ids: Vec<nostr.ID> = []
+    for id in announcement_ids.clone() {
+        if id == nostr.ID.zero() {
+            fail Error.DiscoverListing
+        }
+        let dup = false
+        for prior in ids.clone() {
+            if prior == id {
+                dup = true
+            }
+        }
+        if !dup {
+            ids.push(id)
+        }
+    }
+    if ids.len() == 0u64 {
+        fail Error.DiscoverListing
+    }
+    if at.v < 0i64 {
+        fail Error.DiscoverListing
+    }
+    let tags: Vec<nostr.Tag> = []
+    for id in ids.clone() {
+        tags.push(nostr.Tag { items: ["e".clone(), id.hex()] })
+    }
+    tags.push(nostr.Tag { items: ["k".clone(), concord.wire.tag_number(3314u64)] })
+    let ev = disc_sign_announcement(author_key.clone(), KindDelete, account, at, "".clone(), tags.clone())?
+    if !publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    ev
+}
+
+/// Un-lists one announcement (Go: RemoveDiscoverListing).
+pub fn remove_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, announcement_id: nostr.ID, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, std.os.Errno, std.Malformed } {
+    remove_discover_listings(mut pool, relays.clone(), config.clone(), account, author_key, [announcement_id], at, timeout_ms)?
+}
+
+/// Un-lists the account's own announcements carrying any of
+/// the given link signers (Go: RemoveDiscoverListingsForLinks).
+/// Best-effort: returns how many announcements were un-listed,
+/// 0 when none matched or anything failed.
+pub fn remove_discover_listings_for_links(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, link_signers: Vec<nostr.PubKey>, at: concord.wire.Millis, timeout_ms: u64) -> u64 needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    if link_signers.len() == 0u64 || relays.len() == 0u64 {
+        return 0u64
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([concord.discover.KindCommunityAnnouncement])
+    filter.authors = .Some([account])
+    let events = disc_drain(mut pool, relays.clone(), filter, timeout_ms, config.clone())
+    let ids: Vec<nostr.ID> = []
+    for ev in events.clone() {
+        let ann = match concord.discover.announcement_from_event(ev.clone()) {
+            .Some(a) => a,
+            .None => continue,
+        }
+        for wanted in link_signers.clone() {
+            if ann.link_signer == wanted {
+                ids.push(ev.id)
+            }
+        }
+    }
+    if ids.len() == 0u64 {
+        return 0u64
+    }
+    let removed: bool = try { remove_discover_listings(mut pool, relays.clone(), config.clone(), account, author_key.clone(), ids.clone(), at, timeout_ms)?; true } catch {
+        _ => false,
+    }
+    if removed {
+        ids.len()
+    } else {
+        0u64
+    }
+}
+
+/// Fetches one page of the Discover directory (Go:
+/// DiscoverPage): kind-3314 announcements plus the NIP-09
+/// deletions that un-list them, newest standing announcement
+/// per link signer. With resolve, each listing's bundle is
+/// fetched and decrypted; revoked links drop entirely.
+/// Best-effort: fetch failures fold to empty pages.
+pub fn discover_page(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: DiscoverOptions, timeout_ms: u64) -> DiscoverPage needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let empty = DiscoverPage { invites: [], next_cursor: 0i64 }
+    if relays.len() == 0u64 {
+        return empty
+    }
+    let limit = if opts.limit == 0u64 {
+        DefaultDiscoverLimit
+    } else {
+        opts.limit
+    }
+    let ann_filter = nostr.Filter.new()
+    ann_filter.kinds = .Some([concord.discover.KindCommunityAnnouncement])
+    ann_filter.limit = limit.to_i64()
+    if opts.until != 0i64 {
+        ann_filter.until = nostr.Timestamp { secs: opts.until }
+    }
+    let del_filter = nostr.Filter.new()
+    del_filter.kinds = .Some([KindDelete])
+    let del_tags = nostr.TagMap.new()
+    del_tags.entries.insert("k".clone(), ["3314".clone()])
+    del_filter.tags = .Some(del_tags)
+    del_filter.limit = limit.to_i64()
+    if opts.until != 0i64 {
+        del_filter.until = nostr.Timestamp { secs: opts.until }
+    }
+    let announcements = disc_drain(mut pool, relays.clone(), ann_filter, timeout_ms, config.clone())
+    let deletions = disc_drain(mut pool, relays.clone(), del_filter, timeout_ms, config.clone())
+    let next_cursor = if announcements.len() >= limit {
+        let oldest = announcements[0u64].created_at.secs
+        for ev in announcements.clone() {
+            if ev.created_at.secs < oldest {
+                oldest = ev.created_at.secs
+            }
+        }
+        oldest
+    } else {
+        0i64
+    }
+    let standing = concord.discover.standing(announcements.clone(), deletions.clone())
+    let invites: Vec<DiscoveredInvite> = []
+    for ann in standing.clone() {
+        invites.push(DiscoveredInvite {
+            link: ann.link.clone(),
+            link_signer: ann.link_signer,
+            announcement: ann.event.clone(),
+            bundle: .None,
+            resolve_err: "".clone(),
+        })
+    }
+    if !opts.resolve || invites.len() == 0u64 {
+        return DiscoverPage { invites: invites, next_cursor: next_cursor }
+    }
+    let kept: Vec<DiscoveredInvite> = []
+    for inv in invites.clone() {
+        match resolve_outcome_link(mut pool, relays.clone(), config.clone(), inv.link.clone(), timeout_ms) {
+            .Bundle(b) => {
+                let resolved = inv.clone()
+                resolved.bundle = .Some(b)
+                kept.push(resolved)
+            }
+            .Revoked => {}
+            .Failed => {
+                let unresolved = inv.clone()
+                unresolved.resolve_err = "bundle resolution failed".clone()
+                kept.push(unresolved)
+            }
+        }
+    }
+    DiscoverPage { invites: kept, next_cursor: next_cursor }
+}
+
+priv fn resolve_outcome_link(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link: str, timeout_ms: u64) -> BundleOutcome needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(link.clone())?) } catch {
+        _ => .None,
+    }
+    let (locator, fragment) = match parsed {
+        .Some(p) => p,
+        .None => return .Failed,
+    }
+    resolve_outcome(mut pool, relays.clone(), config.clone(), locator.clone(), fragment.clone(), timeout_ms)
+}
+
+/// The first page of Discover listings, newest first (Go:
+/// DiscoverInvites).
+pub fn discover_invites(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: DiscoverOptions, timeout_ms: u64) -> Vec<DiscoveredInvite> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let page = discover_page(mut pool, relays.clone(), config.clone(), opts.clone(), timeout_ms)
+    page.invites
+}

@@ -1,0 +1,144 @@
+// Invite bundle fetching and link resolution. Ported from
+// ../concord-go/client/fetch.go (FetchInviteBundle, ResolveInvite,
+// ResolveLink, fetchNewest).
+//
+// Blood adaptation: the pool and relay sets are explicit
+// parameters (Go reads them off the client config), fetch
+// failures fold to "not found" outcomes instead of errors, and
+// resolution reports a three-way outcome internally so the
+// Discover directory can drop revoked links while keeping
+// transient failures visible. FetchNaddr/FetchNevent/
+// PreviewInvite ride a later slice.
+namespace concord.client
+
+/// The outcome of one bundle resolution attempt.
+priv enum BundleOutcome {
+    Bundle(concord.invite.Bundle),
+    Revoked,
+    Failed,
+}
+
+priv fn fetch_newest_disc(mut pool: nostr.transport.Pool, relays: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let newest: Option<nostr.Event> = .None
+    for ev in wraps.clone() {
+        if !ev.verify_id_and_signature() {
+            continue
+        }
+        match newest.clone() {
+            .Some(cur) => {
+                if ev.created_at.secs > cur.created_at.secs {
+                    newest = .Some(ev.clone())
+                }
+            }
+            .None => newest = .Some(ev.clone()),
+        }
+    }
+    newest
+}
+
+priv fn bundle_filter(link_signer: nostr.PubKey) -> nostr.Filter {
+    let f = nostr.Filter.new()
+    f.kinds = .Some([concord.invite.KindInviteBundle])
+    f.authors = .Some([link_signer])
+    let tags = nostr.TagMap.new()
+    tags.entries.insert("d".clone(), ["".clone()])
+    f.tags = .Some(tags)
+    f
+}
+
+priv fn fetch_bundle_full(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link_signer: nostr.PubKey, token: Vec<u8>, timeout_ms: u64) -> BundleOutcome needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    if relays.len() == 0u64 {
+        return .Failed
+    }
+    let ev = match fetch_newest_disc(mut pool, relays.clone(), bundle_filter(link_signer), timeout_ms, config.clone()) {
+        .Some(e) => e,
+        .None => return .Failed,
+    }
+    // A revocation tombstone at the bundle coordinate is the
+    // newest copy and reports as Revoked, so the directory can
+    // drop the link entirely.
+    let opened: Option<BundleOutcome> = try { .Some(.Bundle(concord.invite.open_bundle_event(ev.clone(), token.clone())?)) } catch {
+        concord.invite.Error.Revoked => .Some(.Revoked),
+        _ => .None,
+    }
+    match opened {
+        .Some(.Bundle(b)) => .Bundle(b),
+        .Some(.Revoked) => .Revoked,
+        .Some(.Failed) => .Failed,
+        .None => .Failed,
+    }
+}
+
+/// Fetches the addressable invite bundle authored by
+/// link_signer and unlocks it with token (Go:
+/// FetchInviteBundle). Relay hints are tried first, then the
+/// configured relays; when several copies return the newest
+/// wins, so a newer revocation tombstone retires an older
+/// live bundle. None when no bundle resolves.
+pub fn fetch_invite_bundle(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, link_signer: nostr.PubKey, relay_hints: Vec<str>, token: Vec<u8>, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let relays = merge_relays([relay_hints.clone(), configured_relays.clone()])
+    match fetch_bundle_full(mut pool, relays, config.clone(), link_signer, token.clone(), timeout_ms) {
+        .Bundle(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+priv fn resolve_outcome(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, locator: str, fragment: str, timeout_ms: u64) -> BundleOutcome needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let parsed: Option<(nostr.PubKey, Vec<str>)> = try { .Some(concord.invite.parse_locator(locator.clone())?) } catch {
+        _ => .None,
+    }
+    let (link_signer, locator_relays) = match parsed {
+        .Some(p) => p,
+        .None => return .Failed,
+    }
+    let frag: Option<([u8; 16], Vec<str>)> = try { .Some(concord.invite.decode_fragment(fragment.clone())?) } catch {
+        _ => .None,
+    }
+    let (token, fragment_relays) = match frag {
+        .Some(p) => p,
+        .None => return .Failed,
+    }
+    let hints = merge_relays([locator_relays.clone(), fragment_relays.clone()])
+    let relays = merge_relays([hints.clone(), configured_relays.clone()])
+    let token_bytes: Vec<u8> = []
+    let i = 0u64
+    while i < 16u64 {
+        token_bytes.push(token[i])
+        i += 1u64
+    }
+    match fetch_bundle_full(mut pool, relays.clone(), config.clone(), link_signer, token_bytes.clone(), timeout_ms) {
+        .Bundle(b) => {
+            let opened = b.clone()
+            opened.hints = hints.clone()
+            .Bundle(opened)
+        }
+        .Revoked => .Revoked,
+        .Failed => .Failed,
+    }
+}
+
+/// Turns a link locator and fragment into an open bundle
+/// (Go: ResolveInvite). None when the bundle cannot be fetched
+/// or opened (including a revoked link).
+pub fn resolve_invite(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, locator: str, fragment: str, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    match resolve_outcome(mut pool, configured_relays.clone(), config.clone(), locator.clone(), fragment.clone(), timeout_ms) {
+        .Bundle(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Parses a shareable invite link and resolves its bundle
+/// (Go: ResolveLink).
+pub fn resolve_link(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, link: str, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(link.clone())?) } catch {
+        _ => .None,
+    }
+    let (locator, fragment) = match parsed {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    resolve_invite(mut pool, configured_relays.clone(), config.clone(), locator.clone(), fragment.clone(), timeout_ms)
+}

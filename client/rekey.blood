@@ -13,8 +13,8 @@
 // and Run start — Blood's sync signatures carry no signer, so
 // the composition stays with the caller). Live rekey watch
 // scopes in the Run subscription set (run.blood) remain
-// deferred. Discover unlisting on sever stays deferred with
-// the discover-publish slice (invite_links.blood).
+// deferred. Discover unlisting on sever/revoke landed in
+// discoverpublish.blood.
 namespace concord.client
 
 /// Bounds how many base rotations one catch-up follows
@@ -671,7 +671,8 @@ pub fn retire_links_on_sever(list: concord.invite.InviteList, community_id: [u8;
 /// extend the Registry chain captured before the fold reset
 /// (a compaction carries the chain into the new epoch
 /// unchanged, so restarting at version 1 would fork it).
-/// Discover unlisting stays with the discover-publish slice.
+/// Discover announcements carrying retired links are un-listed
+/// best-effort (discoverpublish.blood).
 pub fn Session.retire_links_on_sever(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, new_epoch: u64, reg_version: u64, reg_prev: Option<[u8; 32]>, had_reg: bool, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
     let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
@@ -698,6 +699,15 @@ pub fn Session.retire_links_on_sever(mut s: Session, mut c: Client, mut pool: no
         if !publish_to_relays(mut pool, s.relays.clone(), ev.clone(), timeout_ms, config.clone()) {
             emitted.push(error_event(s.community_id, "sever-link".clone(), "publish revocation failed".clone()))
         }
+    }
+    // Retired links should not linger in Discover either
+    // (best effort, only when this account could have listed).
+    if revocations.len() != 0u64 && s.relays.len() != 0u64 {
+        let signers: Vec<nostr.PubKey> = []
+        for ev in revocations.clone() {
+            signers.push(ev.pubkey)
+        }
+        let _unlisted = remove_discover_listings_for_links(mut pool, s.relays.clone(), config.clone(), s.account, author_key.clone(), signers.clone(), now, timeout_ms)
     }
     let signer = signer_copy_of(author_key.clone())
     let saved: bool = try { c.save_invite_list(mut pool, config.clone(), s.account, updated.clone(), signer, now, timeout_ms)?; true } catch {

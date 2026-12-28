@@ -376,9 +376,11 @@ under option (B).
       refound, dissolve, roles/grant/ban/kick, invite
       create/list/revoke/forget, join --bundle-file), with client
       cores for move/rotate/dissolve and live smoke verification
-      against a local relay in both directions. Still deferred:
-      discover, call (voice broker), invite --refresh/--prune and
-      join-counts, join --link/--locator resolution.
+      against a local relay in both directions. Discover then
+      landed too (client fetch/discoverpublish cores, CLI
+      discover + join --link/--locator, revoke/sever unlisting,
+      smoke-verified live). Still deferred: call (voice broker),
+      invite --refresh/--prune and join-counts.
 - [x] Cross-implementation checks: communities/events created by the Go
       CLI fold identically here and vice versa (verified 2026-12-28
       against a local `nak serve` relay with env-only keys, never

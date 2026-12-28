@@ -10,12 +10,11 @@
 // members, history, channel-create/update/delete/move/rekey,
 // send, metadata, refound, dissolve, role-create/update/roles,
 // grant, ban, kick, invite (create/list/revoke/forget), join
-// (--bundle-file), listen, help — with Go's global flags
-// (--store/--secret/--relay/--offline, env fallbacks
-// CONCORD_SECRET/CONCORD_RELAYS, default store
+// (--bundle-file/--link/--locator), discover, listen, help —
+// with Go's global flags (--store/--secret/--relay/--offline,
+// env fallbacks CONCORD_SECRET/CONCORD_RELAYS, default store
 // ~/.concord/store.db) and output formats. Still deferred:
-// discover and call (voice broker), invite --refresh/--prune,
-// join --link/--locator resolution, invite join-counts and
+// call (voice broker), invite --refresh/--prune and join-counts,
 // revoke channel rotation (client cores ride later slices).
 //
 // Blood divergences: exit status is success vs failure (no 2);
@@ -36,6 +35,12 @@ priv struct GlobalArgs {
     pub relays: Vec<str>,
     pub offline: bool,
     pub rest: Vec<str>,
+}
+
+priv fn cli_out(s: str) -> () needs { std.sys.Stdio } {
+    let _w: bool = try { std.sys.Stdio.write_out(s)?; true } catch {
+        _ => false,
+    }
 }
 
 priv fn cli_err(s: str) -> () needs { std.sys.Stdio } {
@@ -436,9 +441,10 @@ priv fn cli_usage() -> () needs { std.sys.Stdio } {
     cli_err("  ban         --community <hex> [--member <pubkey-hex>]...".clone())
     cli_err("  kick        --community <hex> --member <pubkey-hex>".clone())
     cli_err("  invite      --community <hex> [--label <l>] [--expires <unix-ms>] [--channel <hex>]... | --list | --revoke <signer> | --forget <signer>".clone())
-    cli_err("  join        --bundle-file <path> --token <hex>".clone())
+    cli_err("  join        --bundle-file <path> --token <hex> | --link <url> | --locator <naddr> --fragment <frag>".clone())
+    cli_err("  discover    [--limit <n>] [--no-resolve] [--json] [--publish <link>] [--unlist <event-id>]".clone())
     cli_err("  help".clone())
-    cli_err("Not yet: discover, call (voice broker), invite --refresh/--prune, join --link/--locator.".clone())
+    cli_err("Not yet: call (voice broker), invite --refresh/--prune.".clone())
 }
 
 priv fn cli_ws_config() -> http.WsDialConfig {
@@ -1710,9 +1716,41 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
 }
 
 priv fn cli_cmd_join(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store } {
-    if cli_flag_present(g.rest.clone(), "--link".clone()) || cli_flag_present(g.rest.clone(), "--locator".clone()) || cli_flag_present(g.rest.clone(), "--fragment".clone()) {
-        cli_err("error: join: link resolution is not yet implemented in the Blood client (use --bundle-file)".clone())
-        return false
+    let link_flag: str = match cli_flag_value(g.rest.clone(), "--link".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let locator_flag: str = match cli_flag_value(g.rest.clone(), "--locator".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let fragment_flag: str = match cli_flag_value(g.rest.clone(), "--fragment".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    if link_flag.len() != 0u64 {
+        let bundle = match concord.client.resolve_link(mut pool, g.relays.clone(), cli_ws_config(), link_flag.clone(), 30000u64) {
+            .Some(b) => b,
+            .None => {
+                cli_err("error: join: cannot resolve link".clone())
+                return false
+            }
+        }
+        return cli_join_accept(mut c, mut pool, g.clone(), me, author_key.clone(), now, bundle)
+    }
+    if locator_flag.len() != 0u64 || fragment_flag.len() != 0u64 {
+        if locator_flag.len() == 0u64 || fragment_flag.len() == 0u64 {
+            cli_err("error: join: --locator and --fragment must be given together".clone())
+            return false
+        }
+        let bundle = match concord.client.resolve_invite(mut pool, g.relays.clone(), cli_ws_config(), locator_flag.clone(), fragment_flag.clone(), 30000u64) {
+            .Some(b) => b,
+            .None => {
+                cli_err("error: join: cannot resolve invite".clone())
+                return false
+            }
+        }
+        return cli_join_accept(mut c, mut pool, g.clone(), me, author_key.clone(), now, bundle)
     }
     let bundle_file: str = match cli_flag_value(g.rest.clone(), "--bundle-file".clone()) {
         .Some(v) => v,
@@ -1759,6 +1797,10 @@ priv fn cli_cmd_join(mut c: concord.client.Client, mut pool: nostr.transport.Poo
             return false
         }
     }
+    cli_join_accept(mut c, mut pool, g.clone(), me, author_key.clone(), now, bundle)
+}
+
+priv fn cli_join_accept(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis, bundle: concord.invite.Bundle) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store } {
     let signer = match cli_signer(author_key.clone()) {
         .Some(sg) => sg,
         .None => {
@@ -1774,6 +1816,162 @@ priv fn cli_cmd_join(mut c: concord.client.Client, mut pool: nostr.transport.Poo
         return false
     }
     cli_out_line(cli_hex32(bundle.community_id))
+    true
+}
+
+priv fn cli_json_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = "\"".clone()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push("\\\"".clone())
+        } else if c == 92u8 {
+            out.push("\\\\".clone())
+        } else if c == 10u8 {
+            out.push("\\n".clone())
+        } else if c == 13u8 {
+            out.push("\\r".clone())
+        } else if c == 9u8 {
+            out.push("\\t".clone())
+        } else if c < 32u8 {
+            let one: [u8] = [c]
+            out.push("\\u00${std.enc.hex_str(one)}".clone())
+        } else {
+            let ch: str = try { std.text.from_utf8([c])? } catch {
+                _ => "".clone(),
+            }
+            out.push(ch.clone())
+        }
+        i += 1u64
+    }
+    out.push("\"".clone())
+    out
+}
+
+priv fn cli_cmd_discover(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store } {
+    let relays = g.relays.clone()
+    if relays.len() == 0u64 && !g.offline {
+        relays = concord.invite.stock_relays()
+    }
+    if relays.len() == 0u64 {
+        cli_err("error: discover needs relays; omit --offline and pass --relay or set CONCORD_RELAYS".clone())
+        return false
+    }
+    let publish_link: str = match cli_flag_value(g.rest.clone(), "--publish".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    if publish_link.len() != 0u64 {
+        let ev_opt: Option<nostr.Event> = try { .Some(concord.client.publish_discover_listing(mut pool, relays.clone(), cli_ws_config(), me, author_key.clone(), publish_link.clone(), now, 20000u64)?) } catch {
+            _ => .None,
+        }
+        match ev_opt {
+            .Some(ev) => {
+                cli_out_line("event: ${ev.id.hex()}".clone())
+                return true
+            }
+            .None => {
+                cli_err("error: discover: publish failed".clone())
+                return false
+            }
+        }
+    }
+    let unlist_hex: str = match cli_flag_value(g.rest.clone(), "--unlist".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    if unlist_hex.len() != 0u64 {
+        let id_bytes = match cli_parse_hex32(cli_trim_space(unlist_hex.clone())) {
+            .Some(id) => id,
+            .None => {
+                cli_err("error: discover: invalid --unlist ${unlist_hex}".clone())
+                return false
+            }
+        }
+        let removed: bool = try { concord.client.remove_discover_listing(mut pool, relays.clone(), cli_ws_config(), me, author_key.clone(), nostr.ID { bytes: id_bytes }, now, 20000u64)?; true } catch {
+            _ => false,
+        }
+        if !removed {
+            cli_err("error: discover: unlist failed".clone())
+            return false
+        }
+        cli_out_line("unlisted: ${unlist_hex}".clone())
+        return true
+    }
+    let limit: u64 = match cli_flag_value(g.rest.clone(), "--limit".clone()) {
+        .Some(v) => match cli_parse_u64(cli_trim_space(v.clone())) {
+            .Some(n) => n,
+            .None => concord.client.DefaultDiscoverLimit,
+        },
+        .None => concord.client.DefaultDiscoverLimit,
+    }
+    let resolve = !cli_flag_present(g.rest.clone(), "--no-resolve".clone())
+    let invites = concord.client.discover_invites(mut pool, relays.clone(), cli_ws_config(), concord.client.DiscoverOptions { limit: limit, resolve: resolve, until: 0i64 }, 20000u64)
+    if cli_flag_present(g.rest.clone(), "--json".clone()) {
+        let rows: Vec<str> = []
+        for inv in invites.clone() {
+            let row = "{".clone()
+            row.push("\"link_signer\": \"${inv.link_signer.hex()}\", \"link\": ${cli_json_escape(inv.link.clone())}, \"event_id\": \"${inv.announcement.id.hex()}\", \"created_at\": ${inv.announcement.created_at.secs}".clone())
+            match inv.bundle.clone() {
+                .Some(b) => {
+                    row.push(", \"community_id\": \"${cli_hex32(b.community_id)}\", \"name\": ${cli_json_escape(b.name.clone())}, \"owner\": \"${b.owner.hex()}\", \"channels\": ${b.channels.len()}".clone())
+                    if b.relays.len() != 0u64 {
+                        row.push(", \"relays\": [".clone())
+                        let first = true
+                        for r in b.relays.clone() {
+                            if !first {
+                                row.push(", ".clone())
+                            }
+                            row.push(cli_json_escape(r.clone()))
+                            first = false
+                        }
+                        row.push("]".clone())
+                    }
+                    if b.expires_at != 0i64 {
+                        row.push(", \"expires_at\": ${b.expires_at}".clone())
+                    }
+                }
+                .None => {}
+            }
+            if inv.resolve_err.len() != 0u64 {
+                row.push(", \"resolve_error\": ${cli_json_escape(inv.resolve_err.clone())}".clone())
+            }
+            row.push("}".clone())
+            rows.push(row.clone())
+        }
+        let joined = "[\n".clone()
+        let first = true
+        for r in rows.clone() {
+            if !first {
+                joined.push(",\n".clone())
+            }
+            joined.push("  ${r}".clone())
+            first = false
+        }
+        joined.push("\n]\n".clone())
+        let _o = cli_out(joined.clone())
+        return true
+    }
+    if invites.len() == 0u64 {
+        cli_out_line("(none)".clone())
+        return true
+    }
+    for inv in invites.clone() {
+        let (community, owner, name): (str, str, str) = match inv.bundle.clone() {
+            .Some(b) => {
+                let nm = if b.name.len() != 0u64 {
+                    b.name.clone()
+                } else {
+                    "-".clone()
+                }
+                (cli_hex32(b.community_id), b.owner.hex(), nm)
+            }
+            .None => ("-".clone(), "-".clone(), "-".clone()),
+        }
+        cli_out_line("${inv.link_signer.hex()}\t${community}\t${owner}\t${name}\t${inv.link}".clone())
+    }
     true
 }
 
@@ -1848,8 +2046,11 @@ priv fn cli_dispatch(mut c: concord.client.Client, mut pool: nostr.transport.Poo
     if cmd == "join" {
         return cli_cmd_join(mut c, mut pool, g.clone(), me, author_key.clone(), now)
     }
-    if cmd == "discover" || cmd == "call" {
-        cli_err("error: ${cmd} is not yet implemented in the Blood shell (discover publish and voice broker flows ride later slices)".clone())
+    if cmd == "discover" {
+        return cli_cmd_discover(mut c, mut pool, g.clone(), me, author_key.clone(), now)
+    }
+    if cmd == "call" {
+        cli_err("error: call is not yet implemented in the Blood shell (voice broker flows ride later slices)".clone())
         return false
     }
     let _e = cli_err("error: unknown command ${cmd}".clone())

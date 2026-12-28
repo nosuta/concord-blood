@@ -6,8 +6,8 @@
 //
 // Deferred: published-list recovery merges (recoverInviteList),
 // channel-key rotation on revoke with link re-sealing
-// (RefreshInvite), expired-link pruning, and Discover
-// unlisting on revoke.
+// (RefreshInvite), and expired-link pruning. Discover
+// unlisting on revoke landed in discoverpublish.blood.
 namespace concord.client
 
 /// A created invite link (Go: Invite).
@@ -248,7 +248,11 @@ pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
     if !retired {
         emitted.push(error_event(s.community_id, "invite-list".clone(), "retire invite failed".clone()))
     }
-    (RevokeResult { discover_unlisted: 0u64 }, emitted)
+    // Un-list the account's Discover announcements carrying
+    // this link so the directory stops showing it (best
+    // effort; the count rides RevokeResult).
+    let unlisted = remove_discover_listings_for_links(mut pool, s.relays.clone(), config.clone(), s.account, author_key.clone(), [link_signer.public_key()], at, timeout_ms)
+    (RevokeResult { discover_unlisted: unlisted }, emitted)
 }
 
 /// Removes a link signer from the Registry without a
