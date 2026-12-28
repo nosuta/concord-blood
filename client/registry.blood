@@ -74,6 +74,17 @@ pub struct Client {
     /// Last published Invite List recovery attempt per account
     /// (Go: Client.inviteListFetched).
     pub invite_list_fetched: Vec<InviteListFetchEntry>,
+    /// NIP-46 signer relay sets per account (Go:
+    /// Client.signerRelays): bootstrap reads for the account
+    /// join these relays.
+    pub signer_relays: Vec<SignerRelaysEntry>,
+}
+
+/// One account's NIP-46 signer relay set (Go: the
+/// signerRelays map value).
+pub struct SignerRelaysEntry {
+    pub account: nostr.PubKey,
+    pub relays: Vec<str>,
 }
 
 /// When an account's published Invite List was last merged
@@ -104,6 +115,7 @@ pub fn new_client(config: Config) -> Client fails { Error } {
         closed: false,
         profile_cache: [],
         invite_list_fetched: [],
+        signer_relays: [],
     }
 }
 
@@ -369,6 +381,7 @@ pub fn Client.close_client(mut c: Client) -> () {
     }
     c.closed = true
     c.sessions = []
+    c.signer_relays = []
     let bus = c.bus.clone()
     bus.close_bus()
     c.bus = bus

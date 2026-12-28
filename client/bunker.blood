@@ -1,0 +1,453 @@
+// NIP-46 bunker (remote signer) accounts. Ported from
+// ../concord-go/client/bunker.go (ParseBunkerURI,
+// AddBunkerAccount, AddBunkerKeyer, signer relays).
+//
+// Blood adaptation: Go holds one always-on bunker transport
+// per account behind the nostr.Keyer interface; a Blood
+// KeySigner is a concrete local signer, so live bunker
+// signing cannot ride the KeySigner parameter the send ops
+// take. This slice lands the URI parser, one-shot RPC
+// primitives (build request / await response over an
+// explicit pool, correlated by the request id), explicit
+// sign/encrypt/decrypt RPC helpers for frontends, offline
+// bunker registration, and signer-relay tracking.
+// Registration persists no transport: Client.close clears
+// the relay sets, and there is no subscription to cancel.
+// Switching send ops to a transport-backed signer is
+// deferred with the nostr-blood KeySigner alike.
+namespace concord.client
+
+/// A parsed bunker:// remote-signer connection string
+/// (Go: BunkerURI).
+pub struct BunkerURI {
+    /// The remote signer's public key.
+    pub target: nostr.PubKey,
+    /// The signer's relays the client publishes and reads on.
+    pub relays: Vec<str>,
+    /// The connection secret when the signer requires one.
+    pub secret: str,
+}
+
+/// The persisted material needed to re-register a NIP-46
+/// account without contacting the signer (Go:
+/// BunkerAccount).
+pub struct BunkerAccount {
+    /// The account public key the signer reported.
+    pub pubkey: nostr.PubKey,
+    /// The remote signer's public key.
+    pub target: nostr.PubKey,
+    /// The signer's relay set.
+    pub relays: Vec<str>,
+    /// This device's client key for talking to the signer.
+    pub client_key: nostr.SecretKey,
+}
+
+priv fn bunker_percent_decode(s: str) -> str {
+    let b: [u8] = s.clone()
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2u64 < b.len() {
+            let hi = hex_val_of(b[i + 1u64])
+            let lo = hex_val_of(b[i + 2u64])
+            match (hi, lo) {
+                (.Some(h), .Some(l)) => {
+                    out.push(h * 16u8 + l)
+                    i += 3u64
+                    continue
+                }
+                _ => {}
+            }
+        }
+        if b[i] == 43u8 {
+            out.push(32u8)
+        } else {
+            out.push(b[i])
+        }
+        i += 1u64
+    }
+    let text: str = try { std.text.from_utf8(out)? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+priv fn hex_val_of(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        return .Some(c - 48u8)
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return .Some(c - 97u8 + 10u8)
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return .Some(c - 65u8 + 10u8)
+    }
+    .None
+}
+
+/// Parses a bunker:// URI of the form
+/// `bunker://<signer-pubkey>?relay=<wss>&secret=<hex>`
+/// (Go: ParseBunkerURI). Performs no I/O, so it is also the
+/// validator a frontend uses before attempting a login.
+pub fn parse_bunker_uri(raw: str) -> BunkerURI needs { nostr.Shim } fails { Error } {
+    let trimmed = disc_trim(raw.clone())
+    if !trimmed.starts_with("bunker://".clone()) {
+        fail .BadBunkerURI
+    }
+    let rest = trimmed[9u64..trimmed.len()].clone()
+    let rb: [u8] = rest.clone()
+    let host_end = 0u64
+    while host_end < rb.len() && rb[host_end] != 47u8 && rb[host_end] != 63u8 {
+        host_end += 1u64
+    }
+    let host = rest[0u64..host_end].clone()
+    let target: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(host.clone())?) } catch {
+        _ => .None,
+    }
+    let target = match target {
+        .Some(pk) => pk,
+        .None => fail .BadBunkerURI,
+    }
+    let relays: Vec<str> = []
+    let secret = "".clone()
+    if host_end < rb.len() && rb[host_end] == 63u8 {
+        let query = rest[host_end + 1u64..rb.len()].clone()
+        for pair in query.split("&".clone()).clone() {
+            if pair.len() == 0u64 {
+                continue
+            }
+            let kv: Vec<str> = pair.split("=".clone())
+            let key = bunker_percent_decode(kv[0u64].clone())
+            let value = if kv.len() >= 2u64 {
+                bunker_percent_decode(kv[1u64].clone())
+            } else {
+                "".clone()
+            }
+            if key == "relay" {
+                let relay = disc_trim(value.clone())
+                if relay.len() != 0u64 {
+                    relays.push(relay.clone())
+                }
+            } else if key == "secret" {
+                secret = value.clone()
+            }
+        }
+    }
+    if relays.len() == 0u64 {
+        fail .BadBunkerURI
+    }
+    BunkerURI { target: target, relays: relays, secret: secret }
+}
+
+priv fn signer_set_relays(mut c: Client, pub: nostr.PubKey, relays: Vec<str>) -> () {
+    let merged = merge_relays([relays.clone()])
+    let i = 0u64
+    while i < c.signer_relays.len() {
+        if c.signer_relays[i].account == pub {
+            c.signer_relays[i].relays = merged
+            return ()
+        }
+        i += 1u64
+    }
+    c.signer_relays.push(SignerRelaysEntry { account: pub, relays: merged })
+}
+
+/// The signer relays recorded for an account, joining its
+/// bootstrap read set (Go: signerRelaysFor). Empty for a
+/// non-bunker account.
+pub fn Client.signer_relays_for(c: Client, pub: nostr.PubKey) -> Vec<str> {
+    for entry in c.signer_relays.clone() {
+        if entry.account == pub {
+            return entry.relays.clone()
+        }
+    }
+    []
+}
+
+priv fn bunker_client_signer(client_key: nostr.SecretKey) -> Option<nostr.KeySigner> needs { nostr.Shim } {
+    let copy: Option<nostr.SecretKey> = nostr.SecretKey.from_slice(client_key.bytes())
+    match copy {
+        .Some(sk) => .Some(nostr.KeySigner.new(move sk)),
+        .None => .None,
+    }
+}
+
+priv fn secret_is_zero(sk: nostr.SecretKey) -> bool {
+    let b: [u8] = sk.bytes()
+    for c in b {
+        if c != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds one NIP-46 request event: the JSON-RPC payload
+/// NIP-44-encrypted to the signer, signed by the client key
+/// (Go: bunkerTransport.rpc's request half). The request id
+/// is the fixed one-shot id; sequential calls on one pool
+/// cannot overlap, so correlation stays unambiguous.
+pub fn bunker_build_request(client_key: nostr.SecretKey, target: nostr.PubKey, method: str, params: Vec<str>, now: concord.wire.Millis) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random } {
+    let signer = match bunker_client_signer(client_key.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let payload = "{\"id\":\"concord-1\",\"method\":\"${method.clone()}\",\"params\":[${rpc_params_json(params.clone())}]}".clone()
+    let content: Option<str> = try { .Some(signer.encrypt(payload.clone(), target)?) } catch {
+        _ => .None,
+    }
+    let content = match content {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let client_pub = client_key.public_key()
+    let ev = nostr.Event.new()
+    ev.kind = nostr.KindNostrConnect
+    ev.pubkey = client_pub
+    ev.created_at = nostr.Timestamp { secs: now.v / 1000i64 }
+    ev.content = content.clone()
+    ev.tags = nostr.Tags { items: [nostr.Tag { items: ["p".clone(), target.hex()] }] }
+    ev.id = ev.get_id()
+    let signed: bool = try { ev.sign(client_key.clone())?; true } catch {
+        _ => false,
+    }
+    if !signed {
+        return .None
+    }
+    .Some(ev)
+}
+
+priv fn rpc_params_json(params: Vec<str>) -> str {
+    let out = "".clone()
+    let first = true
+    for param in params.clone() {
+        if !first {
+            out.push(",".clone())
+        }
+        first = false
+        out.push("\"${json_escape(param.clone())}\"".clone())
+    }
+    out
+}
+
+/// Decrypts and matches one response event against the
+/// expected request id (Go: bunkerTransport.dispatch +
+/// rpc's wait). Our own request echoes never match, and a
+/// response carrying an error folds to None.
+pub fn bunker_parse_response(client_key: nostr.SecretKey, target: nostr.PubKey, ev: nostr.Event) -> Option<str> needs { nostr.Shim } {
+    if ev.kind != nostr.KindNostrConnect {
+        return .None
+    }
+    let client_pub = client_key.public_key()
+    if ev.pubkey == client_pub {
+        return .None
+    }
+    let signer = match bunker_client_signer(client_key.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let plain: Option<str> = try { .Some(signer.decrypt(ev.content.clone(), target)?) } catch {
+        _ => .None,
+    }
+    let plain = match plain {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let fields = parse_flat_object(plain.clone())
+    if jstr(fields.clone(), "id".clone()) != "concord-1" {
+        return .None
+    }
+    if jstr(fields.clone(), "error".clone()).len() != 0u64 {
+        return .None
+    }
+    .Some(jstr(fields.clone(), "result".clone()))
+}
+
+/// Fetches signer responses on the bunker relays and
+/// returns the result matching the one-shot request id
+/// (Go: the transport's response subscription, one-shot).
+pub fn bunker_await_response(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, client_key: nostr.SecretKey, target: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    if relays.len() == 0u64 {
+        return .None
+    }
+    let client_pub = client_key.public_key()
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([nostr.KindNostrConnect])
+    filter.authors = .Some([target])
+    let tags = nostr.TagMap.new()
+    tags.entries.insert("p".clone(), [client_pub.hex()])
+    filter.tags = .Some(tags)
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    for ev in events.clone() {
+        match bunker_parse_response(client_key.clone(), target, ev.clone()) {
+            .Some(result) => return .Some(result),
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Sends one NIP-46 request and waits for its response
+/// (Go: bunkerTransport.rpc, one-shot form). The response
+/// subscription is opened BEFORE publishing (ephemeral
+/// 24133 responses are only delivered to live
+/// subscriptions), then polled until the matching response
+/// arrives or the budget lapses. None on any transport,
+/// crypto, or signer rejection.
+pub fn bunker_rpc(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, method: str, params: Vec<str>, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let now_ms = nostr.Timestamp.now().secs * 1000i64
+    let ev = match bunker_build_request(client_key.clone(), target, method.clone(), params.clone(), concord.wire.Millis { v: now_ms }) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    let client_pub = client_key.public_key()
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([nostr.KindNostrConnect])
+    filter.authors = .Some([target])
+    let tags = nostr.TagMap.new()
+    tags.entries.insert("p".clone(), [client_pub.hex()])
+    filter.tags = .Some(tags)
+    let serial = pool.subscribe(relays.clone(), filter.clone(), "concord-nip46".clone(), config.clone())
+    if !publish_to_relays(mut pool, relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+        pool.unsubscribe(serial)
+        return .None
+    }
+    let outs: Vec<nostr.transport.PoolOut> = try { pool.poll(serial, timeout_ms)? } catch {
+        _ => []
+    }
+    pool.unsubscribe(serial)
+    for out in outs.clone() {
+        match out.clone() {
+            .Event { pool_serial: _ps, relay_url: _ru, event: rev } => {
+                match bunker_parse_response(client_key.clone(), target, rev.clone()) {
+                    .Some(result) => return .Some(result),
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Registers a NIP-46 account from persisted material
+/// without contacting the signer (Go: AddBunkerKeyer): the
+/// offline restart path. The account registers as external
+/// with no local signer attached (live signing rides the
+/// explicit bunker_* RPC helpers until a transport-backed
+/// signer exists); its signer relays join the bootstrap
+/// read set.
+pub fn Client.add_bunker_keyer(mut c: Client, acct: BunkerAccount) -> Option<nostr.PubKey> needs { nostr.Shim } {
+    if acct.pubkey == nostr.ZeroPK || acct.target == nostr.ZeroPK || secret_is_zero(acct.client_key.clone()) {
+        return .None
+    }
+    if c.closed {
+        return .None
+    }
+    let existing: Option<u64> = .None
+    let i = 0u64
+    while i < c.accounts.len() {
+        if c.accounts[i].pubkey == acct.pubkey {
+            existing = .Some(i)
+        }
+        i += 1u64
+    }
+    match existing {
+        .Some(idx) => c.accounts[idx] = AccountRecord { pubkey: acct.pubkey, secret: .None, signer: .None },
+        .None => c.accounts.push(AccountRecord { pubkey: acct.pubkey, secret: .None, signer: .None }),
+    }
+    signer_set_relays(mut c, acct.pubkey, acct.relays.clone())
+    .Some(acct.pubkey)
+}
+
+/// Connects to the signer named by a bunker:// URI and
+/// registers the account it controls (Go:
+/// AddBunkerAccount). A zero client key generates a fresh
+/// one; the effective key is returned so the caller can
+/// persist it alongside the URI for an offline restart.
+/// None on any failure (parse, connect, get_public_key).
+pub fn Client.add_bunker_account(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, uri: str, client_key_in: nostr.SecretKey, timeout_ms: u64) -> Option<(nostr.PubKey, nostr.SecretKey)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let parsed: Option<BunkerURI> = try { .Some(parse_bunker_uri(uri.clone())?) } catch {
+        _ => .None,
+    }
+    let parsed = match parsed {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let client_key: nostr.SecretKey = if secret_is_zero(client_key_in.clone()) {
+        let generated: Option<nostr.SecretKey> = try { .Some(nostr.SecretKey.generate()?) } catch {
+            _ => .None,
+        }
+        match generated {
+            .Some(sk) => sk,
+            .None => return .None,
+        }
+    } else {
+        client_key_in.clone()
+    }
+    if parsed.secret.len() != 0u64 {
+        let connected: Option<str> = bunker_rpc(mut pool, parsed.relays.clone(), config.clone(), parsed.target, client_key.clone(), "connect".clone(), [parsed.target.hex(), parsed.secret.clone()], timeout_ms)
+        match connected {
+            .Some(_r) => {}
+            .None => return .None,
+        }
+    }
+    let result: Option<str> = bunker_rpc(mut pool, parsed.relays.clone(), config.clone(), parsed.target, client_key.clone(), "get_public_key".clone(), [], timeout_ms)
+    let result = match result {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let pub: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(result.clone())?) } catch {
+        _ => .None,
+    }
+    let pub = match pub {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let acct = BunkerAccount {
+        pubkey: pub,
+        target: parsed.target,
+        relays: parsed.relays.clone(),
+        client_key: client_key.clone(),
+    }
+    match c.add_bunker_keyer(acct.clone()) {
+        .Some(p) => .Some((p, client_key.clone())),
+        .None => .None,
+    }
+}
+
+/// Asks the remote signer to sign an event and installs the
+/// returned copy after verifying it carries the account key
+/// and a valid signature (Go: nip46Keyer.SignEvent).
+pub fn bunker_sign_event(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, account_pub: nostr.PubKey, ev: nostr.Event, timeout_ms: u64) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let result: Option<str> = bunker_rpc(mut pool, relays.clone(), config.clone(), target, client_key.clone(), "sign_event".clone(), [ev.to_json()], timeout_ms)
+    let result = match result {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let signed: Option<nostr.Event> = try { .Some(nostr.Event.from_json(result.clone())?) } catch {
+        _ => .None,
+    }
+    let signed = match signed {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    if signed.pubkey != account_pub || !signed.verify_id_and_signature() {
+        return .None
+    }
+    .Some(signed)
+}
+
+/// NIP-44 encrypt through the signer (Go:
+/// nip46Keyer.Encrypt).
+pub fn bunker_encrypt(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, plaintext: str, recipient: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    bunker_rpc(mut pool, relays.clone(), config.clone(), target, client_key.clone(), "nip44_encrypt".clone(), [recipient.hex(), plaintext.clone()], timeout_ms)
+}
+
+/// NIP-44 decrypt through the signer (Go:
+/// nip46Keyer.Decrypt).
+pub fn bunker_decrypt(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, ciphertext: str, sender: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    bunker_rpc(mut pool, relays.clone(), config.clone(), target, client_key.clone(), "nip44_decrypt".clone(), [sender.hex(), ciphertext.clone()], timeout_ms)
+}

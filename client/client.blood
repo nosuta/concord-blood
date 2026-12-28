@@ -67,6 +67,7 @@ pub enum Error {
     Reference,
     ReferenceNotFound,
     NoRelayHints,
+    BadBunkerURI,
 }
 
 /// A remembered channel display name (Go: Session.names entries).

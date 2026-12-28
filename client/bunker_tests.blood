@@ -1,0 +1,319 @@
+// Bunker (NIP-46 remote signer) tests: URI parsing,
+// offline keyer registration, signer-relay tracking, and a
+// live request/response interleave against a local relay.
+// Adapted from Go's bunker_test.go vectors.
+namespace concord.client
+
+priv fn bk_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn bk_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn bk_signer(sk: nostr.SecretKey) -> nostr.KeySigner {
+    let copy = nostr.SecretKey.from_slice(sk.bytes()) ?? nostr.SecretKey.zero()
+    nostr.KeySigner.new(move copy)
+}
+
+test "parse bunker uri" {
+    provide { nostr.Shim } {
+        let target = bk_key(3u8).public_key()
+        let raw = "bunker://${target.hex()}?relay=wss%3A%2F%2Frelay.example&relay=wss://second.example&secret=abc123".clone()
+        let parsed: Option<BunkerURI> = try { .Some(parse_bunker_uri(raw.clone())?) } catch {
+            _ => .None,
+        }
+        match parsed {
+            .Some(uri) => {
+                assert uri.target == target
+                assert uri.relays.len() == 2u64
+                assert uri.relays[0u64] == "wss://relay.example"
+                assert uri.relays[1u64] == "wss://second.example"
+                assert uri.secret == "abc123"
+            }
+            .None => { assert false },
+        }
+        // Surrounding whitespace trims; secret defaults empty.
+        let padded = "  bunker://${target.hex()}?relay=wss://relay.example  ".clone()
+        let parsed2: Option<BunkerURI> = try { .Some(parse_bunker_uri(padded.clone())?) } catch {
+            _ => .None,
+        }
+        match parsed2 {
+            .Some(uri) => {
+                assert uri.relays.len() == 1u64
+                assert uri.secret.len() == 0u64
+            }
+            .None => { assert false },
+        }
+        let bad_scheme: bool = try { parse_bunker_uri("nostrconnect://${target.hex()}?relay=wss://r.example".clone())?; false } catch {
+            Error.BadBunkerURI => true,
+            _ => false,
+        }
+        assert bad_scheme
+        let bad_target: bool = try { parse_bunker_uri("bunker://notakey?relay=wss://r.example".clone())?; false } catch {
+            Error.BadBunkerURI => true,
+            _ => false,
+        }
+        assert bad_target
+        let no_relay: bool = try { parse_bunker_uri("bunker://${target.hex()}".clone())?; false } catch {
+            Error.BadBunkerURI => true,
+            _ => false,
+        }
+        assert no_relay
+        let empty_relay: bool = try { parse_bunker_uri("bunker://${target.hex()}?relay=".clone())?; false } catch {
+            Error.BadBunkerURI => true,
+            _ => false,
+        }
+        assert empty_relay
+    }
+}
+
+test "add bunker keyer registers offline and tracks relays" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let c = new_client(default_config())?
+            let acct_pub = bk_key(4u8).public_key()
+            let target = bk_key(5u8).public_key()
+            let good = BunkerAccount {
+                pubkey: acct_pub,
+                target: target,
+                relays: ["wss://signer.example".clone()],
+                client_key: bk_key(6u8),
+            }
+            let registered: Option<nostr.PubKey> = c.add_bunker_keyer(good.clone())
+            match registered {
+                .Some(pub) => assert pub == acct_pub,
+                .None => { assert false },
+            }
+            assert c.has_account(acct_pub)
+            // No local signer is attached (live signing rides
+            // the explicit bunker RPC helpers).
+            match c.account_signer(acct_pub) {
+                .Some(_s) => { assert false },
+                .None => {}
+            }
+            let raw_refused: bool = try { c.require_local_key(acct_pub)?; false } catch {
+                Error.ExternalSigner => true,
+                _ => false,
+            }
+            assert raw_refused
+            let relays = c.signer_relays_for(acct_pub)
+            assert relays.len() == 1u64
+            assert relays[0u64] == "wss://signer.example"
+            // Invalid material refuses.
+            let no_key = BunkerAccount {
+                pubkey: bk_key(7u8).public_key(),
+                target: target,
+                relays: ["wss://signer.example".clone()],
+                client_key: nostr.SecretKey.zero(),
+            }
+            match c.add_bunker_keyer(no_key.clone()) {
+                .Some(_p) => { assert false },
+                .None => {}
+            }
+            let no_pub = BunkerAccount {
+                pubkey: nostr.ZeroPK,
+                target: target,
+                relays: [],
+                client_key: bk_key(6u8),
+            }
+            match c.add_bunker_keyer(no_pub.clone()) {
+                .Some(_p) => { assert false },
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn bk_response_event(target_sk: nostr.SecretKey, client_pub: nostr.PubKey, payload: str) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random } {
+    let signer = bk_signer(target_sk.clone())
+    let content: Option<str> = try { .Some(signer.encrypt(payload.clone(), client_pub)?) } catch {
+        _ => .None,
+    }
+    let content = match content {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ev = nostr.Event.new()
+    ev.kind = nostr.KindNostrConnect
+    ev.pubkey = target_sk.public_key()
+    ev.created_at = nostr.Timestamp { secs: 1700000000i64 }
+    ev.content = content.clone()
+    ev.tags = nostr.Tags { items: [nostr.Tag { items: ["p".clone(), client_pub.hex()] }] }
+    ev.id = ev.get_id()
+    let signed: bool = try { ev.sign(target_sk.clone())?; true } catch {
+        _ => false,
+    }
+    if !signed {
+        return .None
+    }
+    .Some(ev)
+}
+
+test "bunker response parsing gates" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let client_key = bk_key(11u8)
+        let client_pub = client_key.public_key()
+        let target_sk = bk_key(12u8)
+        let target_pub = target_sk.public_key()
+        // Matching result resolves.
+        let good: Option<nostr.Event> = bk_response_event(target_sk.clone(), client_pub, "{\"id\":\"concord-1\",\"result\":\"ok-result\"}".clone())
+        match good {
+            .Some(ev) => {
+                match bunker_parse_response(client_key.clone(), target_pub, ev.clone()) {
+                    .Some(result) => assert result == "ok-result",
+                    .None => { assert false },
+                }
+            }
+            .None => { assert false },
+        }
+        // Wrong id never matches.
+        let wrong_id: Option<nostr.Event> = bk_response_event(target_sk.clone(), client_pub, "{\"id\":\"concord-99\",\"result\":\"x\"}".clone())
+        match wrong_id {
+            .Some(ev) => match bunker_parse_response(client_key.clone(), target_pub, ev.clone()) {
+                .Some(_r) => { assert false },
+                .None => {}
+            },
+            .None => { assert false },
+        }
+        // An error response folds to None.
+        let err_resp: Option<nostr.Event> = bk_response_event(target_sk.clone(), client_pub, "{\"id\":\"concord-1\",\"error\":\"rejected\"}".clone())
+        match err_resp {
+            .Some(ev) => match bunker_parse_response(client_key.clone(), target_pub, ev.clone()) {
+                .Some(_r) => { assert false },
+                .None => {}
+            },
+            .None => { assert false },
+        }
+        // Our own request echoed back never matches.
+        let own_req: Option<nostr.Event> = bunker_build_request(client_key.clone(), target_pub, "get_public_key".clone(), [], concord.wire.Millis { v: 1700000000000i64 })
+        match own_req {
+            .Some(ev) => match bunker_parse_response(client_key.clone(), target_pub, ev.clone()) {
+                .Some(_r) => { assert false },
+                .None => {}
+            },
+            .None => { assert false },
+        }
+    }
+}
+
+// Live request/response interleave (opt-in via
+// BLOOD_LIVE_RELAY): the test plays the signer between the
+// client's publish and await steps.
+test "live bunker rpc round trip" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+        if relay.len() == 0u64 {
+            return
+        }
+        let client_key = bk_key(21u8)
+        let client_pub = client_key.public_key()
+        let target_sk = bk_key(22u8)
+        let target_pub = target_sk.public_key()
+        let pool = nostr.transport.Pool.new()
+        let now = concord.wire.Millis { v: 1700000000000i64 }
+        // The signer side subscribes first: relays mute
+        // ephemeral (24133) publishes nobody is listening for.
+        let req_filter = nostr.Filter.new()
+        req_filter.kinds = .Some([nostr.KindNostrConnect])
+        req_filter.authors = .Some([client_pub])
+        let req_tags = nostr.TagMap.new()
+        req_tags.entries.insert("p".clone(), [target_pub.hex()])
+        req_filter.tags = .Some(req_tags)
+        let pool_signer = nostr.transport.Pool.new()
+        let signer_serial = pool_signer.subscribe([relay.clone()], req_filter.clone(), "test-signer".clone(), bk_config())
+        let request: Option<nostr.Event> = bunker_build_request(client_key.clone(), target_pub, "get_public_key".clone(), [], now)
+        let published = false
+        match request.clone() {
+            .Some(ev) => published = publish_to_relays(mut pool, [relay.clone()], ev.clone(), 20000u64, bk_config()),
+            .None => {}
+        }
+        let outs: Vec<nostr.transport.PoolOut> = try { pool_signer.poll(signer_serial, 20000u64)? } catch {
+            _ => []
+        }
+        let target_signer = bk_signer(target_sk.clone())
+        let saw_method = false
+        for out in outs.clone() {
+            match out.clone() {
+                .Event { pool_serial: _ps, relay_url: _ru, event: ev } => {
+                    let plain: Option<str> = try { .Some(target_signer.decrypt(ev.content.clone(), client_pub)?) } catch {
+                        _ => .None,
+                    }
+                    match plain {
+                        .Some(text) => {
+                            let fields = parse_flat_object(text.clone())
+                            if jstr(fields.clone(), "method".clone()) == "get_public_key" {
+                                saw_method = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The client side subscribes for the response before
+        // the signer publishes it (ephemeral mute otherwise).
+        let resp_filter = nostr.Filter.new()
+        resp_filter.kinds = .Some([nostr.KindNostrConnect])
+        resp_filter.authors = .Some([target_pub])
+        let resp_tags = nostr.TagMap.new()
+        resp_tags.entries.insert("p".clone(), [client_pub.hex()])
+        resp_filter.tags = .Some(resp_tags)
+        let resp_serial = pool.subscribe([relay.clone()], resp_filter.clone(), "test-client".clone(), bk_config())
+        let _ = resp_serial
+        let response: Option<nostr.Event> = bk_response_event(target_sk.clone(), client_pub, "{\"id\":\"concord-1\",\"result\":\"${target_pub.hex()}\"}".clone())
+        let responded = false
+        match response.clone() {
+            .Some(ev) => responded = publish_to_relays(mut pool_signer, [relay.clone()], ev.clone(), 20000u64, bk_config()),
+            .None => {}
+        }
+        let resp_outs: Vec<nostr.transport.PoolOut> = try { pool.poll(resp_serial, 5000u64)? } catch {
+            _ => []
+        }
+        let awaited: Option<str> = .None
+        for out in resp_outs.clone() {
+            match out.clone() {
+                .Event { pool_serial: _ps, relay_url: _ru, event: rev } => {
+                    match awaited.clone() {
+                        .Some(_cur) => {}
+                        .None => awaited = bunker_parse_response(client_key.clone(), target_pub, rev.clone()),
+                    }
+                }
+                _ => {}
+            }
+        }
+        pool.close("test")
+        pool_signer.close("test-signer")
+        assert published
+        assert saw_method
+        assert responded
+        match awaited {
+            .Some(result) => assert result == target_pub.hex(),
+            .None => { assert false },
+        }
+    }
+}
+
+test "add bunker account refuses malformed uri without network" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let c = new_client(default_config())?
+            let pool = nostr.transport.Pool.new()
+            let refused: Option<(nostr.PubKey, nostr.SecretKey)> = c.add_bunker_account(mut pool, bk_config(), "https://example.com/not-bunker".clone(), bk_key(31u8), 100u64)
+            pool.close("test")
+            match refused {
+                .Some(_v) => { assert false },
+                .None => {}
+            }
+        }
+    }
+}

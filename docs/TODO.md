@@ -470,7 +470,10 @@ under option (B).
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests
       vs Blood's ~170. Missing implementations (port next, in
-      order): bunker/external signer accounts. (Blossom upload
+      order): transport-backed bunker signing (KeySigner is
+      concrete-local in Blood; URI/RPC/registration landed in
+      client/bunker.blood with explicit bunker_* RPC helpers).
+      (Blossom upload
       already had a service port; its Go vectors — BUD-11 token
       verification, ciphertext round-trip, explicit-server and
       descriptor-URL fallback — were ported into
