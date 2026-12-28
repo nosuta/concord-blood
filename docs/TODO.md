@@ -470,7 +470,11 @@ under option (B).
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests
       vs Blood's ~170. Missing implementations (port next, in
-      order): blossom upload, bunker/external signer accounts.
+      order): bunker/external signer accounts. (Blossom upload
+      already had a service port; its Go vectors — BUD-11 token
+      verification, ciphertext round-trip, explicit-server and
+      descriptor-URL fallback — were ported into
+      client/media_tests.blood.)
       Relay list publishing landed too (`client/relaylists.blood`:
       PublishRelayList markers/dedupe, PublishDmRelayList,
       SyncRelayLists newest-wins with discovery fallback; no

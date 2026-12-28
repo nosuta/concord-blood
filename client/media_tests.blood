@@ -1,10 +1,27 @@
-// Media upload tests with an in-test Blossom layer: plain and
-// encrypted uploads, server resolution, and gate refusals.
+// Media upload tests with a recording in-test Blossom
+// layer: plain and encrypted uploads (URL, content type,
+// ciphertext round-trip, BUD-11 authorization token), server
+// resolution, descriptor URL fallback, and gate refusals.
+// Adapted from Go's blossom_test.go vectors.
 namespace concord.client
 
-pub layer TestBlossom: BlossomUpload {
+/// Records the last upload into the MemStore under
+/// test/blossom/* so tests can assert the URL, body, and
+/// authorization token the engine built.
+pub layer TestBlossom: BlossomUpload needs { concord.store.Store } {
     fn put(url: str, content_type: str, data: Vec<u8>, authorization: str) -> nostr.nipb0.blossom.BlobDescriptor fails { Error } {
-        let _auth = authorization.clone()
+        let _s1: bool = try { concord.store.Store.put_blob("test/blossom/url".clone(), str_to_bytes(url.clone()))?; true } catch {
+            _ => false
+        }
+        let _s2: bool = try { concord.store.Store.put_blob("test/blossom/content-type".clone(), str_to_bytes(content_type.clone()))?; true } catch {
+            _ => false
+        }
+        let _s3: bool = try { concord.store.Store.put_blob("test/blossom/data".clone(), data.clone())?; true } catch {
+            _ => false
+        }
+        let _s4: bool = try { concord.store.Store.put_blob("test/blossom/auth".clone(), str_to_bytes(authorization.clone()))?; true } catch {
+            _ => false
+        }
         let hash = persist_hex32(std.crypto.sha256(data.clone()))
         let base = url.clone()
         if base.ends_with("/upload") {
@@ -13,6 +30,20 @@ pub layer TestBlossom: BlossomUpload {
         nostr.nipb0.blossom.BlobDescriptor {
             url: "${base}/${hash}".clone(),
             sha256: hash,
+            size: data.len().to_i64(),
+            mime_type: content_type.clone(),
+            uploaded: nostr.Timestamp { secs: 1000i64 },
+        }
+    }
+}
+
+/// Like TestBlossom but returns an empty descriptor URL, so
+/// the engine's server+"/"+hash fallback is exercised.
+pub layer TestBlossomNoUrl: BlossomUpload {
+    fn put(url: str, content_type: str, data: Vec<u8>, authorization: str) -> nostr.nipb0.blossom.BlobDescriptor fails { Error } {
+        nostr.nipb0.blossom.BlobDescriptor {
+            url: "".clone(),
+            sha256: persist_hex32(std.crypto.sha256(data.clone())),
             size: data.len().to_i64(),
             mime_type: content_type.clone(),
             uploaded: nostr.Timestamp { secs: 1000i64 },
@@ -30,45 +61,162 @@ priv fn med_sha_hex(data: Vec<u8>) -> str {
     persist_hex32(std.crypto.sha256(data))
 }
 
+priv fn med_recorded(key: str) -> Vec<u8> needs { concord.store.Store } {
+    let raw: Option<Vec<u8>> = try { concord.store.Store.blob(key.clone())? } catch {
+        _ => .None
+    }
+    match raw {
+        .Some(b) => b,
+        .None => [],
+    }
+}
+
+priv fn med_recorded_str(key: str) -> str needs { concord.store.Store } {
+    bytes_to_str(med_recorded(key.clone()))
+}
+
+/// Decodes and verifies a BUD-11 authorization header
+/// (Go: parseAuthHeader). None when malformed or invalid.
+priv fn med_parse_auth(header: str) -> Option<nostr.Event> needs { nostr.Shim } {
+    if !header.starts_with("Nostr ".clone()) {
+        return .None
+    }
+    let b64 = header[6u64..header.len()].clone()
+    let raw: Vec<u8> = try { std.enc.base64_decode_vec(b64.clone(), std.enc.Base64.Standard)? } catch {
+        _ => return .None,
+    }
+    let text: str = try { std.text.from_utf8(raw.clone())? } catch {
+        _ => return .None,
+    }
+    let ev: Option<nostr.Event> = try { .Some(nostr.Event.from_json(text.clone())?) } catch {
+        _ => .None,
+    }
+    let ev = match ev {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    if !ev.verify_id_and_signature() {
+        return .None
+    }
+    .Some(ev)
+}
+
+priv fn med_has_tag(tags: Vec<nostr.Tag>, key: str, value: str) -> bool {
+    for tag in tags.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == key && tag.items[1u64] == value {
+            return true
+        }
+    }
+    false
+}
+
 test "upload plain media resolves server and hashes" {
     provide { nostr.Shim, std.sys.Random.Live } {
-        provide { TestBlossom } {
-            let me = med_key(1u8)
-            let me_pub = me.public_key()
-            let cfg = default_config()
-            cfg.blossom_servers = [" https://blossom.example ".clone()]
-            let c = new_client(cfg)?
-            let _added = c.add_account(move me)?
-            let data = str_to_bytes("hello".clone())
-            let pointer = c.upload_media(me_pub, "".clone(), "text/plain".clone(), data.clone(), false, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
-            assert pointer.hash == med_sha_hex(data.clone())
-            assert pointer.url == "https://blossom.example/${med_sha_hex(data)}"
-            assert pointer.key.len() == 0u64
-            assert pointer.nonce.len() == 0u64
+        provide { concord.store.MemStore } {
+            provide { TestBlossom } {
+                let me = med_key(1u8)
+                let me_pub = me.public_key()
+                let cfg = default_config()
+                cfg.blossom_servers = [" https://blossom.example ".clone()]
+                let c = new_client(cfg)?
+                let _added = c.add_account(move me)?
+                let data = str_to_bytes("hello".clone())
+                let pointer = c.upload_media(me_pub, "".clone(), "text/plain".clone(), data.clone(), false, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
+                assert pointer.hash == med_sha_hex(data.clone())
+                assert pointer.url == "https://blossom.example/${med_sha_hex(data)}"
+                assert pointer.key.len() == 0u64
+                assert pointer.nonce.len() == 0u64
+                // The layer saw the BUD-02 endpoint, the
+                // content type, and the plaintext bytes.
+                assert med_recorded_str("test/blossom/url".clone()) == "https://blossom.example/upload"
+                assert med_recorded_str("test/blossom/content-type".clone()) == "text/plain"
+                assert med_recorded("test/blossom/data".clone()) == data
+            }
+        }
+    }
+}
+
+test "upload media honors explicit server over config" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            provide { TestBlossom } {
+                let me = med_key(1u8)
+                let me_pub = me.public_key()
+                let cfg = default_config()
+                cfg.blossom_servers = ["https://configured.example".clone()]
+                let c = new_client(cfg)?
+                let _added = c.add_account(move me)?
+                let data = str_to_bytes("plain bytes".clone())
+                let pointer = c.upload_media(me_pub, "https://other.example".clone(), "image/jpeg".clone(), data.clone(), false, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
+                assert pointer.hash == med_sha_hex(data.clone())
+                assert pointer.key.len() == 0u64
+                assert pointer.nonce.len() == 0u64
+                assert med_recorded_str("test/blossom/url".clone()) == "https://other.example/upload"
+                assert pointer.url == "https://other.example/${med_sha_hex(data)}"
+            }
         }
     }
 }
 
 test "upload encrypted media carries key nonce and plaintext hash" {
     provide { nostr.Shim, std.sys.Random.Live } {
-        provide { TestBlossom } {
+        provide { concord.store.MemStore } {
+            provide { TestBlossom } {
+                let me = med_key(1u8)
+                let me_pub = me.public_key()
+                let cfg = default_config()
+                cfg.blossom_servers = ["https://blossom.example/".clone()]
+                let c = new_client(cfg)?
+                let _added = c.add_account(move me)?
+                let data = str_to_bytes("hello media".clone())
+                let pointer = c.upload_media(me_pub, "".clone(), "image/png".clone(), data.clone(), true, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
+                assert pointer.hash == med_sha_hex(data.clone())
+                assert pointer.key.len() == 64u64
+                assert pointer.nonce.len() == 32u64
+                assert med_recorded_str("test/blossom/url".clone()) == "https://blossom.example/upload"
+                assert med_recorded_str("test/blossom/content-type".clone()) == "image/png"
+                // The stored blob is the ciphertext and
+                // decrypts back to the plaintext.
+                let blob = med_recorded("test/blossom/data".clone())
+                let blob_view: [u8] = blob.clone()
+                let got: Vec<u8> = concord.community.decrypt_media(blob_view, pointer.key.clone(), pointer.nonce.clone(), pointer.hash.clone())?
+                assert got == data
+                // The URL addresses the ciphertext, not the plaintext.
+                assert pointer.url != "https://blossom.example/${med_sha_hex(data)}"
+                let blob_hash = med_sha_hex(blob.clone())
+                assert pointer.url == "https://blossom.example/${blob_hash}"
+                // BUD-11 token: kind 24242, t=upload, x=blob hash.
+                match med_parse_auth(med_recorded_str("test/blossom/auth".clone())) {
+                    .Some(evt) => {
+                        assert evt.kind == nostr.KindBlobs
+                        assert evt.pubkey == me_pub
+                        assert med_has_tag(evt.tags.items.clone(), "t".clone(), "upload".clone())
+                        assert med_has_tag(evt.tags.items.clone(), "x".clone(), blob_hash.clone())
+                    }
+                    .None => { assert false },
+                }
+            }
+        }
+    }
+}
+
+test "upload media descriptor without url falls back to server path" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { TestBlossomNoUrl } {
             let me = med_key(1u8)
             let me_pub = me.public_key()
             let c = new_client(default_config())?
             let _added = c.add_account(move me)?
-            let data = str_to_bytes("secret bytes".clone())
-            let pointer = c.upload_media(me_pub, "https://blossom.example".clone(), "application/octet-stream".clone(), data.clone(), true, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
-            assert pointer.hash == med_sha_hex(data.clone())
-            assert pointer.key.len() == 64u64
-            assert pointer.nonce.len() == 32u64
-            // The URL addresses the ciphertext, not the plaintext.
-            assert pointer.url != "https://blossom.example/${med_sha_hex(data)}"
+            let data = str_to_bytes("fallback".clone())
+            let pointer = c.upload_media(me_pub, "https://blossom.example/".clone(), "text/plain".clone(), data.clone(), false, med_key(1u8), concord.wire.Millis { v: 1000000i64 })?
+            assert pointer.url == "https://blossom.example/${med_sha_hex(data)}"
         }
     }
 }
 
 test "upload media gates" {
     provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
         provide { TestBlossom } {
             let me = med_key(1u8)
             let me_pub = me.public_key()
@@ -84,6 +232,7 @@ test "upload media gates" {
             let stranger = med_key(8u8).public_key()
             let no_account: bool = try { c.upload_media(stranger, "https://b.example".clone(), "text/plain".clone(), data.clone(), false, med_key(1u8), at)?; false } catch { Error.NoAccount => true, _ => false }
             assert no_account
+        }
         }
     }
 }
