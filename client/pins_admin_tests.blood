@@ -44,7 +44,7 @@ test "pin publishes fail closed without relays and state stays empty" {
             concord.store.Store.put([concord.store.Event { scope: scope, event: wrap }])?
 
             let pool = nostr.transport.Pool.new()
-            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.pin_message(mut pool, [], pin_config(), cid, rumor.id, at, signer.clone(), 100u64)?) } catch {
+            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.pin_message(mut pool, [], pin_config(), cid, rumor.id, at, pin_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match outcome {
@@ -57,11 +57,11 @@ test "pin publishes fail closed without relays and state stays empty" {
             assert still_empty
 
             // Unknown message refuses before publishing.
-            let not_found: bool = try { s.pin_message(mut pool, [], pin_config(), cid, nostr.ID.zero(), at, signer.clone(), 100u64)?; false } catch { Error.MessageNotFound => true, _ => false }
+            let not_found: bool = try { s.pin_message(mut pool, [], pin_config(), cid, nostr.ID.zero(), at, pin_key(1u8), 100u64)?; false } catch { Error.MessageNotFound => true, _ => false }
             assert not_found
 
             // Unpinning what is not pinned is a no-op success.
-            let unpinned: Option<Vec<ClientEvent>> = try { .Some(s.unpin_message(mut pool, [], pin_config(), cid, rumor.id, at, signer.clone(), 100u64)?) } catch {
+            let unpinned: Option<Vec<ClientEvent>> = try { .Some(s.unpin_message(mut pool, [], pin_config(), cid, rumor.id, at, pin_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match unpinned {
@@ -109,7 +109,7 @@ test "pin list ceiling refuses new pins" {
 
             let signer = nostr.KeySigner.new(move owner)
             let pool = nostr.transport.Pool.new()
-            let full: bool = try { s.pin_message(mut pool, [], pin_config(), cid, nostr.ID.from_slice([9u8; 32]) ?? nostr.ID.zero(), at, signer.clone(), 100u64)?; false } catch { Error.PinsFull => true, _ => false }
+            let full: bool = try { s.pin_message(mut pool, [], pin_config(), cid, nostr.ID.from_slice([9u8; 32]) ?? nostr.ID.zero(), at, pin_key(1u8), 100u64)?; false } catch { Error.PinsFull => true, _ => false }
             assert full
             pool.close("test")
         }

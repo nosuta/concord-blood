@@ -157,7 +157,7 @@ priv fn retire_invite(mut c: Client, mut pool: nostr.transport.Pool, config: htt
     c.save_invite_list(mut pool, config, account, list, signer, now, timeout_ms)?
 }
 
-priv fn update_registry(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link: nostr.PubKey, add: bool, ts: nostr.Timestamp, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+priv fn update_registry(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link: nostr.PubKey, add: bool, ts: nostr.Timestamp, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let eid = concord.community.invite_registry_locator(s.community_id, s.account)
     let (version, prev) = next_head(s.clone(), eid)
     let current: Vec<nostr.PubKey> = {
@@ -180,15 +180,16 @@ priv fn update_registry(mut s: Session, mut pool: nostr.transport.Pool, relays: 
         links.push(link)
     }
     let rumor = concord.community.registry_rumor(s.community_id, s.account, version, prev, links, vac, ts)?
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     emitted
 }
 
 /// Mints a link token and signer, persists the entry,
 /// publishes the encrypted bundle event, and extends the
 /// creator's Registry (Go: CreateInvite).
-pub fn Session.create_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, opts: InviteOptions, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (Invite, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.create_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, opts: InviteOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (Invite, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
+    let signer = signer_copy_of(author_key)
     let token = concord.invite.mint_token()?
     let fragment = concord.invite.encode_fragment(token, concord.invite.bootstrap_relays(s.relays.clone()))?
     let link_signer = nostr.SecretKey.generate()?
@@ -217,7 +218,7 @@ pub fn Session.create_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
         }
         fail .PublishFailed
     }
-    let emitted = update_registry(mut s, mut pool, s.relays.clone(), config.clone(), link_signer.public_key(), true, ts, signer.clone(), timeout_ms)?
+    let emitted = update_registry(mut s, mut pool, s.relays.clone(), config.clone(), link_signer.public_key(), true, ts, author_key, timeout_ms)?
     let inv = Invite {
         bundle: bundle,
         link_signer: link_signer,
@@ -232,14 +233,15 @@ pub fn Session.create_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
 /// Publishes the link tombstone, drops the signer from the
 /// Registry, and retires the local entry (Go: RevokeInvite
 /// without channel rotation).
-pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, link_signer: nostr.SecretKey, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (RevokeResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, link_signer: nostr.SecretKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (RevokeResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
+    let signer = signer_copy_of(author_key)
     let event = concord.invite.revocation_event(link_signer, ts)?
     let accepted = publish_to_relays(mut pool, s.relays.clone(), event, timeout_ms, config.clone())
     if !accepted {
         fail .PublishFailed
     }
-    let emitted = update_registry(mut s, mut pool, s.relays.clone(), config.clone(), link_signer.public_key(), false, ts, signer.clone(), timeout_ms)?
+    let emitted = update_registry(mut s, mut pool, s.relays.clone(), config.clone(), link_signer.public_key(), false, ts, author_key, timeout_ms)?
     let retired: bool = try { retire_invite(mut c, mut pool, config.clone(), s.account, link_signer.public_key(), signer.clone(), at, timeout_ms)?; true } catch {
         _ => false
     }
@@ -251,7 +253,7 @@ pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
 
 /// Removes a link signer from the Registry without a
 /// tombstone (Go: ForgetInviteLink).
-pub fn Session.forget_invite_link(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link_pub: nostr.PubKey, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.forget_invite_link(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link_pub: nostr.PubKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
-    update_registry(mut s, mut pool, relays, config, link_pub, false, ts, signer, timeout_ms)?
+    update_registry(mut s, mut pool, relays, config, link_pub, false, ts, author_key, timeout_ms)?
 }

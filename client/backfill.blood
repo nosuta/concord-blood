@@ -1,0 +1,657 @@
+// Key backfills and rotation warnings. Ported from
+// ../concord-go/client/autobackfill.go and keywarnings.go.
+//
+// Deferred: writer-certificate delivery inside
+// backfillChannelAccess, and join-time delivery wiring in the
+// run loop (join_backfill_channels computes the set; the Run
+// driver slice calls backfill_member_channels).
+namespace concord.client
+
+/// How far back a join may be and still trigger key delivery
+/// (Go: joinBackfillWindow).
+pub const JoinBackfillWindowMs: i64 = 600000i64
+
+/// Members who could view a private channel before a
+/// permission change and cannot now, pinned to the epoch
+/// whose key they may still hold (Go: keyWarning).
+pub struct KeyWarning {
+    pub channel_id: [u8; 32],
+    pub epoch: u64,
+    pub members: Vec<nostr.PubKey>,
+}
+
+/// One channel's queued key deliveries (Go: autoBackfill
+/// entries).
+pub struct AutoBackfillEntry {
+    pub channel_id: [u8; 32],
+    pub members: Vec<nostr.PubKey>,
+}
+
+/// A private channel whose current key may still be held by
+/// members who lost VIEW_CHANNEL (Go: KeyRotationSuggestion).
+pub struct KeyRotationSuggestion {
+    pub channel: [u8; 32],
+    pub name: str,
+    pub epoch: u64,
+    pub members: Vec<nostr.PubKey>,
+}
+
+priv struct ViewCapture {
+    member: nostr.PubKey,
+    channel_id: [u8; 32],
+    could: bool,
+}
+
+/// Whether a member may view a private channel right now:
+/// the owner always can, a non-present member never does
+/// (Go: canViewLocked).
+pub fn Session.can_view(s: Session, member: nostr.PubKey, channel_id: [u8; 32]) -> bool {
+    if member == s.access.identity.owner {
+        return true
+    }
+    match s.state.guest.state(member) {
+        .Some(st) => {
+            if !st.present {
+                return false
+            }
+        }
+        .None => return false,
+    }
+    s.state.would_view_private(member, channel_id)
+}
+
+priv fn capture_channel_views(s: Session, members: Vec<nostr.PubKey>, channels: Vec<concord.community.Channel>) -> Vec<ViewCapture> {
+    let out: Vec<ViewCapture> = []
+    for member in members.clone() {
+        for ch in channels.clone() {
+            out.push(ViewCapture {
+                member: member,
+                channel_id: ch.id,
+                could: s.can_view(member, ch.id),
+            })
+        }
+    }
+    out
+}
+
+priv fn held_private_channels(s: Session) -> Vec<concord.community.Channel> {
+    let out: Vec<concord.community.Channel> = []
+    for ch in s.channels.clone() {
+        let has_key: bool = match ch.key.clone() {
+            .Some(_) => true,
+            .None => false,
+        }
+        if ch.private && has_key {
+            out.push(ch.clone())
+        }
+    }
+    out
+}
+
+priv fn capture_views(s: Session, members: Vec<nostr.PubKey>) -> Vec<ViewCapture> {
+    capture_channel_views(s.clone(), members, held_private_channels(s.clone()))
+}
+
+priv fn role_holders(s: Session, role_id: [u8; 32]) -> Vec<nostr.PubKey> {
+    let out: Vec<nostr.PubKey> = []
+    for member in s.state.guest.memberlist() {
+        for held in s.state.roster.member_roles(member) {
+            if held.role_id == role_id {
+                out.push(member)
+            }
+        }
+    }
+    out
+}
+
+priv fn acl_members(s: Session, acl: concord.community.Acl) -> Vec<nostr.PubKey> {
+    if acl.kind == concord.community.AclMember {
+        return [nostr.PubKey { bytes: acl.target_id }]
+    }
+    if acl.kind == concord.community.AclRole {
+        return role_holders(s.clone(), acl.target_id)
+    }
+    if acl.kind == concord.community.AclEveryone {
+        return s.state.guest.memberlist()
+    }
+    []
+}
+
+priv fn channels_in_scope(s: Session, scope: [u8; 32]) -> Vec<concord.community.Channel> {
+    let out: Vec<concord.community.Channel> = []
+    for ch in held_private_channels(s.clone()) {
+        let effective: [u8; 32] = {
+            let found: Option<[u8; 32]> = .None
+            for sync in s.state.syncs.clone() {
+                if sync.channel == ch.id {
+                    match sync.sync_to.clone() {
+                        .Some(to) => found = .Some(to),
+                        .None => {}
+                    }
+                }
+            }
+            match found {
+                .Some(to) => to,
+                .None => ch.id,
+            }
+        }
+        if effective == scope {
+            out.push(ch.clone())
+        }
+    }
+    out
+}
+
+priv fn edition_tag_number(rumor: nostr.Event, name: str) -> Option<u64> {
+    match find_tag(rumor.clone(), name.clone()) {
+        .Some(tag) => {
+            if tag.items.len() < 2u64 {
+                return .None
+            }
+            let parsed: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[1u64].clone())?) } catch {
+                _ => .None
+            }
+            parsed
+        }
+        .None => .None,
+    }
+}
+
+/// Captures the views a control edition may change, before
+/// it folds (Go: editionViewsLocked). Unparseable editions
+/// capture nothing.
+pub fn Session.edition_views(s: Session, rumor: nostr.Event) -> Vec<ViewCapture> {
+    let vsk: u64 = match edition_tag_number(rumor.clone(), "vsk".clone()) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    if vsk == concord.community.VskGrant {
+        let grant_opt: Option<concord.community.Grant> = try { .Some(concord.community.decode_grant(rumor.content.clone())?) } catch {
+            _ => .None
+        }
+        return match grant_opt {
+            .Some(g) => capture_views(s.clone(), [g.member]),
+            .None => [],
+        }
+    }
+    if vsk == concord.community.VskBanlist {
+        let list_opt: Option<concord.community.Banlist> = try { .Some(concord.community.decode_banlist(rumor.content.clone())?) } catch {
+            _ => .None
+        }
+        return match list_opt {
+            .Some(l) => capture_views(s.clone(), l.members.clone()),
+            .None => [],
+        }
+    }
+    if vsk == concord.community.VskAcl {
+        let acl_opt: Option<concord.community.Acl> = try { .Some(concord.community.decode_acl(rumor.content.clone())?) } catch {
+            _ => .None
+        }
+        return match acl_opt {
+            .Some(acl) => capture_channel_views(s.clone(), acl_members(s.clone(), acl.clone()), channels_in_scope(s.clone(), acl.scope)),
+            .None => [],
+        }
+    }
+    if vsk == concord.community.VskRole || vsk == concord.community.VskRoleV2 {
+        let role_id_opt: Option<[u8; 32]> = match find_tag(rumor.clone(), "eid".clone()) {
+            .Some(tag) => {
+                if tag.items.len() >= 2u64 {
+                    parse_hex32(tag.items[1u64].clone())
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        return match role_id_opt {
+            .Some(role_id) => {
+                if role_id == concord.community.everyone_locator(s.community_id) {
+                    capture_views(s.clone(), s.state.guest.memberlist())
+                } else {
+                    capture_views(s.clone(), role_holders(s.clone(), role_id))
+                }
+            }
+            .None => [],
+        }
+    }
+    if vsk == concord.community.VskSync {
+        let sync_opt: Option<concord.community.Sync> = try { .Some(concord.community.decode_sync(rumor.content.clone())?) } catch {
+            _ => .None
+        }
+        return match sync_opt {
+            .Some(sync) => {
+                let channels: Vec<concord.community.Channel> = []
+                match find_known_channel(s.clone(), sync.channel) {
+                    .Some(ch) => {
+                        let has_key: bool = match ch.key.clone() {
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                        if ch.private && has_key {
+                            channels.push(ch.clone())
+                        }
+                    }
+                    .None => {}
+                }
+                capture_channel_views(s.clone(), s.state.guest.memberlist(), channels)
+            }
+            .None => [],
+        }
+    }
+    []
+}
+
+/// Captures the member a Guestbook rumor may remove (Go:
+/// guestbookViewsLocked).
+pub fn Session.guestbook_views(s: Session, rumor: nostr.Event) -> Vec<ViewCapture> {
+    if rumor.kind == concord.community.KindKick {
+        match concord.community.kick_target(rumor.clone()) {
+            .Some(target) => return capture_views(s.clone(), [target]),
+            .None => {}
+        }
+    }
+    if rumor.kind == concord.community.KindJoinLeave && rumor.content == "leave" {
+        return capture_views(s.clone(), [rumor.pubkey])
+    }
+    []
+}
+
+priv fn note_lost_views(mut s: Session, before: Vec<ViewCapture>) -> () {
+    if before.len() == 0u64 {
+        return ()
+    }
+    for cap in before.clone() {
+        if !cap.could || s.can_view(cap.member, cap.channel_id) {
+            continue
+        }
+        let ch: concord.community.Channel = match find_known_channel(s.clone(), cap.channel_id) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let has_key: bool = match ch.key.clone() {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !ch.private || !has_key {
+            continue
+        }
+        let idx_found: Option<u64> = .None
+        let i = 0u64
+        while i < s.key_warnings.len() {
+            if s.key_warnings[i].channel_id == cap.channel_id {
+                idx_found = .Some(i)
+            }
+            i += 1u64
+        }
+        let idx: u64 = match idx_found {
+            .Some(found) => {
+                if s.key_warnings[found].epoch != ch.epoch {
+                    s.key_warnings[found] = KeyWarning {
+                        channel_id: cap.channel_id,
+                        epoch: ch.epoch,
+                        members: [],
+                    }
+                }
+                found
+            }
+            .None => {
+                s.key_warnings.push(KeyWarning {
+                    channel_id: cap.channel_id,
+                    epoch: ch.epoch,
+                    members: [],
+                })
+                s.key_warnings.len() - 1u64
+            }
+        }
+        let present = false
+        for m in s.key_warnings[idx].members.clone() {
+            if m == cap.member {
+                present = true
+            }
+        }
+        if !present {
+            s.key_warnings[idx].members.push(cap.member)
+        }
+    }
+}
+
+priv fn note_gained_views(mut s: Session, before: Vec<ViewCapture>, author: nostr.PubKey) -> () {
+    if author != s.account || before.len() == 0u64 {
+        return ()
+    }
+    for cap in before.clone() {
+        if cap.could || !s.can_view(cap.member, cap.channel_id) {
+            continue
+        }
+        let ch: concord.community.Channel = match find_known_channel(s.clone(), cap.channel_id) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let has_key: bool = match ch.key.clone() {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !ch.private || !has_key {
+            continue
+        }
+        let idx_found: Option<u64> = .None
+        let i = 0u64
+        while i < s.auto_backfill.len() {
+            if s.auto_backfill[i].channel_id == cap.channel_id {
+                idx_found = .Some(i)
+            }
+            i += 1u64
+        }
+        let idx: u64 = match idx_found {
+            .Some(found) => found,
+            .None => {
+                s.auto_backfill.push(AutoBackfillEntry {
+                    channel_id: cap.channel_id,
+                    members: [],
+                })
+                s.auto_backfill.len() - 1u64
+            }
+        }
+        let present = false
+        for m in s.auto_backfill[idx].members.clone() {
+            if m == cap.member {
+                present = true
+            }
+        }
+        if !present {
+            s.auto_backfill[idx].members.push(cap.member)
+        }
+    }
+}
+
+/// The pending rotation warnings, dropping ones resolved by
+/// a later rotation or regained permission (Go:
+/// KeyRotationSuggestions; session-local, not persisted).
+pub fn Session.key_rotation_suggestions(mut s: Session) -> Vec<KeyRotationSuggestion> {
+    let kept_warnings: Vec<KeyWarning> = []
+    let out: Vec<KeyRotationSuggestion> = []
+    for warn in s.key_warnings.clone() {
+        let ch_opt: Option<concord.community.Channel> = match find_known_channel(s.clone(), warn.channel_id) {
+            .Some(ch) => {
+                let has_key: bool = match ch.key.clone() {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                if ch.private && has_key && ch.epoch == warn.epoch {
+                    .Some(ch)
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        match ch_opt {
+            .Some(ch) => {
+                let kept: Vec<nostr.PubKey> = []
+                for member in warn.members.clone() {
+                    if !s.can_view(member, warn.channel_id) {
+                        kept.push(member)
+                    }
+                }
+                if kept.len() != 0u64 {
+                    kept_warnings.push(KeyWarning {
+                        channel_id: warn.channel_id,
+                        epoch: warn.epoch,
+                        members: kept.clone(),
+                    })
+                    out.push(KeyRotationSuggestion {
+                        channel: warn.channel_id,
+                        name: s.channel_name(warn.channel_id),
+                        epoch: ch.epoch,
+                        members: sort_pubkeys(kept.clone()),
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    s.key_warnings = kept_warnings
+    sort_suggestions(out)
+}
+
+priv fn sort_suggestions(items_in: Vec<KeyRotationSuggestion>) -> Vec<KeyRotationSuggestion> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && suggestion_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn suggestion_before(a: KeyRotationSuggestion, b: KeyRotationSuggestion) -> bool {
+    if a.name != b.name {
+        return a.name.clone() < b.name
+    }
+    id_bytes_less(a.channel, b.channel)
+}
+
+// ---- delivery ----
+
+/// Delivers a channel's current key to entitled members who
+/// lack it (Go: backfillChannelAccess, key half; writer
+/// certificates deferred). None when the channel is unknown.
+/// Internal failures skip the recipient silently.
+pub fn Session.backfill_channel_access(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], only: Vec<nostr.PubKey>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Option<u64> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let ch: concord.community.Channel = match find_known_channel(s.clone(), channel_id) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let recipients: Vec<nostr.PubKey> = []
+    for member in s.state.guest.memberlist() {
+        if member == s.account {
+            continue
+        }
+        if only.len() != 0u64 {
+            let wanted = false
+            for w in only.clone() {
+                if w == member {
+                    wanted = true
+                }
+            }
+            if !wanted {
+                continue
+            }
+        }
+        if member == s.access.identity.owner || s.state.would_view_private(member, channel_id) {
+            recipients.push(member)
+        }
+    }
+    if recipients.len() == 0u64 {
+        return .Some(0u64)
+    }
+    let access_keys_opt: Option<concord.community.PlaneKeys> = try { .Some(concord.community.channel_access_keys(s.access.clone(), ch.clone())?) } catch {
+        _ => .None
+    }
+    let access_keys: concord.community.PlaneKeys = match access_keys_opt {
+        .Some(k) => k,
+        .None => return .Some(0u64),
+    }
+    // Which locators were already served (by any earlier pass)?
+    let served: Vec<[u8; 32]> = []
+    let store_scope = concord.store.Scope { community: s.community_id, address: access_keys.address }
+    let rows: Vec<nostr.Event> = try { concord.store.Store.query(store_scope.clone(), concord.store.Query.new())? } catch {
+        _ => []
+    }
+    let counters = concord.stream.Counters.new()
+    for wrap in rows.clone() {
+        let opened_opt: Option<concord.stream.Opened> = try { .Some(concord.stream.open_stored_event(wrap.clone(), access_keys.read_view(), counters)?) } catch {
+            _ => .None
+        }
+        match opened_opt {
+            .Some(opened) => {
+                let parsed: Option<(concord.community.DeliveryHeader, Vec<concord.rekey.WrappedBlob>)> = try { .Some(concord.community.parse_delivery_rumor(opened.rumor.clone())?) } catch {
+                    _ => .None
+                }
+                match parsed {
+                    .Some((_header, blobs)) => {
+                        for blob in blobs.clone() {
+                            served.push(blob.locator)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let set_opt: Option<concord.stream.KeySet> = try { .Some(access_keys.key_set()?) } catch {
+        _ => .None
+    }
+    let set: concord.stream.KeySet = match set_opt {
+        .Some(v) => v,
+        .None => return .Some(0u64),
+    }
+    let epoch: u64 = if ch.private { ch.epoch } else { s.access.root_epoch }
+    let published = 0u64
+    match ch.key.clone() {
+        .Some(channel_key) => {
+            let seal_kind_opt: Option<nostr.Kind> = try { .Some(concord.community.plane_seal_kind(concord.community.PlaneChat)?) } catch {
+                _ => .None
+            }
+            match seal_kind_opt {
+                .Some(seal_kind) => {
+                    for recipient in recipients.clone() {
+                        let loc_opt: Option<[u8; 32]> = try { .Some(concord.rekey.recipient_locator(s.account, recipient, channel_id, epoch)?) } catch {
+                            _ => .None
+                        }
+                        match loc_opt {
+                            .Some(loc) => {
+                                let already = false
+                                for served_loc in served.clone() {
+                                    if served_loc == loc {
+                                        already = true
+                                    }
+                                }
+                                if already {
+                                    continue
+                                }
+                                let rumor_opt: Option<nostr.Event> = try { .Some(concord.community.channel_delivery_rumor(secret_copy_of(author_key), channel_id, epoch, channel_key, recipient, nostr.Timestamp { secs: at.v / 1000i64 })?) } catch {
+                                    _ => .None
+                                }
+                                match rumor_opt {
+                                    .Some(rumor) => {
+                                        let wrap_opt: Option<nostr.Event> = try { .Some(concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer_copy_of(author_key), nostr.Tags { items: [] })?) } catch {
+                                            _ => .None
+                                        }
+                                        match wrap_opt {
+                                            .Some(wrap) => {
+                                                if publish_to_relays(mut pool, relays.clone(), wrap, timeout_ms, config.clone()) {
+                                                    published += 1u64
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    .Some(published)
+}
+
+/// Delivers the queued keys from local permission gains
+/// (Go: drainAutoBackfill). Unknown channels skip silently.
+pub fn Session.drain_auto_backfill(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let emitted: Vec<ClientEvent> = []
+    if s.auto_backfill.len() == 0u64 {
+        return emitted
+    }
+    let queued = s.auto_backfill.clone()
+    s.auto_backfill = []
+    for entry in queued.clone() {
+        let _delivered = s.backfill_channel_access(mut pool, relays.clone(), config.clone(), entry.channel_id, entry.members.clone(), at, author_key, timeout_ms)
+    }
+    emitted
+}
+
+/// Delivers a channel's current key to one member (Go:
+/// backfillMemberChannels).
+pub fn Session.backfill_member_channels(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_ids: Vec<[u8; 32]>, member: nostr.PubKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    for channel_id in channel_ids.clone() {
+        let _delivered = s.backfill_channel_access(mut pool, relays.clone(), config.clone(), channel_id, [member], at, author_key, timeout_ms)
+    }
+}
+
+priv fn eq_fold_hex(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    let i = 0u64
+    while i < ab.len() {
+        let x = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let y = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if x != y {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn may_backfill_join(s: Session, rumor: nostr.Event) -> bool {
+    if s.account == s.access.identity.owner {
+        return true
+    }
+    for tag in rumor.tags.items.clone() {
+        if tag.items.len() >= 3u64 && tag.items[0u64] == "invite" && eq_fold_hex(tag.items[1u64].clone(), s.account.hex()) {
+            return true
+        }
+    }
+    false
+}
+
+/// The held private channels a recent join is entitled to,
+/// when this session should deliver their keys (Go:
+/// joinBackfillChannelsLocked). The Run loop calls
+/// backfill_member_channels with the result.
+pub fn Session.join_backfill_channels(s: Session, rumor: nostr.Event, now: concord.wire.Millis) -> Vec<[u8; 32]> {
+    if rumor.kind != concord.community.KindJoinLeave || rumor.content != "join" {
+        return []
+    }
+    if rumor.pubkey == s.account {
+        return []
+    }
+    let at = rumor_millis(rumor.clone())
+    if at.v <= 0i64 {
+        return []
+    }
+    if now.v - at.v > JoinBackfillWindowMs {
+        return []
+    }
+    if !may_backfill_join(s.clone(), rumor.clone()) {
+        return []
+    }
+    let out: Vec<[u8; 32]> = []
+    for ch in s.channels.clone() {
+        let has_key: bool = match ch.key.clone() {
+            .Some(_) => true,
+            .None => false,
+        }
+        if ch.private && has_key && s.can_view(rumor.pubkey, ch.id) {
+            out.push(ch.id)
+        }
+    }
+    out
+}

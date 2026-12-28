@@ -115,7 +115,7 @@ test "create invite rolls back entry when publish fails" {
             let _added = c.add_account(move owner)?
             let signer = nostr.KeySigner.new(move il_key(1u8))
             let pool = nostr.transport.Pool.new()
-            let outcome: Option<(Invite, Vec<ClientEvent>)> = try { .Some(s.create_invite(mut c, mut pool, il_config(), default_invite_options(), concord.wire.Millis { v: 1000000i64 }, signer.clone(), 100u64)?) } catch {
+            let outcome: Option<(Invite, Vec<ClientEvent>)> = try { .Some(s.create_invite(mut c, mut pool, il_config(), default_invite_options(), concord.wire.Millis { v: 1000000i64 }, il_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match outcome {

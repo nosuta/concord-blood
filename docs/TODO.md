@@ -276,7 +276,11 @@ are this repo's gate (see AGENTS.md).
       (`client/leave.blood`: local records, open gate, join
       clear, LeaveCommunity/ForgetAccount local halves).
       Remaining: the Run loop driver (frontend task), key
-      backfills, held-post rejudgement, and chatPast scopes.
+      backfills, held-post rejudgement, and chatPast scopes. Key
+      backfill cores landed (`client/backfill.blood`: view
+      snapshots on edition/guestbook folds, lost-view rotation
+      suggestions, gained-view queue with drain delivery,
+      join-time backfill sets).
       Moderator-judged delete emission landed (store-scan
       authorship judging in apply_message_delete). Run core landed (`client/run.blood`: plane scopes, subscribe/
       poll/persist/apply pump, publish helper; differential

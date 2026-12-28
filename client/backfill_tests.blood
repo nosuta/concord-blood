@@ -1,0 +1,161 @@
+// Key backfill tests: lost-view warnings after a ban,
+// gained-view queueing and drain, join-time backfill sets,
+// and can_view basics.
+namespace concord.client
+
+priv fn bf_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn bf_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn bf_join_rumor(sk: nostr.SecretKey, sec: i64, extra_tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let tags = extra_tags.clone()
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = concord.community.KindJoinLeave
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = "join".clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+priv fn bf_setup() -> (nostr.SecretKey, nostr.PubKey, concord.community.Access, Session, [u8; 32], [u8; 32]) needs { nostr.Shim, std.sys.Random } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let owner = bf_key(1u8)
+    let owner_pub = owner.public_key()
+    let access = concord.community.new_access(owner_pub)?
+    let cid = access.identity.id
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    let private_id: [u8; 32] = [9u8; 32]
+    s.add_channel(concord.community.Channel { id: private_id, private: true, key: .Some([3u8; 32]), epoch: 1u64 })?
+    (owner, owner_pub, access, s, cid, private_id)
+}
+
+priv fn bf_role_rumor(owner_pub: nostr.PubKey, role_id: [u8; 32]) -> nostr.Event fails { concord.community.Error } {
+    concord.community.role_rumor(owner_pub, concord.community.Role {
+        role_id: role_id,
+        name: "viewers".clone(),
+        position: 1u32,
+        permissions: concord.community.PermViewChannel,
+        scope_server: true,
+        scope_chan: [0u8; 32],
+        color: 0u32,
+        rank_key: "".clone(),
+        display: false,
+        mentionable: false,
+        deleted: false,
+    }, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+}
+
+
+priv fn bf_overwrite_rumor(owner_pub: nostr.PubKey, cid: [u8; 32], private_id: [u8; 32], role_id: [u8; 32]) -> nostr.Event fails { concord.community.Error } {
+    let acl = concord.community.Acl {
+        scope: private_id,
+        kind: concord.community.AclRole.clone(),
+        target_id: role_id,
+        allow: concord.community.PermViewChannel,
+        deny: 0u64,
+    }
+    let eid = concord.community.acl_locator(cid, private_id, concord.community.AclRole.clone(), role_id)
+    concord.community.edition_rumor_marked(owner_pub, concord.community.VskAcl, eid, 1u64, .None, str_to_bytes(acl.encode()), .None, concord.community.edition_binding(cid), nostr.Timestamp { secs: 1000i64 })?
+}
+
+test "lost views become rotation suggestions after ban" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (_owner, owner_pub, access, s, cid, private_id) = bf_setup()?
+        let member = bf_key(3u8)
+        let member_pub = member.public_key()
+        let role_id: [u8; 32] = [0xA1u8; 32]
+
+        let _e1 = s.apply_edition_buffered(bf_role_rumor(owner_pub, role_id)?, true)?
+        let _e1b = s.apply_edition_buffered(bf_overwrite_rumor(owner_pub, cid, private_id, role_id)?, true)?
+        let join = bf_join_rumor(member, 1000i64, [])
+        let _j = s.apply_guestbook_rumor(join)
+        let grant = concord.community.Grant { member: member_pub, role_ids: [role_id], control_wrap: [] }
+        let grant_rumor = concord.community.grant_rumor(owner_pub, cid, grant, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+        let _e2 = s.apply_edition_buffered(grant_rumor, true)?
+        assert s.can_view(member_pub, private_id)
+        assert s.key_rotation_suggestions().len() == 0u64
+
+        // Ban the member: the edition capture notes the loss.
+        let banlist = concord.community.Banlist { members: [member_pub] }
+        let ban_rumor = concord.community.edition_rumor(owner_pub, concord.community.VskBanlist, concord.community.banlist_locator(cid), 1u64, .None, str_to_bytes(banlist.encode()?), .None, nostr.Timestamp { secs: 1001i64 })?
+        let _e3 = s.apply_edition_buffered(ban_rumor, true)?
+        let suggestions = s.key_rotation_suggestions()
+        assert suggestions.len() == 1u64
+        assert suggestions[0u64].channel == private_id
+        assert suggestions[0u64].epoch == 1u64
+        assert suggestions[0u64].members.len() == 1u64
+        assert suggestions[0u64].members[0u64] == member_pub
+    }
+}
+
+test "gained views queue and drain" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let (owner, owner_pub, access, s, cid, private_id) = bf_setup()?
+            let member = bf_key(3u8)
+            let member_pub = member.public_key()
+            let role_id: [u8; 32] = [0xA1u8; 32]
+            let _e1 = s.apply_edition_buffered(bf_role_rumor(owner_pub, role_id)?, true)?
+            let _e1b = s.apply_edition_buffered(bf_overwrite_rumor(owner_pub, cid, private_id, role_id)?, true)?
+            let join = bf_join_rumor(member, 1000i64, [])
+            let _j = s.apply_guestbook_rumor(join)
+            assert !s.can_view(member_pub, private_id)
+            assert s.auto_backfill.len() == 0u64
+
+            let grant = concord.community.Grant { member: member_pub, role_ids: [role_id], control_wrap: [] }
+            let grant_rumor = concord.community.grant_rumor(owner_pub, cid, grant, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+            let _e2 = s.apply_edition_buffered(grant_rumor, true)?
+            assert s.can_view(member_pub, private_id)
+            assert s.auto_backfill.len() == 1u64
+            assert s.auto_backfill[0u64].channel_id == private_id
+            assert s.auto_backfill[0u64].members.len() == 1u64
+
+            // Drain with no relays: queue clears, nothing sent.
+            let signer = nostr.KeySigner.new(move owner)
+            let pool = nostr.transport.Pool.new()
+            let _drained = s.drain_auto_backfill(mut pool, [], bf_config(), concord.wire.Millis { v: 1000000i64 }, bf_key(1u8), 100u64)
+            assert s.auto_backfill.len() == 0u64
+            pool.close("test")
+        }
+    }
+}
+
+test "join backfill channels respect window and attribution" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (_owner, owner_pub, access, s, _cid, private_id) = bf_setup()?
+        let member = bf_key(3u8)
+        let member_pub = member.public_key()
+        let role_id: [u8; 32] = [0xA1u8; 32]
+        let _e1 = s.apply_edition_buffered(bf_role_rumor(owner_pub, role_id)?, true)?
+        let _e1b = s.apply_edition_buffered(bf_overwrite_rumor(owner_pub, access.identity.id, private_id, role_id)?, true)?
+        let join = bf_join_rumor(member, 1000i64, [])
+        let _j = s.apply_guestbook_rumor(join.clone())
+        let grant = concord.community.Grant { member: member_pub, role_ids: [role_id], control_wrap: [] }
+        let grant_rumor = concord.community.grant_rumor(owner_pub, access.identity.id, grant, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+        let _e2 = s.apply_edition_buffered(grant_rumor, true)?
+
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let chans = s.join_backfill_channels(join.clone(), now)
+        assert chans.len() == 1u64
+        assert chans[0u64] == private_id
+        // Far-future now: the join is history, no backfill.
+        let late = s.join_backfill_channels(join.clone(), concord.wire.Millis { v: 2000000i64 })
+        assert late.len() == 0u64
+        // Own join never backfills to self.
+        let own_join = bf_join_rumor(bf_key(1u8), 1000i64, [])
+        assert s.join_backfill_channels(own_join, now).len() == 0u64
+    }
+}

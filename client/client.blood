@@ -141,6 +141,12 @@ pub struct Session {
     /// Live plane subscriptions and their pool serials (Go:
     /// Session.Run's subscription set).
     pub subscriptions: Vec<RunSubscription>,
+    /// Members who lost view of a private channel at its
+    /// current epoch (Go: Session.keyWarnings).
+    pub key_warnings: Vec<KeyWarning>,
+    /// Queued key deliveries from local permission gains
+    /// (Go: Session.autoBackfill).
+    pub auto_backfill: Vec<AutoBackfillEntry>,
 }
 
 /// Creates a session over fresh folded state (Go: newSession;
@@ -176,6 +182,8 @@ pub fn new_session(account: nostr.PubKey, access: concord.community.Access, rela
         deleted_messages: [],
         threads: [],
         subscriptions: [],
+        key_warnings: [],
+        auto_backfill: [],
     }
 }
 
@@ -875,6 +883,9 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
         }
         let retained: Vec<nostr.Event> = []
         for candidate in pending.clone() {
+            // Snapshot entitlements before this candidate folds,
+            // so lost/gained views can be noted afterwards.
+            let views_before = s.edition_views(candidate.clone())
             let applied_err: Option<concord.community.Error> = try {
                 s.state.apply_edition(candidate.clone())?
                 .None
@@ -893,6 +904,10 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
                     break
                 }
                 .None => {
+                    note_lost_views(mut s, views_before.clone())
+                    if live {
+                        note_gained_views(mut s, views_before.clone(), candidate.pubkey)
+                    }
                     // A v2 Private Channel carries sealed metadata
                     // (CORD-03 §2): if this account holds that
                     // Channel's key, open the seal now.
@@ -990,6 +1005,7 @@ pub fn Session.apply_edition_buffered(mut s: Session, rumor: nostr.Event, live: 
 /// MembershipEvent the first time this rumor id is folded
 /// (Go: Session.applyGuestbookLocked, minus key-view notes).
 pub fn Session.apply_guestbook_rumor(mut s: Session, rumor: nostr.Event) -> Vec<ClientEvent> needs { nostr.Shim } {
+    let views_before = s.guestbook_views(rumor.clone())
     let guest = s.state.guest.clone()
     let apply_err: Option<concord.community.Error> = try { guest.apply(rumor.clone())?; .None } catch {
         err => .Some(err),
@@ -999,6 +1015,7 @@ pub fn Session.apply_guestbook_rumor(mut s: Session, rumor: nostr.Event) -> Vec<
         .None => {}
     }
     s.state.guest = guest
+    note_lost_views(mut s, views_before.clone())
     // A CORD-06 Guestbook snapshot is published at the new epoch's
     // guestbook address; its timestamp is the refounding time.
     // Record it so a timeline can mark the rotation boundary.

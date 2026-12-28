@@ -104,7 +104,7 @@ test "set metadata best effort folds and surfaces timer failures" {
             let s = mg_session(access.clone(), owner_pub, cid)?
             let signer = nostr.KeySigner.new(move owner)
             let pool = nostr.transport.Pool.new()
-            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.set_metadata(mut pool, [], mg_config(), mg_meta("Vector".clone()), concord.wire.Millis { v: 1000000i64 }, signer.clone(), 100u64, true)?) } catch {
+            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.set_metadata(mut pool, [], mg_config(), mg_meta("Vector".clone()), concord.wire.Millis { v: 1000000i64 }, mg_key(1u8), 100u64, true)?) } catch {
                 _ => .None
             }
             match outcome {
@@ -158,7 +158,7 @@ test "manage writes fail publish without relays" {
                 .Some(_) => { assert false },
                 .None => {},
             }
-            let ban: Option<Vec<ClientEvent>> = try { .Some(s.set_banlist(mut pool, [], mg_config(), [target], at, signer.clone(), 100u64)?) } catch {
+            let ban: Option<Vec<ClientEvent>> = try { .Some(s.set_banlist(mut pool, [], mg_config(), [target], at, mg_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match ban {
@@ -180,21 +180,21 @@ test "manage writes fail publish without relays" {
                 mentionable: false,
                 deleted: false,
             }
-            let created: Option<(concord.community.Role, Vec<ClientEvent>)> = try { .Some(s.create_role(mut pool, [], mg_config(), role, at, signer.clone(), 100u64)?) } catch {
+            let created: Option<(concord.community.Role, Vec<ClientEvent>)> = try { .Some(s.create_role(mut pool, [], mg_config(), role, at, mg_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match created {
                 .Some(_) => { assert false },
                 .None => {},
             }
-            let granted: Option<Vec<ClientEvent>> = try { .Some(s.grant(mut pool, [], mg_config(), target, [], [], at, signer.clone(), 100u64)?) } catch {
+            let granted: Option<Vec<ClientEvent>> = try { .Some(s.grant(mut pool, [], mg_config(), target, [], [], at, mg_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match granted {
                 .Some(_) => { assert false },
                 .None => {},
             }
-            let updated: bool = try { s.update_role(mut pool, [], mg_config(), role, at, signer.clone(), 100u64)?; false } catch { Error.NoEditionHead => true, _ => false }
+            let updated: bool = try { s.update_role(mut pool, [], mg_config(), role, at, mg_key(1u8), 100u64)?; false } catch { Error.NoEditionHead => true, _ => false }
             assert updated
             pool.close("test")
         }

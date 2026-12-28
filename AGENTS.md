@@ -143,7 +143,7 @@ warm-open restore, external signers, Run core, chat send,
 send options, send variants, create/join, manage core and
 plain channels/categories, sealed channels, Roles v2
 activation, pins, DM core, direct invites, invite links and
-media upload, sync/run pump and leave tombstones); Run loop
-driver remains.
+media upload, sync/run pump, leave tombstones and key
+backfills); Run loop driver remains.
 `docs/TODO.md` holds the
 order of work (the `av` gate is decided: no headless bot).

@@ -117,8 +117,7 @@ priv fn create_sealed_channel(mut s: Session, mut pool: nostr.transport.Pool, re
         .None => fail .PublishFailed,
     }
     let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskChannel, id, 1u64, .None, content, vac, concord.community.edition_binding(s.community_id), ts)?
-    let signer = signer_copy_of(author_key)
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, best_effort)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, best_effort)?
     let seal_events = open_sealed_locally(mut s, id, key)
     for ev in seal_events.clone() {
         emitted.push(ev.clone())
@@ -218,8 +217,7 @@ pub fn Session.convert_channel_private(mut s: Session, mut pool: nostr.transport
     } else {
         concord.community.edition_rumor(s.account, concord.community.VskChannel, ch_id, version, prev, content, vac, ts)?
     }
-    let signer = signer_copy_of(author_key)
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     let seal_events = open_sealed_locally(mut s, ch_id, new_key)
     for ev in seal_events.clone() {
         emitted.push(ev.clone())
@@ -268,8 +266,7 @@ pub fn Session.update_sealed_channel(mut s: Session, mut pool: nostr.transport.P
         .None => fail .PublishFailed,
     }
     let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskChannel, ch_id, head.version + 1u64, .Some(hash), content, vac, concord.community.edition_binding(s.community_id), ts)?
-    let signer = signer_copy_of(author_key)
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     let seal_events = open_sealed_locally(mut s, ch_id, key)
     for ev in seal_events.clone() {
         emitted.push(ev.clone())

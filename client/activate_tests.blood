@@ -62,7 +62,7 @@ test "activate roles v2 carries roles and publishes everyone" {
 
             let signer = nostr.KeySigner.new(move owner)
             let pool = nostr.transport.Pool.new()
-            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.activate_roles_v2(mut pool, [], act_config(), at, signer.clone(), 100u64)?) } catch {
+            let outcome: Option<Vec<ClientEvent>> = try { .Some(s.activate_roles_v2(mut pool, [], act_config(), at, act_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match outcome {
@@ -81,7 +81,7 @@ test "activate roles v2 carries roles and publishes everyone" {
             assert s.state.roster.roles_v2_active()
 
             // Re-activation is a no-op.
-            let again: Option<Vec<ClientEvent>> = try { .Some(s.activate_roles_v2(mut pool, [], act_config(), at, signer.clone(), 100u64)?) } catch {
+            let again: Option<Vec<ClientEvent>> = try { .Some(s.activate_roles_v2(mut pool, [], act_config(), at, act_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match again {
@@ -103,7 +103,7 @@ test "activate roles v2 requires the owner" {
             let s = act_session(access.clone(), stranger.public_key(), [7u8; 32])?
             let signer = nostr.KeySigner.new(move stranger)
             let pool = nostr.transport.Pool.new()
-            let rejected: bool = try { s.activate_roles_v2(mut pool, [], act_config(), concord.wire.Millis { v: 1000000i64 }, signer.clone(), 100u64)?; false } catch { Error.NotStaff => true, _ => false }
+            let rejected: bool = try { s.activate_roles_v2(mut pool, [], act_config(), concord.wire.Millis { v: 1000000i64 }, act_key(1u8), 100u64)?; false } catch { Error.NotStaff => true, _ => false }
             assert rejected
             pool.close("test")
         }
@@ -126,7 +126,7 @@ test "tenure early returns and role removal" {
             let at = concord.wire.Millis { v: 1000000i64 }
             let other = act_key(3u8).public_key()
             // Legacy roster: tenure is a no-op.
-            let events: Option<Vec<ClientEvent>> = try { .Some(s.publish_reduction_tenure(mut pool, [], act_config(), other, at, signer.clone(), 100u64)?) } catch {
+            let events: Option<Vec<ClientEvent>> = try { .Some(s.publish_reduction_tenure(mut pool, [], act_config(), other, at, act_key(1u8), 100u64)?) } catch {
                 _ => .None
             }
             match events {

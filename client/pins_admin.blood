@@ -75,7 +75,7 @@ priv fn pin_entry_build(s: Session, channel_id: [u8; 32], message_id: nostr.ID) 
     fail .MessageNotFound
 }
 
-priv fn publish_pins(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, state: PinState, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+priv fn publish_pins(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, state: PinState, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let content_text: str = if state.channel.private {
         state.list.seal(state.channel.epoch, state.conv_key)?
@@ -84,7 +84,7 @@ priv fn publish_pins(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec
     }
     let vac = s.require_staff()?
     let rumor = concord.pins.rumor(s.account, s.community_id, state.channel.id, state.version, state.prev.clone(), str_to_bytes(content_text), vac, ts)?
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     emitted
 }
 
@@ -100,7 +100,7 @@ priv fn pin_entry_message_id(entry: concord.pins.Entry, channel_id: [u8; 32]) ->
 
 /// Adds a stored message to the channel's Pin List (Go:
 /// PinMessage). Pinning an already-pinned message is a no-op.
-pub fn Session.pin_message(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], message_id: nostr.ID, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.pin_message(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], message_id: nostr.ID, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let state = pin_state_load(s.clone(), channel_id)?
     for entry in state.list.entries.clone() {
         match pin_entry_message_id(entry, channel_id) {
@@ -118,12 +118,12 @@ pub fn Session.pin_message(mut s: Session, mut pool: nostr.transport.Pool, relay
     let entry = pin_entry_build(s.clone(), channel_id, message_id)?
     let state = state.clone()
     state.list.entries.push(entry)
-    publish_pins(mut s, mut pool, relays, config, state, at, signer, timeout_ms)?
+    publish_pins(mut s, mut pool, relays, config, state, at, author_key, timeout_ms)?
 }
 
 /// Removes a message from the channel's Pin List; unpinning a
 /// message that is not pinned is a no-op (Go: UnpinMessage).
-pub fn Session.unpin_message(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], message_id: nostr.ID, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.unpin_message(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], message_id: nostr.ID, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.pins.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let state = pin_state_load(s.clone(), channel_id)?
     let kept: Vec<concord.pins.Entry> = []
     for entry in state.list.entries.clone() {
@@ -140,7 +140,7 @@ pub fn Session.unpin_message(mut s: Session, mut pool: nostr.transport.Pool, rel
     }
     let state = state.clone()
     state.list.entries = kept
-    publish_pins(mut s, mut pool, relays, config, state, at, signer, timeout_ms)?
+    publish_pins(mut s, mut pool, relays, config, state, at, author_key, timeout_ms)?
 }
 
 /// The channel's verified pinned messages in list order;

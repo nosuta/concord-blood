@@ -71,13 +71,14 @@ priv fn manage_timestamp(at: concord.wire.Millis) -> nostr.Timestamp fails { Err
 /// rumor authored by this account, persists the wrap, folds
 /// it, and returns (wrap, emitted) (Go: publishControl). Key
 /// backfill draining rides its slice.
-pub fn Session.publish_control(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, signer: nostr.KeySigner, timeout_ms: u64, best_effort: bool) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.publish_control(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, rumor: nostr.Event, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     if rumor.pubkey != s.account {
         fail .WrongAuthor
     }
     let keys = concord.community.control_keys(s.access.clone())?
     let set = keys.key_set()?
     let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneControl)?
+    let signer = signer_copy_of(author_key)
     let wrap = concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
     let accepted: bool = if best_effort && relays.len() == 0u64 {
         true
@@ -102,6 +103,11 @@ pub fn Session.publish_control(mut s: Session, mut pool: nostr.transport.Pool, r
     }
     let folded = s.apply_edition_buffered(rumor.clone(), true)?
     for ev in folded.clone() {
+        emitted.push(ev.clone())
+    }
+    // Deliver keys queued by permission gains this edition just made.
+    let drained = s.drain_auto_backfill(mut pool, relays.clone(), config.clone(), concord.wire.Millis { v: rumor.created_at.secs * 1000i64 }, author_key, timeout_ms)
+    for ev in drained.clone() {
         emitted.push(ev.clone())
     }
     (wrap, emitted)
@@ -141,7 +147,7 @@ priv fn publish_guestbook_rumor(mut s: Session, mut pool: nostr.transport.Pool, 
 /// (Go: SetMetadata/setMetadata + publishTimerNotices).
 /// Timer-notice failures surface as ErrorEvents (Go returns
 /// the first failure; the edition itself still stands).
-pub fn Session.set_metadata(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, meta: concord.community.Metadata, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64, best_effort: bool) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.set_metadata(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, meta: concord.community.Metadata, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64, best_effort: bool) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let content = meta.encode()?
     let eid = s.community_id
@@ -153,7 +159,8 @@ pub fn Session.set_metadata(mut s: Session, mut pool: nostr.transport.Pool, rela
     } else {
         concord.community.edition_rumor(s.account, concord.community.VskMetadata, eid, version, prev, str_to_bytes(content.clone()), vac, ts)?
     }
-    let (_wrap, emitted) = s.publish_control(mut pool, relays.clone(), config.clone(), rumor, signer.clone(), timeout_ms, best_effort)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays.clone(), config.clone(), rumor, author_key, timeout_ms, best_effort)?
+    let signer = signer_copy_of(author_key)
     // Timer notices into every held channel.
     for ch in s.channels() {
         let epoch: u64 = if ch.private { ch.epoch } else { s.access.root_epoch }
@@ -269,7 +276,7 @@ pub fn Session.set_nickname(mut s: Session, mut pool: nostr.transport.Pool, rela
 
 /// Replaces the whole banlist with a new edition (Go:
 /// SetBanlist).
-pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, members: Vec<nostr.PubKey>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, members: Vec<nostr.PubKey>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let banlist = concord.community.Banlist { members: members.clone() }
     let content = banlist.encode()?
@@ -277,7 +284,7 @@ pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relay
     let (version, prev) = next_head(s.clone(), eid)
     let vac = s.require_staff()?
     let rumor = concord.community.edition_rumor(s.account, concord.community.VskBanlist, eid, version, prev, str_to_bytes(content), vac, ts)?
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     emitted
 }
 
@@ -287,7 +294,7 @@ pub fn Session.set_banlist(mut s: Session, mut pool: nostr.transport.Pool, relay
 /// CreateRole). On Roles v2 a missing rank key goes below
 /// every existing role. Returns the (possibly re-identified)
 /// role with the emitted events.
-pub fn Session.create_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (concord.community.Role, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.create_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Role, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let role = role.clone()
     if role.role_id == [0u8; 32] {
@@ -320,13 +327,13 @@ pub fn Session.create_role(mut s: Session, mut pool: nostr.transport.Pool, relay
     } else {
         concord.community.role_rumor(s.account, role.clone(), 1u64, .None, vac, ts)?
     }
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     (role, emitted)
 }
 
 /// Publishes a new version of an existing role on the wire
 /// form the community currently folds (Go: UpdateRole).
-pub fn Session.update_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.update_role(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, role: concord.community.Role, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(role.role_id)
     let (head, hash): (concord.community.Edition, [u8; 32]) = match head_opt {
@@ -360,14 +367,14 @@ pub fn Session.update_role(mut s: Session, mut pool: nostr.transport.Pool, relay
     } else {
         concord.community.role_rumor(s.account, role.clone(), head.version + 1u64, .Some(hash), vac, ts)?
     }
-    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     emitted
 }
 
 /// Grants roles to a member with a new edition (Go: Grant).
 /// The reduction-tenure sealing for role strips rides the
 /// rekey slice; control_wrap is caller-sealed delivery bytes.
-pub fn Session.grant(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, member: nostr.PubKey, role_ids: Vec<[u8; 32]>, control_wrap: Vec<u8>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.grant(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, member: nostr.PubKey, role_ids: Vec<[u8; 32]>, control_wrap: Vec<u8>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
     let eid = concord.community.grant_locator(s.community_id, member)
     let (version, prev) = next_head(s.clone(), eid)
@@ -381,7 +388,7 @@ pub fn Session.grant(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec
             prior_ids.push(prior_role.role_id)
         }
         if role_removed(prior_ids, role_ids.clone()) {
-            let tenure_events = s.publish_reduction_tenure(mut pool, relays.clone(), config.clone(), member, at, signer.clone(), timeout_ms)?
+            let tenure_events = s.publish_reduction_tenure(mut pool, relays.clone(), config.clone(), member, at, author_key, timeout_ms)?
             for ev in tenure_events.clone() {
                 emitted.push(ev.clone())
             }
@@ -389,7 +396,7 @@ pub fn Session.grant(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec
     }
     let grant = concord.community.Grant { member: member, role_ids: role_ids.clone(), control_wrap: control_wrap.clone() }
     let rumor = concord.community.grant_rumor(s.account, s.community_id, grant, version, prev, vac, ts)?
-    let (_wrap, grant_emitted) = s.publish_control(mut pool, relays, config, rumor, signer, timeout_ms, false)?
+    let (_wrap, grant_emitted) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
     for ev in grant_emitted.clone() {
         emitted.push(ev.clone())
     }
