@@ -1,0 +1,1153 @@
+// State snapshots. Ported from
+// ../concord-go/pkg/community/snapshot.go.
+//
+// Snapshot returns a serializable form of the folded state
+// (including the internal fold inputs needed to apply later
+// editions incrementally): the warm-start counterpart to folding
+// the stored editions again. The encoding is deterministic (map
+// keys sorted, as encoding/json does). RestoreState re-binds the
+// cross-pointers the fold relies on and rebuilds the Roles v2
+// derivation from the folded editions' rumors.
+namespace concord.community
+
+/// The on-disk format revision. Bump it on any change so a caller
+/// can fall back to a full re-fold (Go: stateSnapshotVersion).
+pub const StateSnapshotVersion: u64 = 3u64
+
+priv fn b64_std_encode(data: Vec<u8>) -> str {
+    let encoded_len = std.enc.base64_encoded_len(data.len(), std.enc.Base64.Standard)
+    let out: Vec<u8> = []
+    for _ in 0..encoded_len { out.push(0u8) }
+    let _n = std.enc.base64_encode_into(data, std.enc.Base64.Standard, mut out.view_of_mut())
+    str_of_bytes_local(out)
+}
+
+priv fn hex_bytes_of_pk(pk: nostr.PubKey) -> str {
+    pk.hex()
+}
+
+// ---- Encoding helpers ----
+
+priv fn snap_string_array(items: Vec<str>) -> str {
+    render_string_array(items)
+}
+
+priv fn snap_hex_array(items: Vec<[u8; 32]>) -> str {
+    let hexes: Vec<str> = []
+    for id in items.clone() {
+        hexes.push(hex32(id))
+    }
+    render_string_array(hexes)
+}
+
+/// Emits a JSON object from (key, raw-value) pairs already in
+/// emission order: {"k":raw,...}.
+priv fn snap_object(pairs: Vec<(str, str)>) -> str {
+    let out = "{"
+    let first = true
+    for (key, raw) in pairs.clone() {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push(quote_str(key.clone()))
+        out.push(":")
+        out.push(raw.clone())
+    }
+    out.push("}")
+    out
+}
+
+/// Emits a hex-keyed map object from (hexkey, raw-value) pairs in
+/// sorted-key order (Go's encoding/json map order).
+priv fn snap_hex_map(pairs_in: Vec<(str, str)>) -> str {
+    let pairs = sort_pairs_by_key(pairs_in.clone())
+    snap_object(pairs)
+}
+
+priv fn sort_pairs_by_key(items_in: Vec<(str, str)>) -> Vec<(str, str)> {
+    let items = items_in.clone()
+    let i = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].0.clone() > key.0 {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+    items
+}
+
+priv fn snap_edition(e: Edition) -> str {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("rumor".clone(), e.rumor.clone().to_json()))
+    pairs.push(("vsk".clone(), "${e.vsk}"))
+    pairs.push(("eid".clone(), quote_str(hex32(e.eid))))
+    pairs.push(("version".clone(), "${e.version}"))
+    match e.prev.clone() {
+        .Some(prev) => pairs.push(("prev".clone(), quote_str(hex32(prev)))),
+        .None => {}
+    }
+    pairs.push(("content".clone(), quote_str(b64_std_encode(e.content.clone()))))
+    match e.vac.clone() {
+        .Some(vac) => {
+            let vac_pairs: Vec<(str, str)> = [
+                ("grant_eid".clone(), quote_str(hex32(vac.grant_eid))),
+                ("version".clone(), "${vac.version}"),
+                ("hash".clone(), quote_str(hex32(vac.hash))),
+            ]
+            pairs.push(("vac".clone(), snap_object(vac_pairs)))
+        }
+        .None => {}
+    }
+    snap_object(pairs)
+}
+
+priv fn snap_access(a: Access) -> str {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("owner".clone(), quote_str(hex32(a.identity.owner.bytes))))
+    pairs.push(("owner_salt".clone(), quote_str(hex32(a.identity.owner_salt))))
+    pairs.push(("community_root".clone(), quote_str(hex32(a.community_root))))
+    pairs.push(("root_epoch".clone(), "${a.root_epoch}"))
+    pairs.push(("control_pk".clone(), quote_str(hex32(a.control_pk.bytes))))
+    match a.control_root.clone() {
+        .Some(root) => pairs.push(("control_root".clone(), quote_str(hex32(root)))),
+        .None => {}
+    }
+    if a.legacy {
+        pairs.push(("legacy".clone(), "true"))
+    }
+    snap_object(pairs)
+}
+
+priv fn snap_roster(r: Roster) -> str {
+    let role_pairs: Vec<(str, str)> = []
+    for role in r.roles.clone() {
+        let row: Vec<(str, str)> = []
+        row.push(("name".clone(), quote_str(role.name.clone())))
+        row.push(("position".clone(), "${role.position}"))
+        row.push(("permissions".clone(), "${role.permissions}"))
+        row.push(("scope_server".clone(), if role.scope_server { "true" } else { "false" }))
+        row.push(("scope_chan".clone(), quote_str(hex32(role.scope_chan))))
+        row.push(("color".clone(), "${role.color}"))
+        role_pairs.push((hex32(role.role_id), snap_object(row)))
+    }
+    let grant_pairs: Vec<(str, str)> = []
+    for grant in r.grants.clone() {
+        let row: Vec<(str, str)> = []
+        row.push(("member".clone(), quote_str(grant.member.hex())))
+        if grant.role_ids.len() == 0u64 {
+            row.push(("role_ids".clone(), "null"))
+        } else {
+            row.push(("role_ids".clone(), snap_hex_array(grant.role_ids.clone())))
+        }
+        if grant.control_wrap.len() != 0u64 {
+            row.push(("control_wrap".clone(), quote_str(b64_std_encode(grant.control_wrap.clone()))))
+        }
+        grant_pairs.push((hex32(grant_locator(r.community_id, grant.member)), snap_object(row)))
+    }
+    let pairs: Vec<(str, str)> = [
+        ("roles".clone(), snap_hex_map(role_pairs)),
+        ("grants".clone(), snap_hex_map(grant_pairs)),
+    ]
+    snap_object(pairs)
+}
+
+priv fn snap_fold(f: Fold) -> str {
+    let entity_pairs: Vec<(str, str)> = []
+    for chain in f.entities.clone() {
+        let entry_texts: Vec<str> = []
+        for entry in chain.entries.clone() {
+            let row: Vec<(str, str)> = [
+                ("edition".clone(), snap_edition(entry.edition.clone())),
+                ("hash".clone(), quote_str(hex32(entry.hash))),
+                ("actor".clone(), quote_str(hex32(entry.actor.bytes))),
+            ]
+            entry_texts.push(snap_object(row))
+        }
+        let joined = "[".clone()
+        let first = true
+        for text in entry_texts.clone() {
+            if first {
+                first = false
+            } else {
+                joined.push(",")
+            }
+            joined.push(text)
+        }
+        joined.push("]")
+        entity_pairs.push((hex32(chain.eid), joined))
+    }
+    snap_object([("entities".clone(), snap_hex_map(entity_pairs))])
+}
+
+priv fn snap_guestbook(g: GuestbookFold) -> str {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("now".clone(), "${g.now.v}"))
+    pairs.push(("snapshot_authority".clone(), quote_str(hex32(g.snapshot_authority.bytes))))
+    let chain_pairs: Vec<(str, str)> = []
+    for chain in g.grant_chains.clone() {
+        let entry_texts: Vec<str> = []
+        for entry in chain.entries.clone() {
+            let row: Vec<(str, str)> = [
+                ("edition".clone(), snap_edition(entry.edition.clone())),
+                ("hash".clone(), quote_str(hex32(entry.hash))),
+            ]
+            entry_texts.push(snap_object(row))
+        }
+        let joined = "[".clone()
+        let first = true
+        for text in entry_texts.clone() {
+            if first {
+                first = false
+            } else {
+                joined.push(",")
+            }
+            joined.push(text)
+        }
+        joined.push("]")
+        chain_pairs.push((hex32(chain.eid), joined))
+    }
+    pairs.push(("grant_chains".clone(), snap_hex_map(chain_pairs)))
+    let state_pairs: Vec<(str, str)> = []
+    for entry in g.states.clone() {
+        let row: Vec<(str, str)> = []
+        row.push(("present".clone(), if entry.present { "true" } else { "false" }))
+        row.push(("time".clone(), "${entry.time.v}"))
+        if entry.kicked {
+            row.push(("kicked".clone(), "true"))
+        }
+        if entry.snapshot {
+            row.push(("snapshot".clone(), "true"))
+        }
+        if entry.snapshot_by != nostr.ZeroPK {
+            row.push(("snapshot_by".clone(), quote_str(entry.snapshot_by.hex())))
+        }
+        row.push(("rumor_id".clone(), quote_str(entry.rumor_id.hex())))
+        if entry.invite_creator != nostr.ZeroPK {
+            row.push(("invite_creator".clone(), quote_str(entry.invite_creator.hex())))
+        }
+        if entry.invite_label.len() != 0u64 {
+            row.push(("invite_label".clone(), quote_str(entry.invite_label.clone())))
+        }
+        state_pairs.push((entry.pubkey.hex(), snap_object(row)))
+    }
+    pairs.push(("states".clone(), snap_hex_map(state_pairs)))
+    if g.timeouts.len() != 0u64 {
+        let timeout_pairs: Vec<(str, str)> = []
+        for e in g.timeouts.clone() {
+            let row: Vec<(str, str)> = []
+            if e.until != 0u64 {
+                row.push(("until".clone(), "${e.until}"))
+            }
+            row.push(("time".clone(), "${e.time.v}"))
+            row.push(("id".clone(), quote_str(e.id.hex())))
+            row.push(("author".clone(), quote_str(e.author.hex())))
+            timeout_pairs.push((e.member.hex(), snap_object(row)))
+        }
+        pairs.push(("timeouts".clone(), snap_hex_map(timeout_pairs)))
+    }
+    if g.nicknames.len() != 0u64 {
+        let nick_pairs: Vec<(str, str)> = []
+        for e in g.nicknames.clone() {
+            let row: Vec<(str, str)> = []
+            if e.name.len() != 0u64 {
+                row.push(("name".clone(), quote_str(e.name.clone())))
+            }
+            row.push(("time".clone(), "${e.time.v}"))
+            row.push(("id".clone(), quote_str(e.id.hex())))
+            row.push(("author".clone(), quote_str(e.author.hex())))
+            nick_pairs.push((e.member.hex(), snap_object(row)))
+        }
+        pairs.push(("nicknames".clone(), snap_hex_map(nick_pairs)))
+    }
+    if g.banned.len() == 0u64 {
+        pairs.push(("banned".clone(), "null"))
+    } else {
+        let hexes: Vec<str> = []
+        for pk in g.banned.clone() {
+            hexes.push(pk.hex())
+        }
+        pairs.push(("banned".clone(), snap_string_array(sort_strings(hexes))))
+    }
+    snap_object(pairs)
+}
+
+priv fn snap_channel_row(ch: ChannelMetadata) -> str {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("name".clone(), quote_str(ch.name.clone())))
+    if ch.private {
+        pairs.push(("private".clone(), "true"))
+    }
+    if ch.deleted {
+        pairs.push(("deleted".clone(), "true"))
+    }
+    if ch.custom.len() != 0u64 {
+        pairs.push(("custom".clone(), render_object(ch.custom.clone())))
+    }
+    if ch.extra.len() != 0u64 {
+        pairs.push(("extra".clone(), render_object(ch.extra.clone())))
+    }
+    if ch.sealed.len() != 0u64 {
+        pairs.push(("sealed".clone(), quote_str(ch.sealed.clone())))
+    }
+    if ch.sealed_epoch != 0u64 {
+        pairs.push(("sealed_epoch".clone(), "${ch.sealed_epoch}"))
+    }
+    match ch.sealed_prev.clone() {
+        .Some(prev) => pairs.push(("sealed_prev".clone(), quote_str(hex32(prev)))),
+        .None => {}
+    }
+    match ch.creator.clone() {
+        .Some(creator) => pairs.push(("creator".clone(), quote_str(hex32(creator)))),
+        .None => {}
+    }
+    if ch.public_until != 0i64 {
+        pairs.push(("public_until".clone(), "${ch.public_until}"))
+    }
+    snap_object(pairs)
+}
+
+/// Returns a serializable form of the folded state (including the
+/// internal fold inputs needed to apply later editions
+/// incrementally). The output is deterministic (map keys sorted)
+/// (Go: State.Snapshot).
+pub fn State.snapshot(s: State) -> str fails { Error } {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("version".clone(), "${StateSnapshotVersion}"))
+    pairs.push(("access".clone(), snap_access(s.access.clone())))
+    pairs.push(("roster".clone(), snap_roster(s.roster.clone())))
+    pairs.push(("fold".clone(), snap_fold(s.fold.clone())))
+    pairs.push(("guest".clone(), snap_guestbook(s.guest.clone())))
+    if s.bans.members.len() == 0u64 {
+        pairs.push(("bans".clone(), "{\"members\":null}"))
+    } else {
+        let hexes: Vec<str> = []
+        for m in s.bans.members.clone() {
+            hexes.push(m.hex())
+        }
+        pairs.push(("bans".clone(), "{\"members\":${snap_string_array(hexes)}}"))
+    }
+    match s.meta.clone() {
+        .Some(m) => pairs.push(("meta".clone(), m.encode()?)),
+        .None => {}
+    }
+    let channel_pairs: Vec<(str, str)> = []
+    for ch in s.channels.clone() {
+        channel_pairs.push((hex32(ch.channel_id), snap_channel_row(ch.clone())))
+    }
+    pairs.push(("channel".clone(), snap_hex_map(channel_pairs)))
+    let registry_pairs: Vec<(str, str)> = []
+    for entry in s.registry.clone() {
+        let hexes: Vec<str> = []
+        for pk in entry.registry.link_signers.clone() {
+            hexes.push(pk.hex())
+        }
+        registry_pairs.push((hex32(entry.eid), snap_string_array(hexes)))
+    }
+    pairs.push(("registry".clone(), snap_hex_map(registry_pairs)))
+    if s.acls.len() != 0u64 {
+        let acl_pairs: Vec<(str, str)> = []
+        for acl in s.acls.clone() {
+            let target = if acl.kind == AclEveryone {
+                everyone_locator(s.access.identity.id)
+            } else {
+                acl.target_id
+            }
+            let eid = acl_locator(s.access.identity.id, acl.scope, acl.kind.clone(), target)
+            let row: Vec<(str, str)> = [
+                ("scope".clone(), quote_str(hex32(acl.scope))),
+                ("target_kind".clone(), quote_str(acl.kind.clone())),
+                ("target_id".clone(), quote_str(hex32(acl.target_id))),
+                ("allow".clone(), "${acl.allow}"),
+                ("deny".clone(), "${acl.deny}"),
+            ]
+            acl_pairs.push((hex32(eid), snap_object(row)))
+        }
+        pairs.push(("acls".clone(), snap_hex_map(acl_pairs)))
+    }
+    if s.categories.len() != 0u64 {
+        let cat_pairs: Vec<(str, str)> = []
+        for cat in s.categories.clone() {
+            let row: Vec<(str, str)> = []
+            row.push(("name".clone(), quote_str(cat.name.clone())))
+            row.push(("position".clone(), quote_str(cat.position.clone())))
+            if cat.deleted {
+                row.push(("deleted".clone(), "true"))
+            }
+            cat_pairs.push((hex32(cat.category_id), snap_object(row)))
+        }
+        pairs.push(("categories".clone(), snap_hex_map(cat_pairs)))
+    }
+    if s.syncs.len() != 0u64 {
+        let sync_pairs: Vec<(str, str)> = []
+        for sync in s.syncs.clone() {
+            let row: Vec<(str, str)> = []
+            row.push(("channel".clone(), quote_str(hex32(sync.channel))))
+            match sync.sync_to.clone() {
+                .Some(to) => row.push(("sync_to".clone(), quote_str(hex32(to)))),
+                .None => {}
+            }
+            sync_pairs.push((hex32(sync.channel), snap_object(row)))
+        }
+        pairs.push(("syncs".clone(), snap_hex_map(sync_pairs)))
+    }
+    let writer_pairs: Vec<(str, str)> = []
+    for entry in s.writers.clone() {
+        // The original content is kept so decode/coordinate
+        // validation runs again on restore, exactly as on the
+        // live fold.
+        let eid = writers_locator(s.access.identity.id, entry.channel)
+        for chain in s.fold.entities.clone() {
+            if chain.eid == eid && chain.entries.len() != 0u64 {
+                let head = chain.entries[chain.entries.len() - 1u64].clone()
+                writer_pairs.push((hex32(entry.channel), content_str(head.edition.content.clone())))
+            }
+        }
+    }
+    if writer_pairs.len() != 0u64 {
+        pairs.push(("writers".clone(), snap_hex_map(writer_pairs)))
+    }
+    if s.private_epochs.len() != 0u64 {
+        let epoch_pairs: Vec<(str, str)> = []
+        for entry in s.private_epochs.clone() {
+            epoch_pairs.push((hex32(entry.channel_id), "${entry.epoch}"))
+        }
+        pairs.push(("private_epoch".clone(), snap_hex_map(epoch_pairs)))
+    }
+    snap_object(pairs)
+}
+
+// ---- Decoding helpers ----
+
+priv fn snap_req_u64(fields: Map<str, str>, key: str) -> u64 fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return 0u64
+            }
+            let .Some(n) = decode_u64(raw) else { fail .SnapshotFormat }
+            n
+        }
+        .None => 0u64,
+    }
+}
+
+priv fn snap_req_i64(fields: Map<str, str>, key: str) -> i64 fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return 0i64
+            }
+            let parsed: Option<i64> = try { .Some(std.json.decode<i64>(raw)?) } catch {
+                _ => .None,
+            }
+            let .Some(n) = parsed else { fail .SnapshotFormat }
+            n
+        }
+        .None => 0i64,
+    }
+}
+
+priv fn snap_req_u32(fields: Map<str, str>, key: str) -> u32 fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return 0u32
+            }
+            let value: Option<u32> = try { .Some(std.json.decode<u32>(raw)?) } catch {
+                _ => .None,
+            }
+            match value {
+                .Some(n) => n,
+                .None => fail .SnapshotFormat,
+            }
+        }
+        .None => 0u32,
+    }
+}
+
+priv fn snap_str_field(fields: Map<str, str>, key: str) -> str fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return "".clone()
+            }
+            let .Some(s) = decode_str(raw) else { fail .SnapshotFormat }
+            s
+        }
+        .None => "".clone(),
+    }
+}
+
+priv fn snap_hex32_field(fields: Map<str, str>, key: str) -> [u8; 32] fails { Error } {
+    let text = snap_str_field(fields, key)?
+    let .Some(id) = parse_hex32(text) else { fail .SnapshotFormat }
+    id
+}
+
+priv fn snap_bool_field(fields: Map<str, str>, key: str) -> bool {
+    match field_raw(fields, key) {
+        .Some(raw) => raw == "true",
+        .None => false,
+    }
+}
+
+priv fn snap_string_array_field(fields: Map<str, str>, key: str) -> Vec<str> fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return []
+            }
+            let .Some(items) = scan_array(raw) else { fail .SnapshotFormat }
+            let out: Vec<str> = []
+            for item in items {
+                let .Some(s) = decode_str(item) else { fail .SnapshotFormat }
+                out.push(s)
+            }
+            out
+        }
+        .None => [],
+    }
+}
+
+priv fn snap_object_field(fields: Map<str, str>, key: str) -> Map<str, str> fails { Error } {
+    match field_raw(fields, key) {
+        .Some(raw) => {
+            if raw == "null" {
+                return Map.new()
+            }
+            let .Some(obj) = scan_object(raw) else { fail .SnapshotFormat }
+            obj
+        }
+        .None => Map.new(),
+    }
+}
+
+priv fn snap_decode_edition(fields: Map<str, str>) -> Edition fails { Error } {
+    let rumor_raw = match field_raw(fields.clone(), "rumor") {
+        .Some(raw) => raw,
+        .None => fail .SnapshotFormat,
+    }
+    let rumor: nostr.Event = try { nostr.Event.from_json(rumor_raw)? } catch {
+        _ => fail .SnapshotFormat,
+    }
+    let eid = snap_hex32_field(fields.clone(), "eid")?
+    let edition = Edition {
+        rumor: rumor,
+        vsk: 0u64,
+        eid: eid,
+        version: 0u64,
+        prev: .None,
+        content: [],
+        vac: .None,
+        // Marked/Eb are recovered by rebuildRolesV2 re-verifying
+        // the rumor, exactly as Go's decodeEdition leaves them.
+        marked: false,
+        eb: .None,
+    }
+    let vsk_raw = snap_req_i64(fields.clone(), "vsk")?
+    edition.vsk = vsk_raw.to_u64()
+    edition.version = snap_req_u64(fields.clone(), "version")?
+    match field_raw(fields.clone(), "prev") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(s) = decode_str(raw) else { fail .SnapshotFormat }
+                let .Some(id) = parse_hex32(s) else { fail .SnapshotFormat }
+                edition.prev = .Some(id)
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "content") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(s) = decode_str(raw) else { fail .SnapshotFormat }
+                match b64_std_decode(s) {
+                    .Some(bytes) => edition.content = bytes,
+                    .None => fail .SnapshotFormat,
+                }
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields, "vac") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(vac_fields) = scan_object(raw) else { fail .SnapshotFormat }
+                let grant_eid = snap_hex32_field(vac_fields.clone(), "grant_eid")?
+                let hash = snap_hex32_field(vac_fields.clone(), "hash")?
+                edition.vac = .Some(Vac {
+                    grant_eid: grant_eid,
+                    version: snap_req_u64(vac_fields, "version")?,
+                    hash: hash,
+                })
+            }
+        }
+        .None => {}
+    }
+    edition
+}
+
+priv fn snap_decode_access(fields: Map<str, str>) -> Access needs { nostr.Shim } fails { Error } {
+    let owner_id = snap_hex32_field(fields.clone(), "owner")?
+    let salt = snap_hex32_field(fields.clone(), "owner_salt")?
+    let root = snap_hex32_field(fields.clone(), "community_root")?
+    let control_pk = snap_hex32_field(fields.clone(), "control_pk")?
+    let owner = nostr.PubKey { bytes: owner_id }
+    let access = Access {
+        identity: Identity { id: community_id(owner, salt), owner: owner, owner_salt: salt },
+        community_root: root,
+        root_epoch: snap_req_u64(fields.clone(), "root_epoch")?,
+        control_pk: nostr.PubKey { bytes: control_pk },
+        control_root: .None,
+        legacy: snap_bool_field(fields.clone(), "legacy"),
+    }
+    match field_raw(fields, "control_root") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(s) = decode_str(raw) else { fail .SnapshotFormat }
+                let .Some(cr) = parse_hex32(s) else { fail .SnapshotFormat }
+                access.control_root = .Some(cr)
+            }
+        }
+        .None => {}
+    }
+    let ok: bool = try { access.validate()?; true } catch {
+        _ => false,
+    }
+    if !ok { fail .SnapshotFormat }
+    access
+}
+
+priv fn snap_decode_roster(fields: Map<str, str>, access: Access) -> Roster fails { Error } {
+    let roster = Roster {
+        roles: [],
+        grants: [],
+        owner: access.identity.owner,
+        community_id: access.identity.id,
+        v2: .Some(new_roles_v2(access.identity.id, access.identity.owner)),
+    }
+    let role_fields = snap_object_field(fields.clone(), "roles")?
+    let role_keys = sorted_keys(role_fields.clone())
+    for key in role_keys.clone() {
+        let .Some(role_id) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let row_raw = match field_raw(role_fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(row_raw) else { fail .SnapshotFormat }
+        let scope_chan_text = snap_str_field(row.clone(), "scope_chan")?
+        let scope_chan: [u8; 32] = if scope_chan_text.len() == 0u64 {
+            [0u8; 32]
+        } else {
+            let .Some(id) = parse_hex32(scope_chan_text) else { fail .SnapshotFormat }
+            id
+        }
+        let position: u32 = snap_req_u64(row.clone(), "position")?.to_u32()
+        let color: u32 = snap_req_u64(row.clone(), "color")?.to_u32()
+        roster.roles.push(Role {
+            role_id: role_id,
+            name: snap_str_field(row.clone(), "name")?,
+            position: position,
+            permissions: snap_req_u64(row.clone(), "permissions")?,
+            scope_server: snap_bool_field(row.clone(), "scope_server"),
+            scope_chan: scope_chan,
+            color: color,
+            rank_key: "".clone(),
+            display: false,
+            mentionable: false,
+            deleted: false,
+        })
+    }
+    let grant_fields = snap_object_field(fields.clone(), "grants")?
+    let grant_keys = sorted_keys(grant_fields.clone())
+    for key in grant_keys.clone() {
+        let .Some(_eid) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let row_raw = match field_raw(grant_fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(row_raw) else { fail .SnapshotFormat }
+        let member_bytes = snap_hex32_field(row.clone(), "member")?
+        let role_ids: Vec<[u8; 32]> = []
+        let texts = snap_string_array_field(row.clone(), "role_ids")?
+        for text in texts {
+            let .Some(id) = parse_hex32(text) else { fail .SnapshotFormat }
+            role_ids.push(id)
+        }
+        let control_wrap: Vec<u8> = match field_raw(row.clone(), "control_wrap") {
+            .Some(raw) => {
+                if raw == "null" {
+                    []
+                } else {
+                    let .Some(s) = decode_str(raw) else { fail .SnapshotFormat }
+                    match b64_std_decode(s) {
+                        .Some(bytes) => bytes,
+                        .None => fail .SnapshotFormat,
+                    }
+                }
+            }
+            .None => [],
+        }
+        roster.grants.push(Grant {
+            member: nostr.PubKey { bytes: member_bytes },
+            role_ids: role_ids,
+            control_wrap: control_wrap,
+        })
+    }
+    roster
+}
+
+priv fn snap_decode_fold_entry(fields: Map<str, str>) -> FoldEntry fails { Error } {
+    let edition_raw = match field_raw(fields.clone(), "edition") {
+        .Some(r) => r,
+        .None => fail .SnapshotFormat,
+    }
+    let .Some(edition_fields) = scan_object(edition_raw) else { fail .SnapshotFormat }
+    let edition = snap_decode_edition(edition_fields)?
+    let hash = snap_hex32_field(fields.clone(), "hash")?
+    let actor_bytes = snap_hex32_field(fields, "actor")?
+    FoldEntry { edition: edition, hash: hash, actor: nostr.PubKey { bytes: actor_bytes } }
+}
+
+priv fn snap_decode_fold(fields: Map<str, str>) -> Fold fails { Error } {
+    let fold = new_fold()
+    let entities = snap_object_field(fields, "entities")?
+    let keys = sorted_keys(entities.clone())
+    for key in keys.clone() {
+        let .Some(eid) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(entities.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(items) = scan_array(raw) else { fail .SnapshotFormat }
+        let chain = FoldChain { eid: eid, entries: [] }
+        for item in items {
+            let .Some(entry_fields) = scan_object(item) else { fail .SnapshotFormat }
+            chain.entries.push(snap_decode_fold_entry(entry_fields)?)
+        }
+        fold.entities.push(chain)
+    }
+    fold
+}
+
+priv fn snap_decode_guestbook(fields: Map<str, str>, roster: Roster) -> GuestbookFold fails { Error } {
+    let authority_bytes = snap_hex32_field(fields.clone(), "snapshot_authority")?
+    let guest = new_guestbook_fold(
+        concord.wire.Millis { v: snap_req_i64(fields.clone(), "now")? },
+        roster.clone(),
+        nostr.PubKey { bytes: authority_bytes },
+    )
+    let chain_fields = snap_object_field(fields.clone(), "grant_chains")?
+    let chain_keys = sorted_keys(chain_fields.clone())
+    for key in chain_keys.clone() {
+        let .Some(eid) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(chain_fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(items) = scan_array(raw) else { fail .SnapshotFormat }
+        let entries: Vec<FoldEntry> = []
+        for item in items {
+            let .Some(entry_fields) = scan_object(item) else { fail .SnapshotFormat }
+            let edition_raw = match field_raw(entry_fields.clone(), "edition") {
+                .Some(r) => r,
+                .None => fail .SnapshotFormat,
+            }
+            let .Some(edition_fields) = scan_object(edition_raw) else { fail .SnapshotFormat }
+            let edition = snap_decode_edition(edition_fields)?
+            let hash = snap_hex32_field(entry_fields, "hash")?
+            entries.push(FoldEntry { edition: edition, hash: hash, actor: nostr.PubKey { bytes: [0u8; 32] } })
+        }
+        // The sync'd chains carry edition+hash; the actor is the
+        // edition's rumor author.
+        let fixed: Vec<FoldEntry> = []
+        for entry in entries.clone() {
+            let with_actor = entry.clone()
+            with_actor.actor = entry.edition.rumor.pubkey
+            fixed.push(with_actor)
+        }
+        guest.grant_chains.push(GrantChainEntry { eid: eid, entries: fixed })
+    }
+    let state_fields = snap_object_field(fields.clone(), "states")?
+    let state_keys = sorted_keys(state_fields.clone())
+    for key in state_keys.clone() {
+        let .Some(pk_bytes) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(state_fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(raw) else { fail .SnapshotFormat }
+        let snapshot_by_text = snap_str_field(row.clone(), "snapshot_by")?
+        let snapshot_by: nostr.PubKey = if snapshot_by_text.len() == 0u64 {
+            nostr.ZeroPK
+        } else {
+            let .Some(id) = parse_hex32(snapshot_by_text) else { fail .SnapshotFormat }
+            nostr.PubKey { bytes: id }
+        }
+        let rumor_bytes = snap_hex32_field(row.clone(), "rumor_id")?
+        let invite_creator_text = snap_str_field(row.clone(), "invite_creator")?
+        let invite_creator: nostr.PubKey = if invite_creator_text.len() == 0u64 {
+            nostr.ZeroPK
+        } else {
+            let .Some(id) = parse_hex32(invite_creator_text) else { fail .SnapshotFormat }
+            nostr.PubKey { bytes: id }
+        }
+        guest.states.push(GuestbookEntry {
+            pubkey: nostr.PubKey { bytes: pk_bytes },
+            present: snap_bool_field(row.clone(), "present"),
+            time: concord.wire.Millis { v: snap_req_i64(row.clone(), "time")? },
+            kicked: snap_bool_field(row.clone(), "kicked"),
+            snapshot: snap_bool_field(row.clone(), "snapshot"),
+            snapshot_by: snapshot_by,
+            invite_creator: invite_creator,
+            invite_label: snap_str_field(row.clone(), "invite_label")?,
+            rumor_id: nostr.ID { bytes: rumor_bytes },
+        })
+    }
+    let banned_texts = snap_string_array_field(fields.clone(), "banned")?
+    for text in banned_texts {
+        let .Some(id) = parse_hex32(text) else { fail .SnapshotFormat }
+        guest.banned.push(nostr.PubKey { bytes: id })
+    }
+    let timeout_fields = snap_object_field(fields.clone(), "timeouts")?
+    let timeout_keys = sorted_keys(timeout_fields.clone())
+    for key in timeout_keys.clone() {
+        let .Some(pk_bytes) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(timeout_fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(raw) else { fail .SnapshotFormat }
+        let id_bytes = snap_hex32_field(row.clone(), "id")?
+        let author_bytes = snap_hex32_field(row.clone(), "author")?
+        guest.timeouts.push(TimeoutEntry {
+            member: nostr.PubKey { bytes: pk_bytes },
+            until: snap_req_u64(row.clone(), "until")?,
+            time: concord.wire.Millis { v: snap_req_i64(row.clone(), "time")? },
+            id: nostr.ID { bytes: id_bytes },
+            author: nostr.PubKey { bytes: author_bytes },
+        })
+    }
+    let nick_fields = snap_object_field(fields.clone(), "nicknames")?
+    let nick_keys = sorted_keys(nick_fields.clone())
+    for key in nick_keys.clone() {
+        let .Some(pk_bytes) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(nick_fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(raw) else { fail .SnapshotFormat }
+        let id_bytes = snap_hex32_field(row.clone(), "id")?
+        let author_bytes = snap_hex32_field(row.clone(), "author")?
+        guest.nicknames.push(NicknameEntry {
+            member: nostr.PubKey { bytes: pk_bytes },
+            name: snap_str_field(row.clone(), "name")?,
+            time: concord.wire.Millis { v: snap_req_i64(row.clone(), "time")? },
+            id: nostr.ID { bytes: id_bytes },
+            author: nostr.PubKey { bytes: author_bytes },
+        })
+    }
+    guest
+}
+
+priv fn snap_decode_channels(fields: Map<str, str>) -> Vec<ChannelMetadata> fails { Error } {
+    let out: Vec<ChannelMetadata> = []
+    let keys = sorted_keys(fields.clone())
+    for key in keys.clone() {
+        let .Some(id) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(raw) else { fail .SnapshotFormat }
+        let sealed_prev_text = snap_str_field(row.clone(), "sealed_prev")?
+        let sealed_prev: Option<[u8; 32]> = if sealed_prev_text.len() == 0u64 {
+            .None
+        } else {
+            let .Some(v) = parse_hex32(sealed_prev_text) else { fail .SnapshotFormat }
+            .Some(v)
+        }
+        let creator_text = snap_str_field(row.clone(), "creator")?
+        let creator: Option<[u8; 32]> = if creator_text.len() == 0u64 {
+            .None
+        } else {
+            let .Some(v) = parse_hex32(creator_text) else { fail .SnapshotFormat }
+            .Some(v)
+        }
+        out.push(ChannelMetadata {
+            channel_id: id,
+            name: snap_str_field(row.clone(), "name")?,
+            private: snap_bool_field(row.clone(), "private"),
+            deleted: snap_bool_field(row.clone(), "deleted"),
+            custom: snap_object_field(row.clone(), "custom")?,
+            extra: snap_object_field(row.clone(), "extra")?,
+            sealed: snap_str_field(row.clone(), "sealed")?,
+            sealed_epoch: snap_req_u64(row.clone(), "sealed_epoch")?,
+            sealed_prev: sealed_prev,
+            creator: creator,
+            public_until: snap_req_i64(row, "public_until")?,
+        })
+    }
+    out
+}
+
+priv fn snap_decode_registry(fields: Map<str, str>) -> Vec<RegistryEntry> fails { Error } {
+    let out: Vec<RegistryEntry> = []
+    let keys = sorted_keys(fields.clone())
+    for key in keys.clone() {
+        let .Some(eid) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(items) = scan_array(raw) else { fail .SnapshotFormat }
+        let links: Vec<nostr.PubKey> = []
+        for item in items {
+            let .Some(s) = decode_str(item) else { fail .SnapshotFormat }
+            let .Some(id) = parse_hex32(s) else { fail .SnapshotFormat }
+            links.push(nostr.PubKey { bytes: id })
+        }
+        out.push(RegistryEntry { eid: eid, registry: InviteRegistry { link_signers: links } })
+    }
+    out
+}
+
+priv fn snap_decode_acls(fields: Map<str, str>) -> Vec<(Acl, [u8; 32])> fails { Error } {
+    // Returns (acl, eid) pairs; State stores ACLs keyed by
+    // derived coordinate, so the eid is carried for fidelity but
+    // the absorb-side search recomputes locators.
+    let out: Vec<(Acl, [u8; 32])> = []
+    let keys = sorted_keys(fields.clone())
+    for key in keys.clone() {
+        let .Some(eid) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(raw) else { fail .SnapshotFormat }
+        let scope = snap_hex32_field(row.clone(), "scope")?
+        let target_id = snap_hex32_field(row.clone(), "target_id")?
+        out.push((Acl {
+            scope: scope,
+            kind: snap_str_field(row.clone(), "target_kind")?,
+            target_id: target_id,
+            allow: snap_req_u64(row.clone(), "allow")?,
+            deny: snap_req_u64(row, "deny")?,
+        }, eid))
+    }
+    out
+}
+
+priv fn snap_decode_categories(fields: Map<str, str>) -> Vec<Category> fails { Error } {
+    let out: Vec<Category> = []
+    let keys = sorted_keys(fields.clone())
+    for key in keys.clone() {
+        let .Some(id) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(raw) else { fail .SnapshotFormat }
+        out.push(Category {
+            category_id: id,
+            name: snap_str_field(row.clone(), "name")?,
+            position: snap_str_field(row.clone(), "position")?,
+            deleted: snap_bool_field(row, "deleted"),
+            extra: Map.new(),
+        })
+    }
+    out
+}
+
+priv fn snap_decode_syncs(fields: Map<str, str>) -> Vec<Sync> fails { Error } {
+    let out: Vec<Sync> = []
+    let keys = sorted_keys(fields.clone())
+    for key in keys.clone() {
+        let .Some(_ch_id) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(row) = scan_object(raw) else { fail .SnapshotFormat }
+        let channel = snap_hex32_field(row.clone(), "channel")?
+        let sync_to_text = snap_str_field(row.clone(), "sync_to")?
+        let sync_to: Option<[u8; 32]> = if sync_to_text.len() == 0u64 {
+            .None
+        } else {
+            let .Some(v) = parse_hex32(sync_to_text) else { fail .SnapshotFormat }
+            .Some(v)
+        }
+        out.push(Sync { channel: channel, sync_to: sync_to })
+    }
+    out
+}
+
+priv fn snap_decode_writers(fields: Map<str, str>) -> Vec<WritersEntry> fails { Error } {
+    let out: Vec<WritersEntry> = []
+    let keys = sorted_keys(fields.clone())
+    for key in keys.clone() {
+        let .Some(id) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let ledger = decode_writers_ledger(raw, id)?
+        out.push(WritersEntry { channel: id, ledger: ledger })
+    }
+    out
+}
+
+priv fn snap_decode_private_epochs(fields: Map<str, str>) -> Vec<PrivateEpochEntry> fails { Error } {
+    let out: Vec<PrivateEpochEntry> = []
+    let keys = sorted_keys(fields.clone())
+    for key in keys.clone() {
+        let .Some(id) = parse_hex32(key.clone()) else { fail .SnapshotFormat }
+        let raw = match field_raw(fields.clone(), key.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let .Some(n) = decode_u64(raw) else { fail .SnapshotFormat }
+        out.push(PrivateEpochEntry { channel_id: id, epoch: n })
+    }
+    out
+}
+
+/// Decodes a Snapshot into a State bound to the same access
+/// material. It re-binds the cross-pointers the fold relies on
+/// and rebuilds the Roles v2 derivation from the folded editions,
+/// so the restored State can apply later editions exactly like
+/// the State it was serialized from (Go: RestoreState).
+pub fn restore_state(data: str) -> State needs { nostr.Shim } fails { Error } {
+    let .Some(top) = scan_object(data) else { fail .SnapshotFormat }
+    match field_raw(top.clone(), "version") {
+        .Some(raw) => {
+            if raw == "null" {
+                fail .SnapshotVersion
+            }
+            match decode_u64(raw) {
+                .Some(3u64) => {}
+                .Some(_) => fail .SnapshotVersion,
+                .None => fail .SnapshotFormat,
+            }
+        }
+        .None => fail .SnapshotVersion,
+    }
+    let access_fields = match field_raw(top.clone(), "access") {
+        .Some(raw) => {
+            if raw == "null" {
+                fail .SnapshotFormat
+            }
+            match scan_object(raw) {
+                .Some(o) => o,
+                .None => fail .SnapshotFormat,
+            }
+        }
+        .None => fail .SnapshotFormat,
+    }
+    let access = snap_decode_access(access_fields)?
+    let roster_fields = match field_raw(top.clone(), "roster") {
+        .Some(raw) => {
+            if raw == "null" {
+                fail .SnapshotFormat
+            }
+            match scan_object(raw) {
+                .Some(o) => o,
+                .None => fail .SnapshotFormat,
+            }
+        }
+        .None => fail .SnapshotFormat,
+    }
+    let roster = snap_decode_roster(roster_fields, access.clone())?
+    let fold_fields = match field_raw(top.clone(), "fold") {
+        .Some(raw) => {
+            if raw == "null" {
+                fail .SnapshotFormat
+            }
+            match scan_object(raw) {
+                .Some(o) => o,
+                .None => fail .SnapshotFormat,
+            }
+        }
+        .None => fail .SnapshotFormat,
+    }
+    let fold = snap_decode_fold(fold_fields)?
+    let guest_fields = match field_raw(top.clone(), "guest") {
+        .Some(raw) => {
+            if raw == "null" {
+                fail .SnapshotFormat
+            }
+            match scan_object(raw) {
+                .Some(o) => o,
+                .None => fail .SnapshotFormat,
+            }
+        }
+        .None => fail .SnapshotFormat,
+    }
+    let guest = snap_decode_guestbook(guest_fields, roster.clone())?
+
+    let state = State {
+        access: access.clone(),
+        roster: roster.clone(),
+        fold: fold.clone(),
+        guest: guest.clone(),
+        bans: Banlist { members: [] },
+        meta: .None,
+        channels: [],
+        registry: [],
+        acls: [],
+        categories: [],
+        syncs: [],
+        writers: [],
+        private_epochs: [],
+    }
+    match field_raw(top.clone(), "bans") {
+        .Some(raw) => {
+            if raw != "null" {
+                let .Some(ban_fields) = scan_object(raw) else { fail .SnapshotFormat }
+                let members: Vec<nostr.PubKey> = []
+                let texts = snap_string_array_field(ban_fields, "members")?
+                for text in texts {
+                    let .Some(id) = parse_hex32(text) else { fail .SnapshotFormat }
+                    members.push(nostr.PubKey { bytes: id })
+                }
+                state.bans = Banlist { members: members }
+            }
+        }
+        .None => {}
+    }
+    match field_raw(top.clone(), "meta") {
+        .Some(raw) => {
+            if raw != "null" {
+                let meta: Metadata = try { decode_metadata(raw)? } catch {
+                    _ => fail .SnapshotFormat,
+                }
+                state.meta = .Some(meta)
+            }
+        }
+        .None => {}
+    }
+    state.channels = snap_decode_channels(snap_object_field(top.clone(), "channel")?)?
+    state.registry = snap_decode_registry(snap_object_field(top.clone(), "registry")?)?
+    let acl_pairs = snap_decode_acls(snap_object_field(top.clone(), "acls")?)?
+    for (acl, _eid) in acl_pairs {
+        state.acls.push(acl.clone())
+    }
+    state.categories = snap_decode_categories(snap_object_field(top.clone(), "categories")?)?
+    state.syncs = snap_decode_syncs(snap_object_field(top.clone(), "syncs")?)?
+    state.writers = snap_decode_writers(snap_object_field(top.clone(), "writers")?)?
+    state.private_epochs = snap_decode_private_epochs(snap_object_field(top.clone(), "private_epoch")?)?
+    // The v2 view is derived from the folded editions rather than
+    // serialized: re-verifying their Rumors recovers the
+    // Marked/Eb tags and the hashes Tenures seal (CORD-04 §1/§9).
+    let rebuilt = fold.rebuild_roles_v2(roster.v2.clone() ?? new_roles_v2(access.identity.id, access.identity.owner))
+    state.fold.v2 = .Some(rebuilt.clone())
+    state.roster.v2 = .Some(rebuilt)
+    state.guest.roster = state.roster.clone()
+    state
+}

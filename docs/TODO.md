@@ -206,6 +206,9 @@ are this repo's gate (see AGENTS.md).
       Key deliveries landed too (`delivery.blood`: access /
       history / writer-secret deliveries over the rekey blob
       layer, with cert-carrying writer deliveries).
+      State snapshot/restore landed too (`snapshot.blood`: v3
+      JSON, deterministic encoding, resume-apply parity, Roles v2
+      rebuild on restore).
       Remaining:
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors

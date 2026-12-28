@@ -1,0 +1,384 @@
+// Ported from ../concord-go/pkg/community/snapshot_test.go.
+// Helpers live in fold_tests/guestbook_tests.blood (same package).
+namespace concord.community
+
+priv fn apply_guestbook_rumor(mut s: State, rumor: nostr.Event) -> () needs { nostr.Shim } fails { Error } {
+    let guest = s.guest.clone()
+    guest.apply(rumor)?
+    s.guest = guest
+}
+
+test "state snapshot round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let member = fold_key(2u8)
+        let member_pub = member.public_key()
+        let joiner = fold_key(3u8)
+        let rogue = fold_key(4u8)
+        let link = fold_key(5u8)
+        let access = new_access(owner_pub)?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 1000000i64 })?
+
+        // Genesis metadata (vsk 0) then an edit citing the head.
+        let meta_content = Metadata {
+            name: "Vector".clone(),
+            description: "".clone(),
+            relays: ["wss://r.example".clone()],
+            icon: .None,
+            banner: .None,
+            message_expiration: 3600u64,
+            custom: Map.new(),
+        }.encode()?
+        let (meta1, h_meta1) = build_edition(owner, VskMetadata, access.identity.id, 1u64, .None, .None, meta_content.clone())?
+        st.apply_edition(meta1.rumor.clone())?
+        let (meta2, _h_meta2) = build_edition(owner, VskMetadata, access.identity.id, 2u64, .Some(h_meta1), .None, meta_content.clone())?
+        st.apply_edition(meta2.rumor.clone())?
+
+        // A public channel (vsk 2).
+        let ch_id = fold_id(0x5cu8)
+        let (ch, _chh) = build_edition(owner, VskChannel, ch_id, 1u64, .None, .None, "{\"name\":\"general\",\"private\":false}")?
+        st.apply_edition(ch.rumor.clone())?
+
+        // A mod role (vsk 1) and the member's grant (vsk 3).
+        let mod_role = fold_id(0xa1u8)
+        let (role, _rh) = build_edition(owner, VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermManageRoles | PermKick | PermBan))?
+        st.apply_edition(role.rumor.clone())?
+        let grant_eid = grant_locator(access.identity.id, member_pub)
+        let (grant, _gh) = build_edition(owner, VskGrant, grant_eid, 1u64, .None, .None, grant_json(member_pub, [mod_role]))?
+        st.apply_edition(grant.rumor.clone())?
+
+        // An owner-published invite-link registry (vsk 8).
+        let reg = registry_rumor(access.identity.id, owner_pub, 1u64, .None, [link.public_key()], .None, nostr.Timestamp { secs: 60i64 })?
+        st.apply_edition(reg)?
+
+        // A banlist (vsk 4) naming the rogue.
+        let (ban, _bh) = build_edition(owner, VskBanlist, banlist_locator(access.identity.id), 1u64, .None, .None, "[\"${rogue.public_key().hex()}\"]")?
+        st.apply_edition(ban.rumor.clone())?
+
+        // Guestbook joins with an invite attribution on the joiner.
+        let invite_creator = fold_key(6u8).public_key()
+        let attribution = nostr.Tag { items: ["invite".clone(), invite_creator.hex(), "lobby".clone()] }
+        apply_guestbook_rumor(mut st, gb_rumor(joiner, KindJoinLeave, "join", 100i64, 0i64, [attribution]))?
+        apply_guestbook_rumor(mut st, gb_rumor(rogue, KindJoinLeave, "join", 100i64, 42i64, []))?
+
+        // Snapshot twice: the encoding must be deterministic.
+        let first = st.snapshot()?
+        let second = st.snapshot()?
+        assert first == second
+
+        let got = restore_state(first)?
+        assert got.access == st.access
+        assert got.guest.roster.owner == got.access.identity.owner
+        assert got.guest.roster.community_id == got.access.identity.id
+        assert got.guest.roster.roles == got.roster.roles
+        assert got.active_channels() == st.active_channels()
+        assert got.audit_log() == st.audit_log()
+        assert got.roster.roles() == st.roster.roles()
+        assert got.roster.member_roles(member_pub) == st.roster.member_roles(member_pub)
+        let (pos_a, perm_a) = st.roster.rank(member_pub)
+        let (pos_b, perm_b) = got.roster.rank(member_pub)
+        assert pos_a == pos_b
+        assert perm_a == perm_b
+        assert got.bans == st.bans
+        assert got.meta == st.meta
+        assert got.channels == st.channels
+        assert got.registry == st.registry
+        assert got.is_public()
+        assert st.is_public()
+        assert got.active_invite_links() == st.active_invite_links()
+        assert got.guest.memberlist() == st.guest.memberlist()
+        let guest_pks: Vec<nostr.PubKey> = [joiner.public_key(), rogue.public_key(), member_pub, owner_pub]
+        for pk in guest_pks.clone() {
+            assert got.guest.state(pk) == st.guest.state(pk)
+        }
+        let ever = got.guest.invite_attributions_ever()
+        let joiner_attr = false
+        for attr in ever.clone() {
+            if attr.member == joiner.public_key() {
+                joiner_attr = attr.creator == invite_creator && attr.label == "lobby"
+            }
+        }
+        assert joiner_attr
+        let chain_found = false
+        for chain in got.guest.grant_chains.clone() {
+            if chain.eid == grant_eid {
+                chain_found = chain.entries.len() == 1u64
+            }
+        }
+        assert chain_found
+        assert got.fold.head(grant_eid) is .Some
+    }
+}
+
+test "state snapshot resume apply" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let member = fold_key(2u8)
+        let member_pub = member.public_key()
+        let access = new_access(owner_pub)?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 1000000i64 })?
+
+        let mod_role = fold_id(0xa1u8)
+        let (role, _rh) = build_edition(owner, VskRole, mod_role, 1u64, .None, .None, role_json(mod_role, 5u32, PermManageRoles | PermKick))?
+        st.apply_edition(role.rumor.clone())?
+        let grant_eid = grant_locator(access.identity.id, member_pub)
+        let (grant, grant_hash) = build_edition(owner, VskGrant, grant_eid, 1u64, .None, .None, grant_json(member_pub, [mod_role]))?
+        st.apply_edition(grant.rumor.clone())?
+
+        let ch_id = fold_id(0x5cu8)
+        let (ch, ch_hash) = build_edition(owner, VskChannel, ch_id, 1u64, .None, .None, "{\"name\":\"general\",\"private\":false}")?
+        st.apply_edition(ch.rumor.clone())?
+        apply_guestbook_rumor(mut st, gb_rumor(member, KindJoinLeave, "join", 100i64, 0i64, []))?
+
+        let data = st.snapshot()?
+        let resumed = restore_state(data)?
+
+        // The member cites the folded Grant to create a strictly
+        // lower role, on both the original and the restored State.
+        let vac = Vac { grant_eid: grant_eid, version: 1u64, hash: grant_hash }
+        let lower_role = fold_id(0xb2u8)
+        let (new_role, _nh) = build_edition(member, VskRole, lower_role, 1u64, .None, .Some(vac), role_json(lower_role, 8u32, PermKick))?
+        st.apply_edition(new_role.rumor.clone())?
+        resumed.apply_edition(new_role.rumor.clone())?
+
+        // The owner extends the channel chain (exercises the
+        // restored Prev/hash).
+        let (ch2, _chh2) = build_edition(owner, VskChannel, ch_id, 2u64, .Some(ch_hash), .None, "{\"name\":\"general-2\",\"private\":false}")?
+        st.apply_edition(ch2.rumor.clone())?
+        resumed.apply_edition(ch2.rumor.clone())?
+
+        assert st.audit_log() == resumed.audit_log()
+        assert st.roster.roles() == resumed.roster.roles()
+        assert st.roster.member_roles(member_pub) == resumed.roster.member_roles(member_pub)
+        assert st.active_channels() == resumed.active_channels()
+        assert st.guest.memberlist() == resumed.guest.memberlist()
+    }
+}
+
+test "state snapshot rejects version" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let access = new_access(owner.public_key())?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 0i64 })?
+        let data = st.snapshot()?
+        let top = match scan_object(data.clone()) {
+            .Some(o) => o,
+            .None => fail Error.SnapshotFormat,
+        }
+        top.insert("version".clone(), "4".clone())
+        let stale = render_object(top.clone())
+        let rejected: bool = try { restore_state(stale)?; false } catch { Error.SnapshotVersion => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "snapshot round trips unknown channel fields" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = new_access(owner_pub)?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 0i64 })?
+        let ch_id = fold_id(0x11u8)
+        let def = ChannelDefinition.new("discussions")
+        def.extra.insert("view".clone(), "\"forum\"".clone())
+        def.extra.insert("topic".clone(), "\"Release notes\"".clone())
+        let rumor = channel_rumor(owner_pub, ch_id, 1u64, .None, def, .None, nostr.Timestamp { secs: 1i64 })?
+        st.apply_edition(rumor)?
+        let data = st.snapshot()?
+        let got = restore_state(data)?
+        let found = false
+        for ch in got.channels.clone() {
+            if ch.channel_id == ch_id {
+                match ch.extra.get_view("view".clone()) {
+                    .Some(raw) => assert raw.to_owned() == "\"forum\"",
+                    .None => { assert false },
+                }
+                match ch.extra.get_view("topic".clone()) {
+                    .Some(raw) => assert raw.to_owned() == "\"Release notes\"",
+                    .None => { assert false },
+                }
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "channel permissions snapshot" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let ch = fold_id(0x5cu8)
+        let category_id = fold_id(0x77u8)
+        let cat = Category { category_id: category_id, name: "Staff".clone(), position: "".clone(), deleted: false, extra: Map.new() }.encode()
+        apply_v2_edition(mut st, owner, cid, VskCategory, category_id, cat)?
+        let sync = Sync { channel: ch, sync_to: .Some(category_id) }.encode()
+        apply_v2_edition(mut st, owner, cid, VskSync, sync_locator(cid, ch), sync)?
+        let acl = Acl { scope: category_id, kind: AclEveryone, target_id: [0u8; 32], allow: 0u64, deny: PermSendMessages }.encode()
+        apply_v2_edition(mut st, owner, cid, VskAcl, acl_locator(cid, category_id, AclEveryone, everyone_locator(cid)), acl)?
+        let member = fold_key(7u8).public_key()
+        let before = st.channel_permissions(member, ch)
+        let data = st.snapshot()?
+        let resumed = restore_state(data)?
+        assert resumed.channel_permissions(member, ch) == before
+        assert resumed.syncs.len() == 1u64
+        assert resumed.acls.len() == 1u64
+        assert resumed.categories.len() == 1u64
+    }
+}
+
+test "writers ledger snapshot" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let ch_id = fold_id(0x02u8)
+        let ledger = WritersLedger {
+            channel: ch_id,
+            ledger: [writer_entry("writer", 1722500000000i64, 1u64, fold_id(0x0au8), owner.public_key().bytes, .Some(fold_id(0x0cu8)))],
+            retired: [],
+        }
+        let content = ledger.encode()
+        let rumor = edition_rumor_marked(owner.public_key(), VskWriters, writers_locator(cid, ch_id), 1u64, .None, bytes_of(content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(rumor)?
+        let data = st.snapshot()?
+        let resumed = restore_state(data)?
+        let found = false
+        for entry in resumed.writers.clone() {
+            if entry.channel == ch_id {
+                found = entry.ledger.ledger.len() == 1u64
+            }
+        }
+        assert found
+    }
+}
+
+test "guestbook moderation snapshot" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = fold_key(1u8)
+        let access = new_access(owner.public_key())?
+        let st = new_state(access.clone(), concord.wire.Millis { v: 1700000000000i64 })?
+        let target = fold_key(7u8).public_key()
+        let guest = st.guest.clone()
+        guest.apply(gb_rumor(owner, KindTimeout, "", 1700000000i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+            nostr.Tag { items: ["until".clone(), "1700003600".clone()] },
+        ]))?
+        st.guest = guest
+        let guest = st.guest.clone()
+        guest.apply(gb_rumor(owner, KindNickname, "Nick", 1700000010i64, 0i64, [
+            nostr.Tag { items: ["p".clone(), target.hex()] },
+        ]))?
+        st.guest = guest
+        let data = st.snapshot()?
+        let resumed = restore_state(data)?
+        let (_u, active) = resumed.guest.timeout_of(target)
+        assert active
+        assert resumed.guest.nicknames.len() == 1u64
+        assert resumed.guest.nickname_of(target) == "Nick"
+    }
+}
+
+test "sealed channel snapshot" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let channel_key = fold_id(0x31u8)
+        let channel_id = fold_id(0x77u8)
+        let epoch: u64 = 1u64
+        let conv = sealed_conv_key(channel_key, channel_id, epoch)?
+        let content = encode_sealed_channel(blank_sealed_plain("staff"), conv, epoch, false)?
+        let rumor = edition_rumor_marked(owner.public_key(), VskChannel, channel_id, 1u64, .None, bytes_of(content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(rumor)?
+        let sealed_before = ""
+        for ch in st.channels.clone() {
+            if ch.channel_id == channel_id {
+                sealed_before = ch.sealed.clone()
+            }
+        }
+        let data = st.snapshot()?
+        let resumed = restore_state(data)?
+        let sealed_after = ""
+        for ch in resumed.channels.clone() {
+            if ch.channel_id == channel_id {
+                sealed_after = ch.sealed.clone()
+                assert ch.sealed_epoch == epoch
+            }
+        }
+        assert sealed_after == sealed_before
+        assert sealed_after.len() != 0u64
+        resumed.open_sealed_channel(channel_id, channel_key)?
+        let opened_name = "".clone()
+        for ch in resumed.channels.clone() {
+            if ch.channel_id == channel_id {
+                opened_name = ch.name.clone()
+            }
+        }
+        assert opened_name == "staff"
+    }
+}
+
+test "roles v2 sealed standing data" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = v2_test_state()?
+        let cid = access.identity.id
+        let owner_pub = owner.public_key()
+        let every_content = Everyone { permissions: EveryoneDefaultPerms, legacy: [fold_id(0x5cu8)] }.encode()
+        let (every_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_locator(cid), 1u64, .None, every_content, .None)?
+        st.apply_edition(every_ed.rumor.clone())?
+        let target = fold_key(8u8)
+        let target_pub = target.public_key()
+        let target_role = fold_id(0xb2u8)
+        let role_content = v2_role(target_role, "Staff", "N", PermManageChannels, false).encode()
+        let (role_ed, _rh) = v2_test_edition(access.clone(), owner, VskRoleV2, target_role, 1u64, .None, role_content, .None)?
+        st.apply_edition(role_ed.rumor.clone())?
+        let grant_content = Grant { member: target_pub, role_ids: [target_role], control_wrap: [] }.encode()?
+        let grant_eid = grant_locator(cid, target_pub)
+        let (grant_ed, _gh) = v2_test_edition(access.clone(), owner, VskGrant, grant_eid, 1u64, .None, grant_content, .None)?
+        st.apply_edition(grant_ed.rumor.clone())?
+        let vac = Vac { grant_eid: grant_eid, version: 1u64, hash: head_hash(st.clone(), grant_eid) }
+        let ch_id = fold_id(0x77u8)
+        let channel_content = ChannelDefinition.new("from target").encode()?
+        let channel_rumor = edition_rumor_marked(target_pub, VskChannel, ch_id, 1u64, .None, bytes_of(channel_content), .Some(vac), edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(channel_rumor)?
+        let ch_hash = match st.fold.head(ch_id) {
+            .Some((_e, h)) => h,
+            .None => fail Error.SnapshotFormat,
+        }
+        let (rank, bits, present) = st.roster.v2_standing(target_pub)
+        assert present
+        assert rank == "N"
+        assert bits & PermManageChannels != 0u64
+        let heads = st.roster.v2_sealed_heads(target_pub)
+        let found = false
+        for h in heads.clone() {
+            if h == ch_hash { found = true }
+        }
+        assert found
+    }
+}
+
+test "roles v2 snapshot restore" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = v2_test_state()?
+        let cid = access.identity.id
+        let every_content = Everyone { permissions: EveryoneDefaultPerms, legacy: [fold_id(0x5cu8)] }.encode()
+        let (every_ed, _eh) = v2_test_edition(access.clone(), owner, VskRoleV2, everyone_locator(cid), 1u64, .None, every_content, .None)?
+        st.apply_edition(every_ed.rumor.clone())?
+        let role_id = fold_id(0xa1u8)
+        let role_content = v2_role(role_id, "Mods", "M", PermManageRoles, false).encode()
+        let (role_ed, _rh) = v2_test_edition(access.clone(), owner, VskRoleV2, role_id, 1u64, .None, role_content, .None)?
+        st.apply_edition(role_ed.rumor.clone())?
+        let data = st.snapshot()?
+        let resumed = restore_state(data)?
+        assert resumed.roster.roles_v2_active()
+        let roles = resumed.roster.roles()
+        assert roles.len() == 1u64
+        assert roles[0u64].rank_key == "M"
+        match resumed.fold.v2.clone() {
+            .Some(v) => assert v.active,
+            .None => { assert false },
+        }
+    }
+}

@@ -214,6 +214,7 @@ pub fn decode_metadata(text: str) -> Metadata fails { Error } {
 /// bind it after decode. `extra` carries every top-level field
 /// this revision does not interpret (view, topic, position,
 /// category, …) verbatim, so editors round-trip them (CORD-02 §6).
+@derive(Eq)
 pub struct ChannelMetadata {
     pub channel_id: [u8; 32],
     pub name: str,

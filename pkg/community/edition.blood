@@ -60,6 +60,8 @@ pub enum Error {
     ChannelBinding,
     GuestbookSnapshot,
     Delivery,
+    SnapshotFormat,
+    SnapshotVersion,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).
