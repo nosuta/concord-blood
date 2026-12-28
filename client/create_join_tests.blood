@@ -194,3 +194,98 @@ test "join gap-fills a held community and folds the join" {
         }
     }
 }
+
+test "join refuses a moved held base" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner_pub = cj_key(1u8).public_key()
+            let joiner_pub = cj_key(4u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let now = concord.wire.Millis { v: 1000000i64 }
+            // The joiner already holds this community's access.
+            let held = new_session(joiner_pub, access.clone(), [], [], [], now)?
+            persist_session(held)?;
+            match load_access(cid, joiner_pub) {
+                .Some(_a) => {}
+                .None => { assert false },
+            }
+            let moved = cj_bundle(access.clone(), [])
+            moved.root_epoch = moved.root_epoch + 1u64
+            let c = new_client(default_config())?
+            let _added = c.add_account(move cj_key(4u8))?
+            let signer = nostr.KeySigner.new(move cj_key(4u8))
+            let pool = nostr.transport.Pool.new()
+            let refused: bool = try { c.join(mut pool, cj_config(), joiner_pub, moved.clone(), now, signer.clone(), 100u64)?; false } catch {
+                Error.BundleBase => true,
+                _ => false,
+            }
+            pool.close("test")
+            assert refused
+        }
+    }
+}
+
+// Live anchor checks (opt-in via BLOOD_LIVE_RELAY): a bundle
+// with a forged root cannot open the owner's genesis, while
+// link hints alone suffice to reach it.
+test "live join rejects forged root and accepts hints" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let owner = cj_key(1u8)
+            let owner_pub = owner.public_key()
+            let joiner = cj_key(4u8)
+            let joiner_pub = joiner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let at = concord.wire.Millis { v: 1700000000000i64 }
+            let owner_session = new_session(owner_pub, access.clone(), [relay.clone()], [], [], at)?
+            let c = new_client(default_config())?
+            let _added = c.add_account(move joiner)?
+            let pool = nostr.transport.Pool.new()
+            // Publish just the genesis metadata edition: the
+            // anchor check needs only that on the Control Plane.
+            let meta = concord.community.Metadata { name: "Testville".clone(), description: "".clone(), relays: [relay.clone()], icon: .None, banner: .None, message_expiration: 0u64, custom: Map.new() }
+            let genesis_ok: bool = try { owner_session.set_metadata(mut pool, [relay.clone()], cj_config(), meta.clone(), at, owner.clone(), 20000u64, true)?; true } catch {
+                _ => false
+            }
+            let signer = nostr.KeySigner.new(move cj_key(4u8))
+            // Forged root: the genesis cannot open.
+            let forged = cj_bundle(access.clone(), [])
+            forged.community_root = [0xAAu8; 32]
+            forged.relays = [relay.clone()]
+            let forged_refused: bool = try { c.join(mut pool, cj_config(), joiner_pub, forged.clone(), concord.wire.Millis { v: 1700000002000i64 }, signer.clone(), 20000u64)?; false } catch {
+                Error.BundleAnchor => true,
+                _ => false,
+            }
+            let forged_session: bool = match c.session_for(joiner_pub, cid) {
+                .Some(_s) => true,
+                .None => false,
+            }
+            // Hints-only: bundle relays empty, hints carry the relay.
+            let hinted = cj_bundle(access.clone(), [])
+            hinted.relays = []
+            hinted.hints = [relay.clone()]
+            let joined: Option<bool> = try { .Some(c.join(mut pool, cj_config(), joiner_pub, hinted.clone(), concord.wire.Millis { v: 1700000002000i64 }, signer.clone(), 20000u64)?) } catch {
+                _ => .None,
+            }
+            let hinted_session: bool = match c.session_for(joiner_pub, cid) {
+                .Some(s2) => s2.community_id == cid,
+                .None => false,
+            }
+            pool.close("test")
+            assert genesis_ok
+            assert forged_refused
+            assert !forged_session
+            match joined {
+                .Some(ok) => assert ok,
+                .None => { assert false },
+            }
+            assert hinted_session
+        }
+    }
+}

@@ -1,0 +1,255 @@
+// Grouped member list and observed-author tests: section
+// ordering by role position, granted authors without a
+// Guestbook entry, regrouping after a later grant, and
+// observation of control/chat authors (including the
+// departed-no-resurrect rule). Adapted from Go's
+// members_grouped_test.go and observe_test.go vectors.
+namespace concord.client
+
+priv fn gm_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn gm_hex32(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}
+
+priv fn gm_session(owner_pub: nostr.PubKey, access: concord.community.Access) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+}
+
+priv fn gm_role_rumor(owner_pub: nostr.PubKey, role_id: [u8; 32], name: str, position: u32) -> nostr.Event fails { concord.community.Error } {
+    concord.community.role_rumor(owner_pub, concord.community.Role {
+        role_id: role_id,
+        name: name.clone(),
+        position: position,
+        permissions: concord.community.PermViewChannel,
+        scope_server: true,
+        scope_chan: [0u8; 32],
+        color: 0u32,
+        rank_key: "".clone(),
+        display: false,
+        mentionable: false,
+        deleted: false,
+    }, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+}
+
+priv fn gm_grant(owner_pub: nostr.PubKey, cid: [u8; 32], member: nostr.PubKey, role_ids: Vec<[u8; 32]>, version: u64) -> nostr.Event fails { concord.community.Error } {
+    let grant = concord.community.Grant { member: member, role_ids: role_ids.clone(), control_wrap: [] }
+    concord.community.grant_rumor(owner_pub, cid, grant.clone(), version, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+}
+
+priv fn gm_guestbook(sk: nostr.SecretKey, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = concord.community.KindJoinLeave
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: [concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 })] }
+    e.id = e.get_id()
+    e
+}
+
+priv fn gm_group_of(groups: Vec<(nostr.PubKey, str)>, pk: nostr.PubKey) -> str {
+    for (member, group) in groups.clone() {
+        if member == pk {
+            return group.clone()
+        }
+    }
+    "missing".clone()
+}
+
+priv fn gm_chat_rumor(sk: nostr.SecretKey, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = nostr.KindSimpleGroupChatMessage
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: [concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 })] }
+    e.id = e.get_id()
+    e
+}
+
+test "members grouped orders by section" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = gm_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let s = gm_session(owner_pub, access.clone())?
+            let role_a: [u8; 32] = [0xA1u8; 32]
+            let role_b: [u8; 32] = [0xB2u8; 32]
+            let _e1 = s.apply_edition_buffered(gm_role_rumor(owner_pub, role_a, "senior".clone(), 5u32)?, true)?
+            let _e2 = s.apply_edition_buffered(gm_role_rumor(owner_pub, role_b, "junior".clone(), 10u32)?, true)?
+            let m1 = gm_key(8u8).public_key()
+            let m2 = gm_key(9u8).public_key()
+            let m3 = gm_key(10u8).public_key()
+            let m4 = gm_key(11u8).public_key()
+            // Joins: owner and all four members.
+            let _j1 = s.apply_guestbook_rumor(gm_guestbook(owner.clone(), "join".clone(), 1010i64))
+            let _j2 = s.apply_guestbook_rumor(gm_guestbook(gm_key(8u8), "join".clone(), 1011i64))
+            let _j3 = s.apply_guestbook_rumor(gm_guestbook(gm_key(9u8), "join".clone(), 1012i64))
+            let _j4 = s.apply_guestbook_rumor(gm_guestbook(gm_key(10u8), "join".clone(), 1013i64))
+            let _j5 = s.apply_guestbook_rumor(gm_guestbook(gm_key(11u8), "join".clone(), 1014i64))
+            let _g1 = s.apply_edition_buffered(gm_grant(owner_pub, cid, m1, [role_a], 1u64)?, true)?
+            let _g2 = s.apply_edition_buffered(gm_grant(owner_pub, cid, m2, [role_b], 1u64)?, true)?
+            let _g3 = s.apply_edition_buffered(gm_grant(owner_pub, cid, m3, [role_b, role_a], 1u64)?, true)?
+
+            let (members, groups, counts) = s.members_grouped()
+            let role_a_hex = gm_hex32(role_a)
+            let role_b_hex = gm_hex32(role_b)
+            assert members.len() == 5u64
+            assert gm_group_of(groups.clone(), owner_pub) == "owner"
+            assert gm_group_of(groups.clone(), m1) == role_a_hex
+            assert gm_group_of(groups.clone(), m3) == role_a_hex
+            assert gm_group_of(groups.clone(), m2) == role_b_hex
+            assert gm_group_of(groups.clone(), m4) == ""
+            // Sections appear in display order: owner, senior,
+            // junior, roleless.
+            let section_order: Vec<str> = []
+            for member in members.clone() {
+                let g = gm_group_of(groups.clone(), member)
+                if section_order.len() == 0u64 || section_order[section_order.len() - 1u64] != g {
+                    section_order.push(g.clone())
+                }
+            }
+            assert section_order.len() == 4u64
+            assert section_order[0u64] == "owner"
+            assert section_order[1u64] == role_a_hex
+            assert section_order[2u64] == role_b_hex
+            assert section_order[3u64] == ""
+            assert counts.len() == 4u64
+            assert counts[0u64].id == "owner" && counts[0u64].count == 1u64
+            assert counts[1u64].id == role_a_hex && counts[1u64].count == 2u64
+            assert counts[2u64].id == role_b_hex && counts[2u64].count == 1u64
+            assert counts[3u64].id == "" && counts[3u64].count == 1u64
+
+            // A later grant regroups immediately.
+            let _g4 = s.apply_edition_buffered(gm_grant(owner_pub, cid, m4, [role_b], 1u64)?, true)?
+            let (_members2, groups2, _counts2) = s.members_grouped()
+            assert gm_group_of(groups2.clone(), m4) == role_b_hex
+        }
+    }
+}
+
+test "members grouped includes granted authors without join" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_pub = gm_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let s = gm_session(owner_pub, access.clone())?
+            let role_id: [u8; 32] = [0xA1u8; 32]
+            let _e1 = s.apply_edition_buffered(gm_role_rumor(owner_pub, role_id, "senior".clone(), 5u32)?, true)?
+            let member = gm_key(42u8).public_key()
+            // No Join for member: only the Grant exists.
+            let _g = s.apply_edition_buffered(gm_grant(owner_pub, cid, member, [role_id], 1u64)?, true)?
+            let (members, groups, counts) = s.members_grouped()
+            let role_hex = gm_hex32(role_id)
+            assert gm_group_of(groups.clone(), member) == role_hex
+            let found = false
+            for pk in members.clone() {
+                if pk == member {
+                    found = true
+                }
+            }
+            assert found
+            let found_group = false
+            for g in counts.clone() {
+                if g.id == role_hex && g.count == 1u64 {
+                    found_group = true
+                }
+            }
+            assert found_group
+        }
+    }
+}
+
+test "observed control author appears in memberlist" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = gm_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = gm_session(owner_pub, access.clone())?
+            assert s.members().len() == 0u64
+            let pool = nostr.transport.Pool.new()
+            let config = http.WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5000u64,
+                client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+            }
+            // Genesis folds locally with no relays configured
+            // (best-effort publishes), and its author — who
+            // never sent a Guestbook Join — is observed present.
+            let genesis_ok: bool = try { s.publish_genesis(mut pool, [], config.clone(), "Testville".clone(), concord.wire.Millis { v: 1700000000000i64 }, owner.clone(), 100u64)?; true } catch {
+                _ => false
+            }
+            pool.close("test")
+            assert genesis_ok
+            let members = s.members()
+            assert members.len() == 1u64
+            assert members[0u64] == owner_pub
+        }
+    }
+}
+
+test "observed chat author appears and departed stays departed" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner_pub = gm_key(1u8).public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [7u8; 32]
+            let s = gm_session(owner_pub, access.clone())?
+            s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+            let member = gm_key(7u8)
+            let member_pub = member.public_key()
+            let t0 = concord.wire.Millis { v: 1000000i64 }
+            // A chat author with no Join is observed present.
+            let chat1 = gm_chat_rumor(member.clone(), "hi".clone(), 1000i64)
+            let _e1 = s.apply_chat(cid, chat1.clone(), member_pub, t0)
+            let present1 = false
+            for pk in s.members().clone() {
+                if pk == member_pub {
+                    present1 = true
+                }
+            }
+            assert present1
+            // Departure (join then leave folded newer) removes
+            // the member; an older chat rumor must not
+            // resurrect them, a newer one legitimately does.
+            let _j = s.apply_guestbook_rumor(gm_guestbook(member.clone(), "join".clone(), 1100i64))
+            let _l = s.apply_guestbook_rumor(gm_guestbook(member.clone(), "leave".clone(), 1101i64))
+            let present_after_leave = false
+            for pk in s.members().clone() {
+                if pk == member_pub {
+                    present_after_leave = true
+                }
+            }
+            assert !present_after_leave
+            let older = gm_chat_rumor(member.clone(), "old".clone(), 1050i64)
+            let _e2 = s.apply_chat(cid, older.clone(), member_pub, concord.wire.Millis { v: 1050000i64 })
+            let present_after_older = false
+            for pk in s.members().clone() {
+                if pk == member_pub {
+                    present_after_older = true
+                }
+            }
+            assert !present_after_older
+            let newer = gm_chat_rumor(member.clone(), "new".clone(), 1200i64)
+            let _e3 = s.apply_chat(cid, newer.clone(), member_pub, concord.wire.Millis { v: 1200000i64 })
+            let present_after_newer = false
+            for pk in s.members().clone() {
+                if pk == member_pub {
+                    present_after_newer = true
+                }
+            }
+            assert present_after_newer
+        }
+    }
+}
