@@ -68,6 +68,9 @@ pub struct Client {
     pub bus: Bus,
     pub sessions: Vec<Session>,
     pub closed: bool,
+    /// Kind-0 profile cache, most-recently-used first (Go:
+    /// profileCache + profileLRU).
+    pub profile_cache: Vec<ProfileCacheEntry>,
 }
 
 /// Builds a Client, applying Config defaults (Go: New). The blob
@@ -89,6 +92,7 @@ pub fn new_client(config: Config) -> Client fails { Error } {
         bus: new_bus(),
         sessions: [],
         closed: false,
+        profile_cache: [],
     }
 }
 

@@ -1,0 +1,792 @@
+// Kind-0 profile cache, fetch, and name matching. Ported from
+// ../concord-go/client/profiles.go.
+//
+// Blood adaptation: the cache lives on the Client value (a
+// most-recent-first Vec instead of Go's map+LRU list); name
+// indexes are derived by scanning the cache at match time
+// instead of maintained incrementally; stale-snapshot refresh
+// is synchronous inside the fetch call (the caller gets the
+// refreshed profile directly) rather than a background
+// goroutine republishing a ProfilesEvent — the event still
+// fires for refreshed authors. Label normalization lowercases
+// ASCII only.
+namespace concord.client
+
+/// How long a fetched kind-0 profile is trusted before it is
+/// fetched again, in milliseconds (Go: profileTTL, 10 minutes).
+pub const ProfileTTLMs: i64 = 600000i64
+
+/// Bounds how many kind-0 profiles the client keeps in memory
+/// (Go: profileCacheDefaultMax).
+pub const ProfileCacheMax: u64 = 10000u64
+
+/// Caps how many authors one fetch query covers (Go:
+/// profileRefreshChunk).
+pub const ProfileRefreshChunk: u64 = 200u64
+
+/// Store blob key prefix for persisted profile snapshots
+/// (Go: profileBlobPrefix).
+pub const ProfileBlobPrefix: str = "concord/profile/"
+
+/// The local view of one account's kind-0 metadata (NIP-01).
+/// Every field is optional. raw is the exact event content the
+/// profile was parsed from, retained for own accounts so an
+/// edit can merge fields this engine does not model.
+pub struct Profile {
+    pub pubkey: nostr.PubKey,
+    pub name: str,
+    pub display_name: str,
+    pub about: str,
+    pub picture: str,
+    pub nip05: str,
+    pub bot: bool,
+    pub updated_at: nostr.Timestamp,
+    pub raw: str,
+}
+
+/// The best human-readable handle: display name, then name
+/// (Go: Profile.Label).
+pub fn Profile.label(p: Profile) -> str {
+    if p.display_name.len() != 0u64 {
+        p.display_name.clone()
+    } else {
+        p.name.clone()
+    }
+}
+
+/// One cached profile with the time it was stored; a zero
+/// pubkey profile records a completed lookup that found
+/// nothing (Go: profileCacheEntry).
+pub struct ProfileCacheEntry {
+    pub key: nostr.PubKey,
+    pub profile: Profile,
+    pub at: concord.wire.Millis,
+}
+
+/// The zero profile (a completed lookup that found nothing).
+pub fn zero_profile() -> Profile {
+    Profile {
+        pubkey: nostr.ZeroPK,
+        name: "".clone(),
+        display_name: "".clone(),
+        about: "".clone(),
+        picture: "".clone(),
+        nip05: "".clone(),
+        bot: false,
+        updated_at: nostr.Timestamp { secs: 0i64 },
+        raw: "".clone(),
+    }
+}
+
+/// Store key a profile snapshot is persisted under (Go:
+/// profileBlobKey).
+pub fn profile_blob_key(pk: nostr.PubKey) -> str {
+    "${ProfileBlobPrefix}${pk.hex()}".clone()
+}
+
+priv fn profile_record_json(entry: ProfileCacheEntry) -> str {
+    let p = entry.profile.clone()
+    let found = p.pubkey != nostr.ZeroPK
+    let json = "{".clone()
+    let first = true
+    if found {
+        if p.name.len() != 0u64 {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"name\":\"${json_escape(p.name.clone())}\"".clone())
+            first = false
+        }
+        if p.display_name.len() != 0u64 {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"display_name\":\"${json_escape(p.display_name.clone())}\"".clone())
+            first = false
+        }
+        if p.about.len() != 0u64 {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"about\":\"${json_escape(p.about.clone())}\"".clone())
+            first = false
+        }
+        if p.picture.len() != 0u64 {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"picture\":\"${json_escape(p.picture.clone())}\"".clone())
+            first = false
+        }
+        if p.nip05.len() != 0u64 {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"nip05\":\"${json_escape(p.nip05.clone())}\"".clone())
+            first = false
+        }
+        if p.bot {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"bot\":true".clone())
+            first = false
+        }
+        if p.updated_at.secs != 0i64 {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"updated_at\":${p.updated_at.secs}".clone())
+            first = false
+        }
+        if p.raw.len() != 0u64 {
+            if !first {
+                json.push(",".clone())
+            }
+            json.push("\"raw\":\"${json_escape(p.raw.clone())}\"".clone())
+            first = false
+        }
+    }
+    if !first {
+        json.push(",".clone())
+    }
+    json.push("\"fetched_at\":${entry.at.v / 1000i64}".clone())
+    if found {
+        json.push(",\"found\":true".clone())
+    }
+    json.push("}".clone())
+    json
+}
+
+priv fn profile_json_balanced(text: str) -> bool {
+    let b: [u8] = text
+    let depth = 0i64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+        } else if c == 34u8 {
+            in_str = true
+        } else if c == 123u8 || c == 91u8 {
+            depth += 1i64
+        } else if c == 125u8 || c == 93u8 {
+            depth -= 1i64
+            if depth < 0i64 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    depth == 0i64 && !in_str
+}
+
+priv fn decode_profile_record(pk: nostr.PubKey, raw: Vec<u8>) -> Option<ProfileCacheEntry> needs { nostr.Shim } {
+    let text: str = try { std.text.from_utf8(raw.clone())? } catch {
+        _ => return .None,
+    }
+    if !profile_json_balanced(text.clone()) {
+        return .None
+    }
+    let fields = parse_flat_object(text.clone())
+    let fetched_secs = jnum(fields.clone(), "fetched_at".clone())
+    let entry = ProfileCacheEntry {
+        key: pk,
+        profile: zero_profile(),
+        at: concord.wire.Millis { v: fetched_secs * 1000i64 },
+    }
+    if jbool(fields.clone(), "found".clone()) {
+        entry.profile = Profile {
+            pubkey: pk,
+            name: jstr(fields.clone(), "name".clone()),
+            display_name: jstr(fields.clone(), "display_name".clone()),
+            about: jstr(fields.clone(), "about".clone()),
+            picture: jstr(fields.clone(), "picture".clone()),
+            nip05: jstr(fields.clone(), "nip05".clone()),
+            bot: jbool(fields.clone(), "bot".clone()),
+            updated_at: nostr.Timestamp { secs: jnum(fields.clone(), "updated_at".clone()) },
+            raw: jstr(fields.clone(), "raw".clone()),
+        }
+    }
+    .Some(entry)
+}
+
+priv fn profile_cache_index(c: Client, pk: nostr.PubKey) -> Option<u64> {
+    let i = 0u64
+    while i < c.profile_cache.len() {
+        if c.profile_cache[i].key == pk {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Caches a profile at the front of the LRU order (Go:
+/// storeProfileLocked). Raw content is retained only for the
+/// client's own accounts.
+priv fn store_profile(mut c: Client, pk: nostr.PubKey, profile_in: Profile, at: concord.wire.Millis) -> () {
+    let profile = profile_in.clone()
+    if profile.raw.len() != 0u64 && !c.has_account(pk) {
+        profile.raw = "".clone()
+    }
+    let kept: Vec<ProfileCacheEntry> = []
+    for e in c.profile_cache.clone() {
+        if e.key != pk {
+            kept.push(e.clone())
+        }
+    }
+    let front: Vec<ProfileCacheEntry> = [ProfileCacheEntry { key: pk, profile: profile.clone(), at: at }]
+    for e in kept.clone() {
+        front.push(e.clone())
+    }
+    c.profile_cache = front
+    profile_evict(mut c)
+}
+
+/// Trims the cache to ProfileCacheMax, oldest (tail) first
+/// (Go: evictProfilesLocked).
+priv fn profile_evict(mut c: Client) -> () {
+    while c.profile_cache.len() > ProfileCacheMax {
+        c.profile_cache = c.profile_cache.slice(0u64, c.profile_cache.len() - 1u64)
+    }
+}
+
+/// Moves a cache entry to the front (most-recently-used).
+priv fn profile_cache_touch(mut c: Client, pk: nostr.PubKey) -> () {
+    match profile_cache_index(c.clone(), pk) {
+        .Some(idx) => {
+            if idx == 0u64 {
+                return ()
+            }
+            let entry = c.profile_cache[idx].clone()
+            let kept: Vec<ProfileCacheEntry> = []
+            for e in c.profile_cache.clone() {
+                if e.key != pk {
+                    kept.push(e.clone())
+                }
+            }
+            let front: Vec<ProfileCacheEntry> = [entry.clone()]
+            for e in kept.clone() {
+                front.push(e.clone())
+            }
+            c.profile_cache = front
+        }
+        .None => {}
+    }
+}
+
+/// Lowercases (ASCII) and trims a label so index and query
+/// compare the same way (Go: normalizeProfileLabel).
+priv fn profile_normalize_label(label: str) -> str {
+    let trimmed = disc_trim(label.clone())
+    let b: [u8] = trimmed
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push(c + 32u8)
+        } else {
+            out.push(c)
+        }
+        i += 1u64
+    }
+    let text: str = try { std.text.from_utf8(out)? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+/// The first 7 bech32 data characters of a pubkey's npub, the
+/// placeholder name shown when there is no profile (Go:
+/// shortNpub).
+pub fn short_npub(pk: nostr.PubKey) -> str {
+    let npub = nostr.nip19.encode_npub(pk)
+    let prefix = "npub1".clone()
+    if !npub.starts_with(prefix.clone()) {
+        return npub
+    }
+    let body = disc_after(npub.clone(), prefix.len())
+    if body.len() > 7u64 {
+        disc_slice(body.clone(), 0u64, 7u64)
+    } else {
+        body
+    }
+}
+
+priv fn disc_after(s: str, skip: u64) -> str {
+    let b: [u8] = s
+    if skip >= b.len() {
+        return "".clone()
+    }
+    let out: Vec<u8> = []
+    let i = skip
+    while i < b.len() {
+        out.push(b[i])
+        i += 1u64
+    }
+    let text: str = try { std.text.from_utf8(out)? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+priv fn disc_slice(s: str, from: u64, to: u64) -> str {
+    let b: [u8] = s
+    let end = if to > b.len() {
+        b.len()
+    } else {
+        to
+    }
+    if from >= end {
+        return "".clone()
+    }
+    let out: Vec<u8> = []
+    let i = from
+    while i < end {
+        out.push(b[i])
+        i += 1u64
+    }
+    let text: str = try { std.text.from_utf8(out)? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+/// One hit from the kind-0 name index (Go: ProfileMatch).
+pub struct ProfileMatch {
+    pub pubkey: nostr.PubKey,
+    /// 0 label prefix, 1 label substring, 2 shortened-npub prefix.
+    pub rank: u64,
+}
+
+/// Every cached author whose kind-0 label matches the query
+/// (case-insensitive prefix or substring) or whose shortened
+/// npub starts with it, ranked (Go: MatchProfileNames). Never
+/// fetches; warm the cache with fetch_profiles first. Results
+/// sort by rank then pubkey (Go returns map order).
+pub fn Client.match_profile_names(c: Client, query: str) -> Vec<ProfileMatch> {
+    let out: Vec<ProfileMatch> = []
+    let q = profile_normalize_label(query.clone())
+    if q.len() == 0u64 {
+        return out
+    }
+    for entry in c.profile_cache.clone() {
+        let pk = entry.key
+        let label = profile_normalize_label(entry.profile.label())
+        let rank: Option<u64> = .None
+        if label.len() != 0u64 {
+            if label.starts_with(q.clone()) {
+                rank = .Some(0u64)
+            } else if label.contains(q.clone()) {
+                rank = .Some(1u64)
+            }
+        }
+        match rank {
+            .Some(r) => out.push(ProfileMatch { pubkey: pk, rank: r }),
+            .None => {
+                if q.len() <= 7u64 && short_npub(pk).starts_with(q.clone()) {
+                    out.push(ProfileMatch { pubkey: pk, rank: 2u64 })
+                }
+            }
+        }
+    }
+    // Stable insertion sort by (rank, pubkey hex).
+    let i = 1u64
+    while i < out.len() {
+        let key_row = out[i].clone()
+        let j = i
+        while j > 0u64 && profile_match_before(key_row.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key_row
+        i += 1u64
+    }
+    out
+}
+
+priv fn profile_match_before(a: ProfileMatch, b: ProfileMatch) -> bool {
+    if a.rank != b.rank {
+        return a.rank < b.rank
+    }
+    a.pubkey.hex() < b.pubkey.hex()
+}
+
+/// Parses a kind-0 event into a Profile (Go: ProfileFromEvent).
+/// None for a non-profile event or malformed JSON.
+pub fn profile_from_event(ev: nostr.Event) -> Option<Profile> {
+    if ev.kind != nostr.KindProfileMetadata {
+        return .None
+    }
+    let text = ev.content.clone()
+    let trimmed = disc_trim(text.clone())
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let tb: [u8] = trimmed
+    if tb[0u64] != 123u8 {
+        return .None
+    }
+    let fields = parse_flat_object(text.clone())
+    .Some(Profile {
+        pubkey: ev.pubkey,
+        name: disc_trim(jstr(fields.clone(), "name".clone())),
+        display_name: disc_trim(jstr(fields.clone(), "display_name".clone())),
+        about: disc_trim(jstr(fields.clone(), "about".clone())),
+        picture: disc_trim(jstr(fields.clone(), "picture".clone())),
+        nip05: disc_trim(jstr(fields.clone(), "nip05".clone())),
+        bot: jbool(fields.clone(), "bot".clone()),
+        updated_at: ev.created_at,
+        raw: text.clone(),
+    })
+}
+
+priv fn profile_query(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, timeout_ms: u64) -> Vec<(nostr.PubKey, Profile)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let out: Vec<(nostr.PubKey, Profile)> = []
+    if relays.len() == 0u64 || pubkeys.len() == 0u64 {
+        return out
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([nostr.KindProfileMetadata])
+    filter.authors = .Some(pubkeys.clone())
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    for ev in events.clone() {
+        let wanted = false
+        for pk in pubkeys.clone() {
+            if pk == ev.pubkey {
+                wanted = true
+            }
+        }
+        if !wanted || !ev.verify_id_and_signature() {
+            continue
+        }
+        let profile = match profile_from_event(ev.clone()) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let idx: Option<u64> = .None
+        let i = 0u64
+        while i < out.len() {
+            if out[i].0 == ev.pubkey {
+                idx = .Some(i)
+            }
+            i += 1u64
+        }
+        match idx {
+            .Some(k) => {
+                if out[k].1.updated_at.secs < ev.created_at.secs {
+                    out[k] = (ev.pubkey, profile.clone())
+                }
+            }
+            .None => out.push((ev.pubkey, profile.clone())),
+        }
+    }
+    out
+}
+
+priv fn profile_merge_into(dst: Vec<(nostr.PubKey, Profile)>, src: Vec<(nostr.PubKey, Profile)>) -> Vec<(nostr.PubKey, Profile)> {
+    let out = dst.clone()
+    for (pk, profile) in src.clone() {
+        let idx: Option<u64> = .None
+        let i = 0u64
+        while i < out.len() {
+            if out[i].0 == pk {
+                idx = .Some(i)
+            }
+            i += 1u64
+        }
+        match idx {
+            .Some(k) => {
+                if out[k].1.updated_at.secs < profile.updated_at.secs {
+                    out[k] = (pk, profile.clone())
+                }
+            }
+            .None => out.push((pk, profile.clone())),
+        }
+    }
+    out
+}
+
+priv fn profile_fetch_wire(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, timeout_ms: u64) -> Vec<(nostr.PubKey, Profile)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let fetched = profile_query(mut pool, relays.clone(), config.clone(), pubkeys.clone(), timeout_ms)
+    // The account's own profile also lives on its write relays;
+    // a miss here could clear fields the user never saw, so own
+    // metadata always gets the outbox hop.
+    let own: Vec<nostr.PubKey> = []
+    for pk in pubkeys.clone() {
+        let present = false
+        for (found_pk, _p) in fetched.clone() {
+            if found_pk == pk {
+                present = true
+            }
+        }
+        if !present && c.has_account(pk) {
+            own.push(pk.clone())
+        }
+    }
+    for pk in own.clone() {
+        let write = c.dm_own_relays(mut pool, pk, config.clone(), timeout_ms)
+        if write.len() != 0u64 {
+            let more = profile_query(mut pool, write.clone(), config.clone(), [pk], timeout_ms)
+            fetched = profile_merge_into(fetched.clone(), more.clone())
+        }
+    }
+    fetched
+}
+
+priv fn profile_load_persisted(c: Client, pubkeys: Vec<nostr.PubKey>) -> Vec<ProfileCacheEntry> needs { nostr.Shim, concord.store.Store } {
+    let out: Vec<ProfileCacheEntry> = []
+    if pubkeys.len() == 0u64 {
+        return out
+    }
+    let keys: Vec<str> = []
+    for pk in pubkeys.clone() {
+        keys.push(profile_blob_key(pk.clone()))
+    }
+    let blobs: Option<Map<str, Vec<u8>>> = try { .Some(concord.store.Store.blobs(keys.clone())?) } catch {
+        _ => .None,
+    }
+    match blobs {
+        .Some(map) => {
+            for pk in pubkeys.clone() {
+                match map.get_view(profile_blob_key(pk.clone())) {
+                    .Some(raw_view) => {
+                        let raw: Vec<u8> = raw_view.to_owned()
+                        match decode_profile_record(pk.clone(), raw.clone()) {
+                            .Some(entry) => out.push(entry.clone()),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn profile_persist_entries(entries: Vec<ProfileCacheEntry>) -> () needs { concord.store.Store } {
+    for entry in entries.clone() {
+        let stored: bool = try { concord.store.Store.put_blob(profile_blob_key(entry.key), str_to_bytes(profile_record_json(entry.clone()))) ?; true } catch {
+            _ => false,
+        }
+        if !stored {
+            return ()
+        }
+    }
+}
+
+priv fn profile_result_add(mut keys: Vec<nostr.PubKey>, mut profiles: Vec<Profile>, pk: nostr.PubKey, profile: Profile) -> (Vec<nostr.PubKey>, Vec<Profile>) {
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i] == pk {
+            profiles[i] = profile.clone()
+            return (keys.clone(), profiles.clone())
+        }
+        i += 1u64
+    }
+    keys.push(pk)
+    profiles.push(profile.clone())
+    (keys.clone(), profiles.clone())
+}
+
+/// Resolves pubkeys to kind-0 profiles (Go: Client.profiles).
+/// Fresh cache hits serve directly; persisted snapshots serve
+/// even stale (then refresh synchronously, keeping the shown
+/// snapshot on a transient empty response); authors with no
+/// snapshot fetch from relays. Missing authors are cached as
+/// misses for the TTL window.
+pub fn Client.fetch_profiles(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, now: concord.wire.Millis, timeout_ms: u64) -> Vec<Profile> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let unique: Vec<nostr.PubKey> = []
+    for pk in pubkeys.clone() {
+        if pk == nostr.ZeroPK {
+            continue
+        }
+        let dup = false
+        for prior in unique.clone() {
+            if prior == pk {
+                dup = true
+            }
+        }
+        if !dup {
+            unique.push(pk.clone())
+        }
+    }
+    if unique.len() == 0u64 {
+        return []
+    }
+    let result_keys: Vec<nostr.PubKey> = []
+    let result_profiles: Vec<Profile> = []
+    let missing: Vec<nostr.PubKey> = []
+    for pk in unique.clone() {
+        let served = false
+        match profile_cache_index(c.clone(), pk.clone()) {
+            .Some(idx) => {
+                let entry = c.profile_cache[idx].clone()
+                if now.v - entry.at.v < ProfileTTLMs {
+                    profile_cache_touch(mut c, pk.clone())
+                    if entry.profile.pubkey != nostr.ZeroPK {
+                        let (rk2, rp2) = profile_result_add(mut result_keys, mut result_profiles, pk.clone(), entry.profile.clone())
+                        result_keys = rk2
+                        result_profiles = rp2
+                    }
+                    served = true
+                }
+            }
+            .None => {}
+        }
+        if !served {
+            missing.push(pk.clone())
+        }
+    }
+    if missing.len() != 0u64 {
+        let persisted = profile_load_persisted(c.clone(), missing.clone())
+        let cold: Vec<nostr.PubKey> = []
+        let stale: Vec<nostr.PubKey> = []
+        let known_keys: Vec<nostr.PubKey> = []
+        let known_profiles: Vec<Profile> = []
+        for pk in missing.clone() {
+            let found_entry: Option<ProfileCacheEntry> = .None
+            for e in persisted.clone() {
+                if e.key == pk {
+                    found_entry = .Some(e.clone())
+                }
+            }
+            match found_entry {
+                .Some(entry) => {
+                    store_profile(mut c, pk.clone(), entry.profile.clone(), entry.at)
+                    let (rk2, rp2) = profile_result_add(mut known_keys, mut known_profiles, pk.clone(), entry.profile.clone())
+                    known_keys = rk2
+                    known_profiles = rp2
+                    if entry.profile.pubkey != nostr.ZeroPK {
+                        let (rk2, rp2) = profile_result_add(mut result_keys, mut result_profiles, pk.clone(), entry.profile.clone())
+                        result_keys = rk2
+                        result_profiles = rp2
+                    }
+                    if now.v - entry.at.v >= ProfileTTLMs {
+                        stale.push(pk.clone())
+                    }
+                }
+                .None => cold.push(pk.clone()),
+            }
+        }
+        profile_evict(mut c)
+        if cold.len() != 0u64 {
+            let fetched = profile_fetch_wire(mut c, mut pool, relays.clone(), config.clone(), cold.clone(), timeout_ms)
+            let to_persist: Vec<ProfileCacheEntry> = []
+            for pk in cold.clone() {
+                let found_profile: Option<Profile> = .None
+                for (fpk, fp) in fetched.clone() {
+                    if fpk == pk {
+                        found_profile = .Some(fp.clone())
+                    }
+                }
+                let profile = match found_profile.clone() {
+                    .Some(p) => p,
+                    .None => zero_profile(),
+                }
+                store_profile(mut c, pk.clone(), profile.clone(), now)
+                to_persist.push(ProfileCacheEntry { key: pk.clone(), profile: profile.clone(), at: now })
+                if profile.pubkey != nostr.ZeroPK {
+                    let (rk2, rp2) = profile_result_add(mut result_keys, mut result_profiles, pk.clone(), profile.clone())
+                    result_keys = rk2
+                    result_profiles = rp2
+                }
+            }
+            profile_evict(mut c)
+            profile_persist_entries(to_persist.clone())
+        }
+        if stale.len() != 0u64 && relays.len() != 0u64 {
+            let refreshed_pubkeys: Vec<nostr.PubKey> = []
+            let i = 0u64
+            while i < stale.len() {
+                let end = if i + ProfileRefreshChunk > stale.len() {
+                    stale.len()
+                } else {
+                    i + ProfileRefreshChunk
+                }
+                let chunk: Vec<nostr.PubKey> = []
+                let j = i
+                while j < end {
+                    chunk.push(stale[j].clone())
+                    j += 1u64
+                }
+                let fetched = profile_fetch_wire(mut c, mut pool, relays.clone(), config.clone(), chunk.clone(), timeout_ms)
+                let to_persist: Vec<ProfileCacheEntry> = []
+                for pk in chunk.clone() {
+                    let found_profile: Option<Profile> = .None
+                    for (fpk, fp) in fetched.clone() {
+                        if fpk == pk {
+                            found_profile = .Some(fp.clone())
+                        }
+                    }
+                    match found_profile.clone() {
+                        .Some(profile) => {
+                            store_profile(mut c, pk.clone(), profile.clone(), now)
+                            to_persist.push(ProfileCacheEntry { key: pk.clone(), profile: profile.clone(), at: now })
+                            refreshed_pubkeys.push(pk.clone())
+                            let (rk2, rp2) = profile_result_add(mut result_keys, mut result_profiles, pk.clone(), profile.clone())
+                            result_keys = rk2
+                            result_profiles = rp2
+                        }
+                        .None => {
+                            // Keep the snapshot the caller displayed.
+                            let known_profile: Option<Profile> = .None
+                            let ki = 0u64
+                            while ki < known_keys.len() {
+                                if known_keys[ki] == pk {
+                                    known_profile = .Some(known_profiles[ki].clone())
+                                }
+                                ki += 1u64
+                            }
+                            match known_profile.clone() {
+                                .Some(kp) => {
+                                    store_profile(mut c, pk.clone(), kp.clone(), now)
+                                    to_persist.push(ProfileCacheEntry { key: pk.clone(), profile: kp.clone(), at: now })
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                profile_evict(mut c)
+                profile_persist_entries(to_persist.clone())
+                i = end
+            }
+            if refreshed_pubkeys.len() != 0u64 {
+                let _dropped = c.publish_event(.Profiles(ProfilesEvent { pubkeys: refreshed_pubkeys.clone() }))
+            }
+        }
+    }
+    let out: Vec<Profile> = []
+    for pk in unique.clone() {
+        let i = 0u64
+        while i < result_keys.len() {
+            if result_keys[i] == pk {
+                out.push(result_profiles[i].clone())
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// The kind-0 metadata for pubkeys from the community's relays
+/// plus the configured defaults (Go: Session.FetchProfiles).
+pub fn Session.fetch_profiles(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, now: concord.wire.Millis, timeout_ms: u64) -> Vec<Profile> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let relays = merge_relays([s.relays.clone(), c.config.relays.clone()])
+    c.fetch_profiles(mut pool, relays.clone(), config.clone(), pubkeys.clone(), now, timeout_ms)
+}

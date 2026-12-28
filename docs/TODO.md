@@ -337,6 +337,11 @@ are this repo's gate (see AGENTS.md).
       revoked outcomes, Discover publish/unlist/list with resolve,
       RefreshInvite, PruneExpiredInvites, revoke channel rotation
       with sibling-link re-seal, invite join counts in CLI list).
+      Kind-0 profiles landed too (`client/profiles.blood` +
+      `client/profilepublish.blood`: TTL/LRU cache with persisted
+      snapshots, name/short-npub matching, publish with
+      unknown-field merge and same-second created_at bump;
+      stale refresh is synchronous rather than background).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so

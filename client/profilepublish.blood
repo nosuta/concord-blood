@@ -1,0 +1,256 @@
+// Kind-0 profile publishing. Ported from
+// ../concord-go/client/profilepublish.go (PublishProfile).
+//
+// Blood adaptation: relays and the author key are explicit
+// parameters (Go reads them off the client config/keyring);
+// field merging works over raw JSON texts (parse_flat_object)
+// with canonical sorted-key marshaling, matching Go's
+// map marshal; the merge read is one bounded fetch (the
+// discovery-relay second hop included).
+namespace concord.client
+
+/// The editable part of one account's kind-0 metadata
+/// (Go: ProfileDraft). An empty value removes that key from
+/// the published content rather than writing an empty string.
+pub struct ProfileDraft {
+    pub name: str,
+    pub display_name: str,
+    pub about: str,
+    pub picture: str,
+    pub nip05: str,
+    /// Publishes the NIP-24 "bot" flag; false omits the key.
+    pub bot: bool,
+}
+
+priv fn profile_fields_of(content: str) -> Vec<(str, JsonVal)> {
+    let trimmed = disc_trim(content.clone())
+    if trimmed.len() == 0u64 {
+        return []
+    }
+    let tb: [u8] = trimmed
+    if tb[0u64] != 123u8 {
+        return []
+    }
+    parse_flat_object(content.clone())
+}
+
+priv fn profile_field_delete(fields: Vec<(str, JsonVal)>, key: str) -> Vec<(str, JsonVal)> {
+    let out: Vec<(str, JsonVal)> = []
+    for (k, v) in fields.clone() {
+        if k != key {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
+}
+
+priv fn profile_field_set_str(fields: Vec<(str, JsonVal)>, key: str, value: str) -> Vec<(str, JsonVal)> {
+    let out = profile_field_delete(fields.clone(), key.clone())
+    out.push((key.clone(), .S(value.clone())))
+    out
+}
+
+priv fn profile_marshal_fields(fields: Vec<(str, JsonVal)>) -> str {
+    let keys: Vec<str> = []
+    for (k, _v) in fields.clone() {
+        keys.push(k.clone())
+    }
+    // Insertion sort (fields are few).
+    let i = 1u64
+    while i < keys.len() {
+        let key_k = keys[i].clone()
+        let j = i
+        while j > 0u64 && keys[j - 1u64] > key_k {
+            keys[j] = keys[j - 1u64].clone()
+            j -= 1u64
+        }
+        keys[j] = key_k
+        i += 1u64
+    }
+    let out = "{".clone()
+    let first = true
+    for k in keys.clone() {
+        let found: Option<JsonVal> = .None
+        for (fk, fv) in fields.clone() {
+            if fk == k {
+                found = .Some(fv.clone())
+            }
+        }
+        match found {
+            .Some(v) => {
+                if !first {
+                    out.push(",".clone())
+                }
+                match v.clone() {
+                    .S(sv) => out.push("\"${json_escape(k.clone())}\":\"${json_escape(sv.clone())}\"".clone()),
+                    .N(n) => out.push("\"${json_escape(k.clone())}\":${n}".clone()),
+                    .B(bv) => out.push("\"${json_escape(k.clone())}\":${if bv { "true".clone() } else { "false".clone() }}".clone()),
+                }
+                first = false
+            }
+            .None => {}
+        }
+    }
+    out.push("}".clone())
+    out
+}
+
+priv fn profile_account_relays(mut c: Client, mut pool: nostr.transport.Pool, configured: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    let own = c.dm_own_relays(mut pool, account, config.clone(), timeout_ms)
+    merge_relays([configured.clone(), own, session_relays_of(c.clone(), account)])
+}
+
+priv fn profile_edit_content(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, draft: ProfileDraft, timeout_ms: u64) -> (str, nostr.Timestamp) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let fields: Vec<(str, JsonVal)> = []
+    let previous = nostr.Timestamp { secs: 0i64 }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([nostr.KindProfileMetadata])
+    filter.authors = .Some([account])
+    let newest0 = fetch_newest_disc(mut pool, relays.clone(), filter.clone(), timeout_ms, config.clone())
+    let first_miss = match newest0.clone() {
+        .Some(ev) => ev.pubkey != account,
+        .None => true,
+    }
+    let newest: Option<nostr.Event> = if first_miss && c.config.discovery_relays.len() != 0u64 {
+        let merged_relays = merge_relays([relays.clone(), c.config.discovery_relays.clone()])
+        fetch_newest_disc(mut pool, merged_relays.clone(), filter.clone(), timeout_ms, config.clone())
+    } else {
+        newest0.clone()
+    }
+    let found = match newest.clone() {
+        .Some(ev) => ev.pubkey == account,
+        .None => false,
+    }
+    if found {
+        match newest {
+            .Some(ev) => {
+                previous = ev.created_at
+                fields = profile_fields_of(ev.content.clone())
+            }
+            .None => {}
+        }
+    } else {
+        // Fall back to the last content this client resolved
+        // (in-memory cache, then the persisted snapshot), so an
+        // offline edit cannot erase unmodeled fields.
+        let raw_opt: Option<(str, nostr.Timestamp)> = .None
+        match profile_cache_index(c.clone(), account) {
+            .Some(idx) => {
+                let entry = c.profile_cache[idx].clone()
+                if entry.profile.raw.len() != 0u64 {
+                    raw_opt = .Some((entry.profile.raw.clone(), entry.profile.updated_at))
+                }
+            }
+            .None => {}
+        }
+        match raw_opt.clone() {
+            .Some(_) => {}
+            .None => {
+                match profile_load_persisted(c.clone(), [account]) {
+                    persisted => {
+                        for entry in persisted.clone() {
+                            if entry.key == account && entry.profile.raw.len() != 0u64 {
+                                raw_opt = .Some((entry.profile.raw.clone(), entry.profile.updated_at))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match raw_opt {
+            .Some((raw, at_ts)) => {
+                previous = at_ts
+                fields = profile_fields_of(raw.clone())
+            }
+            .None => {}
+        }
+    }
+    if disc_trim(draft.name.clone()).len() == 0u64 {
+        fields = profile_field_delete(fields.clone(), "name".clone())
+    } else {
+        fields = profile_field_set_str(fields.clone(), "name".clone(), disc_trim(draft.name.clone()))
+    }
+    if disc_trim(draft.display_name.clone()).len() == 0u64 {
+        fields = profile_field_delete(fields.clone(), "display_name".clone())
+    } else {
+        fields = profile_field_set_str(fields.clone(), "display_name".clone(), disc_trim(draft.display_name.clone()))
+    }
+    if disc_trim(draft.about.clone()).len() == 0u64 {
+        fields = profile_field_delete(fields.clone(), "about".clone())
+    } else {
+        fields = profile_field_set_str(fields.clone(), "about".clone(), disc_trim(draft.about.clone()))
+    }
+    if disc_trim(draft.picture.clone()).len() == 0u64 {
+        fields = profile_field_delete(fields.clone(), "picture".clone())
+    } else {
+        fields = profile_field_set_str(fields.clone(), "picture".clone(), disc_trim(draft.picture.clone()))
+    }
+    if disc_trim(draft.nip05.clone()).len() == 0u64 {
+        fields = profile_field_delete(fields.clone(), "nip05".clone())
+    } else {
+        fields = profile_field_set_str(fields.clone(), "nip05".clone(), disc_trim(draft.nip05.clone()))
+    }
+    if draft.bot {
+        fields = profile_field_delete(fields.clone(), "bot".clone())
+        fields.push(("bot".clone(), .B(true)))
+    } else {
+        fields = profile_field_delete(fields.clone(), "bot".clone())
+    }
+    (profile_marshal_fields(fields.clone()), previous)
+}
+
+/// Publishes an edited kind-0 profile for account and updates
+/// the local profile cache (Go: PublishProfile). Unknown
+/// kind-0 keys already published are preserved by merging
+/// over the newest stored event (best-effort read first; the
+/// cached/persisted content is the fallback). The event goes
+/// to every effective relay and succeeds when at least one
+/// accepts, matching publish_to_relays.
+pub fn Client.publish_profile(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, draft: ProfileDraft, at: concord.wire.Millis, timeout_ms: u64) -> Profile needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, std.os.Errno, std.Malformed } {
+    if author_key.public_key() != account {
+        fail .WrongAuthor
+    }
+    if !c.has_account(account) {
+        fail .NoAccount
+    }
+    let effective_relays = profile_account_relays(mut c, mut pool, relays.clone(), account, config.clone(), timeout_ms)
+    if effective_relays.len() == 0u64 {
+        fail .PublishFailed
+    }
+    let at_secs: i64 = if at.v == 0i64 {
+        nostr.Timestamp.now().secs
+    } else {
+        at.v / 1000i64
+    }
+    let (content, previous) = profile_edit_content(mut c, mut pool, effective_relays.clone(), config.clone(), account, draft.clone(), timeout_ms)
+    let created_secs = if previous.secs >= at_secs {
+        previous.secs + 1i64
+    } else {
+        at_secs
+    }
+    let ev = nostr.Event.new()
+    ev.kind = nostr.KindProfileMetadata
+    ev.pubkey = account
+    ev.created_at = nostr.Timestamp { secs: created_secs }
+    ev.content = content.clone()
+    ev.sign(author_key.clone())?
+    if !publish_to_relays(mut pool, effective_relays.clone(), ev.clone(), timeout_ms, config.clone()) {
+        fail .PublishFailed
+    }
+    let profile = Profile {
+        pubkey: account,
+        name: disc_trim(draft.name.clone()),
+        display_name: disc_trim(draft.display_name.clone()),
+        about: disc_trim(draft.about.clone()),
+        picture: disc_trim(draft.picture.clone()),
+        nip05: disc_trim(draft.nip05.clone()),
+        bot: draft.bot,
+        updated_at: nostr.Timestamp { secs: created_secs },
+        raw: content.clone(),
+    }
+    let now = concord.wire.Millis { v: nostr.Timestamp.now().secs * 1000i64 }
+    store_profile(mut c, account, profile.clone(), now)
+    profile_persist_entries([ProfileCacheEntry { key: account, profile: profile.clone(), at: now }])
+    let _dropped = c.publish_event(.Profiles(ProfilesEvent { pubkeys: [account] }))
+    profile
+}

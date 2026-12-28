@@ -1,0 +1,312 @@
+// Profile tests: kind-0 parsing, record round-trips, name
+// matching, persisted-snapshot serving, and publish gates.
+// Adapted from Go's profiles_test.go / profilepublish_test.go
+// vectors (live fetch legs are covered by the CLI smoke checks).
+namespace concord.client
+
+priv fn pf_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn pf_profile(pk: nostr.PubKey, name: str) -> Profile {
+    Profile {
+        pubkey: pk,
+        name: name.clone(),
+        display_name: "".clone(),
+        about: "".clone(),
+        picture: "".clone(),
+        nip05: "".clone(),
+        bot: false,
+        updated_at: nostr.Timestamp { secs: 1i64 },
+        raw: "".clone(),
+    }
+}
+
+priv fn pf_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn pf_event(sk: nostr.SecretKey, content: str, secs: i64) -> nostr.Event needs { nostr.Shim } {
+    let e = nostr.Event.new()
+    e.kind = nostr.KindProfileMetadata
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: secs }
+    e.content = content.clone()
+    e.id = e.get_id()
+    e
+}
+
+test "profile from event trims and rejects malformed" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let alice = pf_key(3u8)
+        let ev = pf_event(alice, "{\"name\":\" Alice \",\"display_name\":\"Al\",\"about\":\" hi \",\"picture\":\"https://x/y.png\",\"nip05\":\"a@b.c\",\"bot\":true,\"banner\":\"keep\"}".clone(), 4242i64)
+        match profile_from_event(ev.clone()) {
+            .Some(p) => {
+                assert p.pubkey == alice.public_key()
+                assert p.name == "Alice"
+                assert p.display_name == "Al"
+                assert p.about == "hi"
+                assert p.picture == "https://x/y.png"
+                assert p.nip05 == "a@b.c"
+                assert p.bot
+                assert p.updated_at.secs == 4242i64
+                assert p.label() == "Al"
+            }
+            .None => { assert false },
+        }
+        let wrong_kind = pf_event(alice, "{}".clone(), 1i64)
+        wrong_kind.kind = nostr.Kind { v: 1u16 }
+        wrong_kind.id = wrong_kind.get_id()
+        match profile_from_event(wrong_kind) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+        let malformed = pf_event(alice, "not json".clone(), 1i64)
+        match profile_from_event(malformed) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "profile record round-trips found and miss" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let alice = pf_key(3u8)
+        let alice_pub = alice.public_key()
+        let found_entry = ProfileCacheEntry {
+            key: alice_pub,
+            profile: Profile {
+                pubkey: alice_pub,
+                name: "Alice".clone(),
+                display_name: "".clone(),
+                about: "hi".clone(),
+                picture: "".clone(),
+                nip05: "".clone(),
+                bot: true,
+                updated_at: nostr.Timestamp { secs: 99i64 },
+                raw: "{\"name\":\"Alice\"}".clone(),
+            },
+            at: concord.wire.Millis { v: 1700000000000i64 },
+        }
+        let encoded = str_to_bytes(profile_record_json(found_entry.clone()))
+        match decode_profile_record(alice_pub, encoded.clone()) {
+            .Some(back) => {
+                assert back.key == alice_pub
+                assert back.at.v == 1700000000000i64
+                assert back.profile.name == "Alice"
+                assert back.profile.bot
+                assert back.profile.raw == "{\"name\":\"Alice\"}"
+                assert back.profile.updated_at.secs == 99i64
+            }
+            .None => { assert false },
+        }
+        let miss_entry = ProfileCacheEntry {
+            key: alice_pub,
+            profile: zero_profile(),
+            at: concord.wire.Millis { v: 1700000001000i64 },
+        }
+        let encoded_miss = str_to_bytes(profile_record_json(miss_entry.clone()))
+        match decode_profile_record(alice_pub, encoded_miss.clone()) {
+            .Some(back) => {
+                assert back.profile.pubkey == nostr.ZeroPK
+                assert back.at.v == 1700000001000i64
+            }
+            .None => { assert false },
+        }
+        match decode_profile_record(alice_pub, [123u8, 34u8, 125u8]) {
+            .Some(_) => { assert false },
+            .None => {},
+        }
+    }
+}
+
+test "match profile names ranks label and short npub" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let c = new_client(default_config())?
+        let alice_pub = pf_key(3u8).public_key()
+        let bob_pub = pf_key(4u8).public_key()
+        let carol_pub = pf_key(5u8).public_key()
+        let now = concord.wire.Millis { v: 1700000000000i64 }
+        store_profile(mut c, alice_pub, pf_profile(alice_pub, "Alice".clone()), now)
+        store_profile(mut c, bob_pub, pf_profile(bob_pub, "Bob Alici".clone()), now)
+        store_profile(mut c, carol_pub, pf_profile(carol_pub, "Carol".clone()), now)
+        // Prefix beats substring.
+        let hits = c.match_profile_names("ali".clone())
+        assert hits.len() == 2u64
+        assert hits[0u64].pubkey == alice_pub
+        assert hits[0u64].rank == 0u64
+        assert hits[1u64].pubkey == bob_pub
+        assert hits[1u64].rank == 1u64
+        // Case-insensitive substring.
+        let hits2 = c.match_profile_names("LIC".clone())
+        assert hits2.len() == 2u64
+        // Shortened-npub prefix ranks last.
+        let short = short_npub(carol_pub)
+        assert short.len() == 7u64
+        let hits3 = c.match_profile_names(short.clone())
+        assert hits3.len() == 1u64
+        assert hits3[0u64].pubkey == carol_pub
+        assert hits3[0u64].rank == 2u64
+        // Empty query matches nothing.
+        assert c.match_profile_names("".clone()).len() == 0u64
+        assert c.match_profile_names("zzzz".clone()).len() == 0u64
+    }
+}
+
+test "fetch profiles serves persisted snapshot and caches misses" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let c = new_client(default_config())?
+            let alice_pub = pf_key(3u8).public_key()
+            let bob_pub = pf_key(4u8).public_key()
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let stale_at = concord.wire.Millis { v: now.v - ProfileTTLMs - 1000i64 }
+            let entry = ProfileCacheEntry {
+                key: alice_pub,
+                profile: Profile {
+                    pubkey: alice_pub,
+                    name: "Alice".clone(),
+                    display_name: "".clone(),
+                    about: "".clone(),
+                    picture: "".clone(),
+                    nip05: "".clone(),
+                    bot: false,
+                    updated_at: nostr.Timestamp { secs: 99i64 },
+                    raw: "{\"name\":\"Alice\"}".clone(),
+                },
+                at: stale_at,
+            }
+            concord.store.Store.put_blob(profile_blob_key(alice_pub), str_to_bytes(profile_record_json(entry.clone())))?
+            let pool = nostr.transport.Pool.new()
+            let got = c.fetch_profiles(mut pool, [], pf_config(), [alice_pub, bob_pub], now, 100u64)
+            pool.close("test")
+            assert got.len() == 1u64
+            assert got[0u64].pubkey == alice_pub
+            assert got[0u64].name == "Alice"
+            // Bob's miss was persisted so he is not re-fetched.
+            let miss_raw = concord.store.Store.blob(profile_blob_key(bob_pub))?
+            match miss_raw {
+                .Some(_) => {},
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+// Live smoke (opt-in via BLOOD_LIVE_RELAY): publish two edits
+// (the second must preserve the first's fields and bump
+// created_at within the same second), then fetch from a
+// fresh client over the same store.
+test "live publish and fetch profile round-trip" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            // A fresh random key per run: fixed test keys may
+            // already carry kind-0 metadata on the relay.
+            let owner = nostr.SecretKey.generate()?
+            let owner_pub = owner.public_key()
+            let signer_key = match nostr.SecretKey.from_slice(owner.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let c = new_client(default_config())?
+            let c2 = new_client(default_config())?
+            let _added = c.add_account(move owner)?
+            let pool = nostr.transport.Pool.new()
+            // Seed a kind-0 with unmodeled fields directly.
+            let seed_ev = nostr.Event.new()
+            seed_ev.kind = nostr.KindProfileMetadata
+            seed_ev.pubkey = owner_pub
+            seed_ev.created_at = nostr.Timestamp { secs: 1700000000i64 }
+            seed_ev.content = "{\"name\":\"Old\",\"banner\":\"keepme\",\"lud16\":\"a@b.c\"}".clone()
+            let signed: bool = try { seed_ev.sign(signer_key.clone())?; true } catch {
+                _ => false,
+            }
+            assert signed
+            let seeded: bool = publish_to_relays(mut pool, [relay.clone()], seed_ev.clone(), 20000u64, pf_config())
+            assert seeded
+            // Edit only the modeled name; banner/lud16 survive.
+            let draft = ProfileDraft {
+                name: "New".clone(),
+                display_name: "".clone(),
+                about: "hello".clone(),
+                picture: "".clone(),
+                nip05: "".clone(),
+                bot: false,
+            }
+            let published: Option<Profile> = try { .Some(c.publish_profile(mut pool, [relay.clone()], pf_config(), owner_pub, signer_key.clone(), draft.clone(), now, 20000u64)?) } catch {
+                _ => .None,
+            }
+            match published.clone() {
+                .Some(p) => {
+                    assert p.name == "New"
+                    assert p.about == "hello"
+                    assert p.updated_at.secs > 1700000000i64
+                }
+                .None => {
+                    pool.close("test")
+                    assert false
+                }
+            }
+            let got = c2.fetch_profiles(mut pool, [relay.clone()], pf_config(), [owner_pub], now, 20000u64)
+            pool.close("test")
+            assert got.len() == 1u64
+            assert got[0u64].name == "New"
+            assert got[0u64].about == "hello"
+            assert got[0u64].raw.contains("keepme")
+            assert got[0u64].raw.contains("a@b.c")
+        }
+    }
+}
+
+test "publish profile gates account and relays" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let owner = pf_key(1u8)
+            let owner_pub = owner.public_key()
+            let c = new_client(default_config())?
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let draft = ProfileDraft {
+                name: "New".clone(),
+                display_name: "".clone(),
+                about: "".clone(),
+                picture: "".clone(),
+                nip05: "".clone(),
+                bot: false,
+            }
+            let pool = nostr.transport.Pool.new()
+            // Unknown account.
+            let no_account: bool = try { c.publish_profile(mut pool, [], pf_config(), owner_pub, owner.clone(), draft.clone(), now, 100u64)?; false } catch {
+                _ => true,
+            }
+            assert no_account
+            let added: bool = try { c.add_account(move owner)?; true } catch {
+                _ => false,
+            }
+            assert added
+            // Wrong signer for the account.
+            let wrong_signer: bool = try { c.publish_profile(mut pool, [], pf_config(), owner_pub, pf_key(9u8), draft.clone(), now, 100u64)?; false } catch {
+                _ => true,
+            }
+            assert wrong_signer
+            // Right signer but no relays anywhere.
+            let owner2 = pf_key(1u8)
+            let no_relays: bool = try { c.publish_profile(mut pool, [], pf_config(), owner_pub, owner2.clone(), draft.clone(), now, 100u64)?; false } catch {
+                _ => true,
+            }
+            assert no_relays
+            pool.close("test")
+        }
+    }
+}
