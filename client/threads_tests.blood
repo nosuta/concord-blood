@@ -33,7 +33,7 @@ priv fn thr_root_tags(root: nostr.ID, root_author: nostr.PubKey, parent: nostr.I
 }
 
 test "thread reply converts, emits, and aggregates" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = thr_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -111,7 +111,7 @@ test "thread reply converts, emits, and aggregates" {
 }
 
 test "backfill thread replies aggregate without emitting" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = thr_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

@@ -30,7 +30,7 @@ priv fn var_hex32(id: [u8; 32]) -> str {
 }
 
 test "comment tags predicate and inherit root pointers" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let alice = var_key(3u8)
         let alice_pub = alice.public_key()
         let bob = var_key(4u8)
@@ -65,7 +65,7 @@ test "comment tags predicate and inherit root pointers" {
 }
 
 test "ephemeral wrap carries expiration" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = var_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -98,7 +98,7 @@ test "ephemeral wrap carries expiration" {
 }
 
 test "reaction and delete validation" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         provide { concord.store.MemStore } {
             let owner = var_key(1u8)
             let owner_pub = owner.public_key()
@@ -125,7 +125,7 @@ test "reaction and delete validation" {
 }
 
 test "delete message authorizes against the store scan" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         provide { concord.store.MemStore } {
             let owner = var_key(1u8)
             let owner_pub = owner.public_key()

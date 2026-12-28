@@ -27,7 +27,7 @@ priv fn rxn_e_tag(id: nostr.ID) -> nostr.Tag {
 }
 
 test "reactions tally, replace, and render" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = rxn_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -96,7 +96,7 @@ test "reactions tally, replace, and render" {
 }
 
 test "reaction delete retracts exactly one reactor" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = rxn_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -149,7 +149,7 @@ test "reaction delete retracts exactly one reactor" {
 }
 
 test "message delete retracts and drops the latest cache" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = rxn_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -193,7 +193,7 @@ test "message delete retracts and drops the latest cache" {
 }
 
 test "backfill reactions fold without emitting" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = rxn_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -214,5 +214,75 @@ test "backfill reactions fold without emitting" {
         let views = s.reactions_for(cid, target)
         assert views.len() == 1u64
         assert views[0u64].count == 1u64
+    }
+}
+
+test "message delete emission is judged by target authorship" {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
+        let owner = rxn_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        let cid: [u8; 32] = [7u8; 32]
+        s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+        let now = concord.wire.Millis { v: 1000000i64 }
+        let alice = rxn_key(3u8)
+        let alice_pub = alice.public_key()
+        let bob = rxn_key(4u8)
+        let bob_pub = bob.public_key()
+
+        // Seed Alice's message wrap + cached rumor in the store.
+        let (set, _built) = s.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "mine".clone(), now, nostr.Timestamp { secs: 0i64 }, [])?
+        let rumor = rxn_rumor(alice, nostr.KindSimpleGroupChatMessage, "mine".clone(), 1000i64, [])
+        let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+        let sender = nostr.KeySigner.new(move rxn_key(3u8))
+        let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), sender, nostr.Tags { items: [] })?
+        let scope = s.chat_scope(cid)?
+        concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: wrap.clone() }])?
+        concord.store.Store.put_rumors([concord.store.Rumor { scope: scope, id: wrap.id, event: rumor.clone() }])?
+
+        // A stranger's delete is recorded but emits nothing.
+        let stranger_del = rxn_rumor(bob, KindDelete, "".clone(), 1001i64, [rxn_e_tag(rumor.id)])
+        let stranger_emitted = s.apply_chat(cid, stranger_del, bob_pub, now)
+        let stranger_retracts = 0u64
+        for ev in stranger_emitted.clone() {
+            match ev.clone() {
+                .MessageRetracted(_) => stranger_retracts += 1u64,
+                _ => {}
+            }
+        }
+        assert stranger_retracts == 0u64
+
+        // The owner's moderator delete emits with zero author.
+        let owner_del = rxn_rumor(owner, KindDelete, "".clone(), 1002i64, [rxn_e_tag(rumor.id)])
+        let owner_emitted = s.apply_chat(cid, owner_del, owner_pub, now)
+        let owner_retracts = 0u64
+        for ev in owner_emitted.clone() {
+            match ev.clone() {
+                .MessageRetracted(r) => {
+                    assert r.author == nostr.ZeroPK
+                    assert r.id == rumor.id
+                    owner_retracts += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert owner_retracts == 1u64
+
+        // The author's own delete keeps the deleter label.
+        let alice2 = rxn_key(3u8)
+        let author_del = rxn_rumor(alice2, KindDelete, "".clone(), 1003i64, [rxn_e_tag(rumor.id)])
+        let author_emitted = s.apply_chat(cid, author_del, alice_pub, now)
+        let author_retracts = 0u64
+        for ev in author_emitted.clone() {
+            match ev.clone() {
+                .MessageRetracted(r) => {
+                    assert r.author == alice_pub
+                    author_retracts += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert author_retracts == 1u64
     }
 }

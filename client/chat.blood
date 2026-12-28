@@ -147,7 +147,7 @@ priv fn hold_message(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, w
 /// thread replies are held until their time; messages more than
 /// an hour ahead are left on the relay. Backfill older than the
 /// live window updates presence/latest but emits no message.
-pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, wrap_author: nostr.PubKey, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } {
+pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event, wrap_author: nostr.PubKey, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
     let at = rumor_millis(rumor.clone())
     // CORD-03 §3: hold a future-dated message until its time.
@@ -276,7 +276,7 @@ pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Eve
 
 /// Re-applies held messages whose time has arrived, in due
 /// order, returning their events (Go: drainHeldMessages).
-pub fn Session.release_due_holds(mut s: Session, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } {
+pub fn Session.release_due_holds(mut s: Session, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
     let due: Vec<HeldMessage> = []
     let keep: Vec<HeldMessage> = []
     for held in s.held.clone() {

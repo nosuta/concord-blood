@@ -19,7 +19,7 @@ priv fn eph_session(owner_pub: nostr.PubKey, access: concord.community.Access, c
 }
 
 test "presence emits bound announcements and rejects mismatches" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = eph_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -69,7 +69,7 @@ test "presence emits bound announcements and rejects mismatches" {
 }
 
 test "typing emits and drops silently" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = eph_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -112,7 +112,7 @@ test "typing emits and drops silently" {
 }
 
 test "directive updates moderation state for authorized actors" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = eph_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

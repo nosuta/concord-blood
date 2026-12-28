@@ -49,7 +49,7 @@ priv fn guestbook_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec
 }
 
 test "session buffers editions out of order" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = sess_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -72,7 +72,7 @@ test "session buffers editions out of order" {
 }
 
 test "session apply opened dedupes and refuses expired" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = sess_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -105,7 +105,7 @@ test "session apply opened dedupes and refuses expired" {
 }
 
 test "session grouped members" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = sess_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -151,7 +151,7 @@ test "session grouped members" {
 }
 
 test "session emits membership and edition events" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = sess_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

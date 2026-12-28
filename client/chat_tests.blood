@@ -32,7 +32,7 @@ priv fn chat_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64
 }
 
 test "chat message emits with tag extraction and dedupes" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = chat_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -88,7 +88,7 @@ test "chat message emits with tag extraction and dedupes" {
 }
 
 test "chat backfill suppresses emission but notes latest" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = chat_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -107,7 +107,7 @@ test "chat backfill suppresses emission but notes latest" {
 }
 
 test "chat future hold releases at due time" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = chat_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -143,7 +143,7 @@ test "chat future hold releases at due time" {
 }
 
 test "chat timer notice requires manage-metadata permission" {
-    provide { nostr.Shim, std.sys.Random.Live } {
+    provide { nostr.Shim, std.sys.Random.Live, concord.store.MemStore } {
         let owner = chat_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

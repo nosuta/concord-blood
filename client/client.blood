@@ -785,7 +785,7 @@ priv fn observe_author(mut s: Session, pk: nostr.PubKey, at: concord.wire.Millis
 /// newest-first still converge. Store persistence and key
 /// backfills ride their slices; chat-plane wraps fold through
 /// apply_chat (chat.blood).
-pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], opened: concord.stream.Opened, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim } fails { Error } {
+pub fn Session.apply_opened(mut s: Session, plane: u64, channel_id: [u8; 32], opened: concord.stream.Opened, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } fails { Error } {
     if s.closed {
         fail .Closed
     }

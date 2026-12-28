@@ -3,12 +3,11 @@
 // applyReactionDeleteLocked, reactionListLocked) and
 // message_deletes.go (applyMessageDeleteLocked).
 //
-// Message-delete emission here is the not-found fallback Go
-// uses when the target rumor cannot be located in the channel
-// scope: the deleter is labelled as Author and receivers judge
-// ownership. The store-backed lookup that distinguishes author
-// self-deletes from moderator take-backs rides the History
-// slice.
+// Message-delete emission is judged against the store scan
+// like Go's emitMessageRetractedLocked: author self-deletes
+// keep the deleter label, authorized moderator take-backs emit
+// a zero Author, ineffective deletes emit nothing, and an
+// unfound target keeps the author-labelled fallback.
 namespace concord.client
 
 /// The Chat Plane rumor kind for reactions (Go:
@@ -341,7 +340,7 @@ pub fn Session.apply_reaction_delete(mut s: Session, channel_id: [u8; 32], rumor
 /// for fresh targets (Go: applyMessageDeleteLocked, with the
 /// not-found author-labelled emission; see the file header).
 /// The channel's latest cache drops with the delete.
-pub fn Session.apply_message_delete(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> Vec<ClientEvent> needs { nostr.Shim } {
+pub fn Session.apply_message_delete(mut s: Session, channel_id: [u8; 32], rumor: nostr.Event) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store } {
     let emitted: Vec<ClientEvent> = []
     if !is_message_delete(rumor.clone()) {
         return emitted
@@ -359,12 +358,45 @@ pub fn Session.apply_message_delete(mut s: Session, channel_id: [u8; 32], rumor:
             s.deleted_messages.push(DeletedMessage { id: id, deleter: rumor.pubkey })
         }
         if fresh {
-            emitted.push(.MessageRetracted(MessageRetractedEvent {
-                community: s.community_id,
-                channel: channel_id,
-                id: id,
-                author: rumor.pubkey,
-            }))
+            // Judge like Go's emitMessageRetractedLocked: a found
+            // target keeps the deleter label for author self-deletes,
+            // zero for moderator take-backs, and emits nothing when
+            // the delete is ineffective. An unfound target keeps the
+            // author-labelled fallback.
+            let rows: Vec<concord.store.OpenedEvent> = try { history_rows(s.clone(), channel_id, zero_cursor())? } catch {
+                _ => []
+            }
+            let found_author: Option<nostr.PubKey> = .None
+            for row in rows.clone() {
+                if row.has_rumor && row.rumor.id == id {
+                    found_author = .Some(row.rumor.pubkey)
+                }
+            }
+            match found_author {
+                .Some(author) => {
+                    if rumor.pubkey == author {
+                        emitted.push(.MessageRetracted(MessageRetractedEvent {
+                            community: s.community_id,
+                            channel: channel_id,
+                            id: id,
+                            author: rumor.pubkey,
+                        }))
+                    } else if delete_authorized(s.clone(), rumor.pubkey, author) {
+                        emitted.push(.MessageRetracted(MessageRetractedEvent {
+                            community: s.community_id,
+                            channel: channel_id,
+                            id: id,
+                            author: nostr.ZeroPK,
+                        }))
+                    }
+                }
+                .None => emitted.push(.MessageRetracted(MessageRetractedEvent {
+                    community: s.community_id,
+                    channel: channel_id,
+                    id: id,
+                    author: rumor.pubkey,
+                })),
+            }
         }
     }
     let kept_latest: Vec<LatestMessage> = []
