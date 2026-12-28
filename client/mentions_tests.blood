@@ -1,0 +1,214 @@
+// Mention inbox tests: NIP-27 detection, tagged mentions,
+// cross-session inbox scans (including @everyone and
+// threaded replies), read-marker round trips, and
+// RoleMentionsByID. Adapted from Go's mentions_test.go and
+// rolementions vectors.
+namespace concord.client
+
+priv fn mn_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn mn_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64, tags: Vec<nostr.Tag>) -> nostr.Event needs { nostr.Shim } {
+    let with_ms = tags.clone()
+    with_ms.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: with_ms }
+    e.id = e.get_id()
+    e
+}
+
+priv fn mn_seed(s: Session, cid: [u8; 32], rumor: nostr.Event) -> () needs { nostr.Shim, concord.store.Store } fails { Error, concord.store.Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let scope = s.chat_scope(cid)?
+    concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: rumor.clone() }])?
+    concord.store.Store.put_rumors([concord.store.Rumor { scope: scope, id: rumor.id, event: rumor.clone() }])?
+}
+
+priv fn mn_channel(id: [u8; 32]) -> concord.community.Channel {
+    concord.community.Channel { id: id, private: false, key: .None, epoch: 0u64 }
+}
+
+test "mentions account detection" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let account = mn_key(40u8).public_key()
+        let npub = nostr.nip19.encode_npub(account)
+        let nprofile = nostr.nip19.encode_nprofile(account, ["wss://relay.example".clone()])
+        let other = nostr.nip19.encode_npub(mn_key(41u8).public_key())
+        assert mentions_account("hi nostr:${npub} there".clone(), account)
+        assert mentions_account("hi ${npub}".clone(), account)
+        assert mentions_account("hi nostr:${nprofile} there".clone(), account)
+        assert mentions_account("hi ${nprofile}".clone(), account)
+        // Punctuation around the code trims before decoding.
+        assert mentions_account("hi (nostr:${npub})!".clone(), account)
+        assert !mentions_account("no mention here".clone(), account)
+        assert !mentions_account("hi nostr:${other}".clone(), account)
+        // Tags: only p tags for the account count.
+        assert tagged_mention([nostr.Tag { items: ["p".clone(), account.hex()] }], account)
+        assert !tagged_mention([nostr.Tag { items: ["p".clone(), mn_key(44u8).public_key().hex()] }], account)
+        assert !tagged_mention([nostr.Tag { items: ["e".clone(), account.hex()] }], account)
+    }
+}
+
+test "mentions across sessions and read marker" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = mn_key(41u8)
+            let owner_pub = owner.public_key()
+            let member = mn_key(42u8)
+            let member_pub = member.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid: [u8; 32] = [9u8; 32]
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let c = new_client(default_config())?
+            let _a1 = c.add_account(move owner)?
+            let _a2 = c.add_account(move member)?
+            c.open_session(owner_pub, access.clone(), [], [mn_channel(cid)], [], now)?
+            let owner_session = match c.session_for(owner_pub, access.identity.id) {
+                .Some(s) => s,
+                .None => return,
+            }
+            // A member message mentioning the owner lands in
+            // the owner's history (seeded under the chat scope).
+            let npub = nostr.nip19.encode_npub(owner_pub)
+            let mention_msg = mn_rumor(mn_key(42u8), nostr.KindSimpleGroupChatMessage, "hey nostr:${npub}".clone(), 1700000000i64, [])
+            mn_seed(owner_session.clone(), cid, mention_msg.clone())?
+            let found: Option<Vec<Mention>> = .Some(c.mentions(owner_pub, 0u64, now))
+            match found {
+                .Some(list) => {
+                    assert list.len() == 1u64
+                    assert list[0u64].author == member_pub
+                    assert list[0u64].channel == cid
+                    assert list[0u64].id == mention_msg.id
+                }
+                .None => { assert false },
+            }
+            // The account's own message never counts.
+            let own_msg = mn_rumor(mn_key(41u8), nostr.KindSimpleGroupChatMessage, "self ${npub}".clone(), 1700000001i64, [])
+            mn_seed(owner_session.clone(), cid, own_msg.clone())?
+            let after_own: Option<Vec<Mention>> = .Some(c.mentions(owner_pub, 0u64, now))
+            match after_own {
+                .Some(list) => assert list.len() == 1u64,
+                .None => { assert false },
+            }
+            // Read marker round-trips and only moves forward.
+            let at0 = c.mentions_read_at(owner_pub)?
+            assert at0.v == 0i64
+            c.mark_mentions_read(owner_pub, concord.wire.Millis { v: 1700000000000i64 })?
+            let at1 = c.mentions_read_at(owner_pub)?
+            assert at1.v == 1700000000000i64
+            c.mark_mentions_read(owner_pub, concord.wire.Millis { v: 1699999999999i64 })?
+            let at2 = c.mentions_read_at(owner_pub)?
+            assert at2.v == 1700000000000i64
+            assert mentions_read_key(owner_pub) == "concord/mentions-read/${owner_pub.hex()}"
+        }
+    }
+}
+
+test "mentions everyone across sessions including thread replies" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = mn_key(51u8)
+            let owner_pub = owner.public_key()
+            let member = mn_key(52u8)
+            let member_pub = member.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let member_access = access.member_view()
+            let cid: [u8; 32] = [9u8; 32]
+            let now = concord.wire.Millis { v: 1700000000000i64 }
+            let c = new_client(default_config())?
+            let _a1 = c.add_account(move owner)?
+            let _a2 = c.add_account(move member)?
+            c.open_session(member_pub, member_access.clone(), [], [mn_channel(cid)], [], now)?
+            let member_session = match c.session_for(member_pub, access.identity.id) {
+                .Some(s) => s,
+                .None => return,
+            }
+            // The owner's @everyone post (owner always holds
+            // MENTION_EVERYONE server-wide).
+            let owner_post = mn_rumor(mn_key(51u8), nostr.KindSimpleGroupChatMessage, "hi @everyone".clone(), 1700000000i64, [])
+            mn_seed(member_session.clone(), cid, owner_post.clone())?
+            // A plain member's @everyone post does not ping.
+            let member_post = mn_rumor(mn_key(52u8), nostr.KindSimpleGroupChatMessage, "hi @everyone".clone(), 1700000001i64, [])
+            mn_seed(member_session.clone(), cid, member_post.clone())?
+            // A threaded @everyone reply by the owner counts too.
+            let reply = mn_rumor(mn_key(51u8), KindThread, "thread @everyone".clone(), 1700000002i64, [
+                nostr.Tag { items: ["E".clone(), owner_post.id.hex(), "".clone(), owner_pub.hex()] },
+                nostr.Tag { items: ["e".clone(), owner_post.id.hex(), "".clone(), owner_pub.hex()] },
+            ])
+            mn_seed(member_session.clone(), cid, reply.clone())?
+            let found: Option<Vec<Mention>> = .Some(c.mentions(member_pub, 0u64, now))
+            match found {
+                .Some(list) => {
+                    assert list.len() == 2u64
+                    // Newest first: the thread reply leads.
+                    assert list[0u64].id == reply.id
+                    assert list[1u64].id == owner_post.id
+                }
+                .None => { assert false },
+            }
+            // The owner sees no mentions from their own posts.
+            let owner_found: Option<Vec<Mention>> = .Some(c.mentions(owner_pub, 0u64, now))
+            match owner_found {
+                .Some(list) => assert list.len() == 0u64,
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "role mentions by id resolves folded roles only" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = mn_key(61u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let cid = access.identity.id
+            let chan: [u8; 32] = [7u8; 32]
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            s.add_channel(mn_channel(chan))?
+            let role_id: [u8; 32] = [0xA1u8; 32]
+            let role_rumor = concord.community.role_rumor(owner_pub, concord.community.Role {
+                role_id: role_id,
+                name: "senior".clone(),
+                position: 5u32,
+                permissions: concord.community.PermViewChannel,
+                scope_server: true,
+                scope_chan: [0u8; 32],
+                color: 0u32,
+                rank_key: "".clone(),
+                display: false,
+                mentionable: true,
+                deleted: false,
+            }, 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+            let _e1 = s.apply_edition_buffered(role_rumor, true)?
+            let grant = concord.community.Grant { member: owner_pub, role_ids: [role_id], control_wrap: [] }
+            let grant_rumor = concord.community.grant_rumor(owner_pub, cid, grant.clone(), 1u64, .None, .None, nostr.Timestamp { secs: 1000i64 })?
+            let _e2 = s.apply_edition_buffered(grant_rumor, true)?
+            // Owner-authored message pinging the held role.
+            let msg = mn_rumor(owner.clone(), nostr.KindSimpleGroupChatMessage, "@senior hello".clone(), 1001i64, [
+                nostr.Tag { items: ["role".clone(), mn_hex(role_id)] },
+            ])
+            mn_seed(s.clone(), chan, msg.clone())?
+            let pings = s.role_mentions_by_id(chan, msg.id)
+            assert pings.len() == 1u64
+            assert pings[0u64].role_id == role_id
+            // Unknown ids and untagged messages manufacture none.
+            assert s.role_mentions_by_id(chan, nostr.ID.zero()).len() == 0u64
+            let plain = mn_rumor(owner.clone(), nostr.KindSimpleGroupChatMessage, "@senior hello".clone(), 1002i64, [])
+            mn_seed(s.clone(), chan, plain.clone())?
+            assert s.role_mentions_by_id(chan, plain.id).len() == 0u64
+            let _ = owner
+        }
+    }
+}
+
+priv fn mn_hex(id: [u8; 32]) -> str {
+    let b: [u8] = id
+    std.enc.hex_str(b)
+}

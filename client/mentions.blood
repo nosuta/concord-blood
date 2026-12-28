@@ -1,0 +1,324 @@
+// Cross-community mention inbox: NIP-27 mention detection
+// over stored chat and thread replies, plus the persisted
+// read marker. Ported from ../concord-go/client/mentions.go
+// and rolementions.go's RoleMentionsByID.
+//
+// Blood adaptation: sessions are read from the client's
+// session list (values, not pointers), history reads are
+// best-effort per channel, and the read marker is a plain
+// decimal blob (Go marshals the same form).
+namespace concord.client
+
+/// How many newest stored messages per channel the inbox
+/// scan looks at (Go: DefaultMentionScan).
+pub const DefaultMentionScan: u64 = 300u64
+
+/// How many mentions the inbox returns by default (Go:
+/// DefaultMentionLimit).
+pub const DefaultMentionLimit: u64 = 100u64
+
+/// One chat message mentioning the account, across
+/// communities (Go: Mention).
+pub struct Mention {
+    pub community: [u8; 32],
+    pub channel: [u8; 32],
+    pub author: nostr.PubKey,
+    pub content: str,
+    pub at: concord.wire.Millis,
+    pub id: nostr.ID,
+}
+
+priv fn mention_trim_right(token: str) -> str {
+    let b: [u8] = token.clone()
+    let end = b.len()
+    while end > 0u64 {
+        let c = b[end - 1u64]
+        let cut = c == 46u8 || c == 44u8 || c == 59u8 || c == 58u8 || c == 33u8 || c == 63u8 || c == 41u8 || c == 34u8 || c == 93u8 || c == 125u8 || c == 39u8
+        if !cut {
+            break
+        }
+        end -= 1u64
+    }
+    token[0u64..end].clone()
+}
+
+priv fn mention_trim_left(token: str) -> str {
+    let b: [u8] = token.clone()
+    let start = 0u64
+    while start < b.len() {
+        let c = b[start]
+        let cut = c == 40u8 || c == 91u8 || c == 123u8 || c == 34u8 || c == 39u8
+        if !cut {
+            break
+        }
+        start += 1u64
+    }
+    token[start..b.len()].clone()
+}
+
+priv fn mention_fields(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let b: [u8] = content.clone()
+    let i = 0u64
+    while i <= b.len() {
+        let at_end = i == b.len()
+        if at_end || b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8 || b[i] == 11u8 || b[i] == 12u8 {
+            if cur.len() != 0u64 {
+                let field: str = try { std.text.from_utf8(cur.clone())? } catch {
+                    _ => "".clone(),
+                }
+                if field.len() != 0u64 {
+                    out.push(field.clone())
+                }
+                cur = []
+            }
+        } else {
+            cur.push(b[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Whether content references account under NIP-27: a
+/// `nostr:`-prefixed or bare npub/nprofile code decoding to
+/// the account (Go: mentionsAccount). An "@name" spelling
+/// is deliberately never matched.
+pub fn mentions_account(content: str, account: nostr.PubKey) -> bool needs { nostr.Shim } {
+    let npub = nostr.nip19.encode_npub(account)
+    if npub.len() != 0u64 && content.contains(npub.clone()) {
+        return true
+    }
+    for raw in mention_fields(content.clone()).clone() {
+        let mut_token = mention_trim_right(raw.clone())
+        let mut_token2 = mention_trim_left(mut_token.clone())
+        let token = if mut_token2.starts_with("nostr:".clone()) {
+            mut_token2[6u64..mut_token2.len()].clone()
+        } else {
+            mut_token2.clone()
+        }
+        if token.len() == 0u64 {
+            continue
+        }
+        let decoded: Option<(str, nostr.nip19.Decoded)> = try { .Some(nostr.nip19.decode(token.clone())?) } catch {
+            _ => .None,
+        }
+        let (prefix, data) = match decoded {
+            .Some(p) => p,
+            .None => continue,
+        }
+        if prefix == "npub" {
+            match data {
+                .Npub(pk) => {
+                    if pk == account {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        } else if prefix == "nprofile" {
+            match data {
+                .Nprofile(ptr) => {
+                    if ptr.pubkey == account {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether the tags carry a NIP-27 p tag for account (the
+/// mention-notification convention) (Go: taggedMention).
+pub fn tagged_mention(tags: Vec<nostr.Tag>, account: nostr.PubKey) -> bool {
+    let hex = account.hex()
+    for tag in tags.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == "p" && tag.items[1u64] == hex {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_thread_replies_for_mentions(s: Session, channel_id: [u8; 32], now: concord.wire.Millis) -> Vec<ThreadReply> needs { nostr.Shim, concord.store.Store } {
+    let out: Vec<ThreadReply> = []
+    let rows: Option<Vec<concord.store.OpenedEvent>> = try { .Some(history_rows(s.clone(), channel_id, zero_cursor())?) } catch {
+        _ => .None,
+    }
+    let rows = match rows {
+        .Some(r) => r,
+        .None => return out,
+    }
+    let deletes = collect_deletes(s.clone(), rows.clone())
+    let seen: Vec<nostr.ID> = []
+    for row in rows.clone() {
+        if !row.has_rumor {
+            continue
+        }
+        let rumor = row.rumor.clone()
+        if rumor.kind != KindThread {
+            continue
+        }
+        if concord.ephemeral.expired(rumor.clone(), now.v / 1000i64) {
+            continue
+        }
+        if message_deleted(deletes.clone(), s.clone(), rumor.id, rumor.pubkey) {
+            continue
+        }
+        let dup = false
+        for prior in seen.clone() {
+            if prior == rumor.id {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        seen.push(rumor.id)
+        out.push(s.thread_reply_from_rumor(channel_id, rumor.clone()))
+    }
+    out
+}
+
+priv fn mention_newer(a: Mention, b: Mention) -> bool {
+    if a.at.v != b.at.v {
+        return a.at.v > b.at.v
+    }
+    a.id.hex() > b.id.hex()
+}
+
+/// The account's most recent mentions across every open
+/// session's channels, newest first (Go: Client.Mentions).
+/// A mention is a NIP-27 code in the body decoding to the
+/// account, a p tag for the account, or an effective
+/// @everyone; the account's own posts never count. Thread
+/// replies scan alongside top-level messages. The newest
+/// DefaultMentionScan messages per channel are consulted.
+pub fn Client.mentions(c: Client, account: nostr.PubKey, limit: u64, now: concord.wire.Millis) -> Vec<Mention> needs { nostr.Shim, concord.store.Store } {
+    let effective_limit = if limit == 0u64 {
+        DefaultMentionLimit
+    } else {
+        limit
+    }
+    let out: Vec<Mention> = []
+    for sess in c.sessions().clone() {
+        if sess.account != account {
+            continue
+        }
+        for ch in sess.channels().clone() {
+            let msgs: Option<Vec<HistoryMessage>> = try { .Some(sess.history(ch.id, DefaultMentionScan, now)?) } catch {
+                _ => .None,
+            }
+            let msgs = match msgs {
+                .Some(m) => m,
+                .None => continue,
+            }
+            for m in msgs.clone() {
+                if m.author == account {
+                    continue
+                }
+                if !mentions_account(m.content.clone(), account) && !tagged_mention(m.tags.clone(), account) && !m.mentions_everyone {
+                    continue
+                }
+                out.push(Mention {
+                    community: sess.community_id,
+                    channel: ch.id,
+                    author: m.author,
+                    content: m.content.clone(),
+                    at: m.at,
+                    id: m.id,
+                })
+            }
+            for r in scan_thread_replies_for_mentions(sess.clone(), ch.id, now).clone() {
+                if r.author == account {
+                    continue
+                }
+                if !mentions_account(r.content.clone(), account) && !tagged_mention(r.tags.items.clone(), account) && !r.mentions_everyone {
+                    continue
+                }
+                out.push(Mention {
+                    community: sess.community_id,
+                    channel: ch.id,
+                    author: r.author,
+                    content: r.content.clone(),
+                    at: r.at,
+                    id: r.id,
+                })
+            }
+        }
+    }
+    // Stable insertion sort, newest first (at desc, id desc).
+    let i = 1u64
+    while i < out.len() {
+        let key_row = out[i].clone()
+        let j = i
+        while j > 0u64 && mention_newer(key_row.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key_row
+        i += 1u64
+    }
+    if out.len() > effective_limit {
+        out.slice(0u64, effective_limit)
+    } else {
+        out
+    }
+}
+
+/// Blob key of the mentions read marker (Go:
+/// mentionsReadKey).
+pub fn mentions_read_key(account: nostr.PubKey) -> str {
+    "concord/mentions-read/${account.hex()}".clone()
+}
+
+/// The account's mentions read marker in unix milliseconds,
+/// 0 when unset or unreadable (Go: MentionsReadAt).
+pub fn Client.mentions_read_at(c: Client, account: nostr.PubKey) -> concord.wire.Millis needs { concord.store.Store } fails { concord.store.Error } {
+    let zero = concord.wire.Millis { v: 0i64 }
+    let raw: Option<Vec<u8>> = concord.store.Store.blob(mentions_read_key(account))?
+    let raw = match raw {
+        .Some(b) => b,
+        .None => return zero,
+    }
+    let text: str = try { std.text.from_utf8(raw.clone())? } catch {
+        _ => return zero,
+    }
+    match fold_parse_i64(text.clone()) {
+        .Some(n) => concord.wire.Millis { v: n },
+        .None => zero,
+    }
+}
+
+/// Advances the account's mentions read marker; it only
+/// moves forward (Go: MarkMentionsRead).
+pub fn Client.mark_mentions_read(c: Client, account: nostr.PubKey, at: concord.wire.Millis) -> () needs { concord.store.Store } fails { concord.store.Error } {
+    let current = c.mentions_read_at(account)?
+    if at.v <= current.v {
+        return ()
+    }
+    concord.store.Store.put_blob(mentions_read_key(account), str_to_bytes("${at.v}".clone()))?
+}
+
+/// Resolves the role pings in one stored chat message for
+/// this session's account (Go: Session.RoleMentionsByID).
+/// The strict fold rules apply, so a frontend cannot
+/// manufacture a ping. Empty when the message is unknown.
+pub fn Session.role_mentions_by_id(s: Session, channel_id: [u8; 32], id: nostr.ID) -> Vec<concord.community.RoleMention> needs { nostr.Shim, concord.store.Store } {
+    let rows: Option<Vec<concord.store.OpenedEvent>> = try { .Some(history_rows(s.clone(), channel_id, zero_cursor())?) } catch {
+        _ => .None,
+    }
+    let rows = match rows {
+        .Some(r) => r,
+        .None => return [],
+    }
+    for row in rows.clone() {
+        if row.has_rumor && row.rumor.id == id {
+            return s.state.role_mentions(row.rumor.clone(), s.account)
+        }
+    }
+    []
+}
