@@ -107,8 +107,9 @@ are this repo's gate (see AGENTS.md).
 - [x] `pkg/rekey`: blob forms, recipient locators, rekey addresses,
       epoch commitment, rumor build/parse (header + sever), open/
       wrap, and base/channel read views ported on ckdf. Deferred:
-      `RollAccess` and the Vac citation (community.Access/Vac are
-      Phase 5 fold types).
+      `RollAccess` (in `concord.community`, mirroring Go) and the
+      Vac citation on RekeyRumor/RekeyHeader since landed on the
+      Phase 5 foundation.
 
 ## Phase 4 — Store
 
@@ -158,9 +159,9 @@ are this repo's gate (see AGENTS.md).
       ACLs/syncs/writers, permissions resolution), guestbook,
       sealed channels, compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
-      before the fold itself. `invite`/`join`/`discover` and the
-      deferred rekey RollAccess ride on this (`pins` and voice
-      KeysFor/Room already landed on the foundation).
+      before the fold itself. `invite`/`join`/`discover` ride on
+      this (`pins`, voice KeysFor/Room, and rekey RollAccess/Vac
+      already landed on the foundation).
 - [ ] `client`: `Client` facade, session, event bus, warm-open caches
       (persisted fold snapshot, opened rumors, latest watermark).
       Server-streaming equivalents become scoped Blood tasks; drop the

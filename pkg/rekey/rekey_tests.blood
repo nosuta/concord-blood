@@ -229,6 +229,7 @@ test "rekey rumor build" {
             prev_key: prev_key,
             blobs: blobs,
             chunk_size: 2i64,
+            vac: .None,
             sever: false,
         }
         let chunks = r.build(nostr.Timestamp { secs: 100i64 })?
@@ -300,6 +301,7 @@ test "rekey rumor parse and sever" {
             prev_key: root,
             blobs: [WrappedBlob { locator: loc9, wrapped: "abc".clone() }],
             chunk_size: 0i64,
+            vac: .None,
             sever: true,
         }
         let rumors = r.build(nostr.Timestamp { secs: 100i64 })?
@@ -333,3 +335,32 @@ test "rekey rumor parse and sever" {
     }
 }
 
+
+test "rekey rumor vac citation" {
+    provide { nostr.Shim } {
+        let rotator_pub = secret_key(1u8).public_key()
+        let vac = concord.community.Vac { grant_eid: filled(0x11u8), version: 3u64, hash: filled(0x22u8) }
+        let loc9: [u8; 32] = [0u8; 32]
+        loc9[0u64] = 9u8
+        let r = RekeyRumor {
+            rotator: rotator_pub,
+            scope_id: BaseScopeID,
+            new_epoch: 1u64,
+            prev_epoch: 0u64,
+            prev_key: filled(0x42u8),
+            blobs: [WrappedBlob { locator: loc9, wrapped: "abc".clone() }],
+            chunk_size: 0i64,
+            vac: .Some(vac.clone()),
+            sever: false,
+        }
+        let rumors = r.build(nostr.Timestamp { secs: 100i64 })?
+        let (header, _blobs) = parse_rekey_rumor(rumors[0].clone())?
+        assert header.vac == .Some(vac)
+        // A malformed citation reads as absent; the rotation survives.
+        let bad = rumors[0].clone()
+        bad.tags.items[5u64].items = ["vac".clone(), "zz".clone()]
+        bad.id = bad.get_id()
+        let (bad_header, _bad_blobs) = parse_rekey_rumor(bad)?
+        assert bad_header.vac is .None
+    }
+}

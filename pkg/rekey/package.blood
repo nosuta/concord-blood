@@ -5,5 +5,6 @@ Package {
         Dep { name: "concord.wire", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.ckdf", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.stream", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "concord.community", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

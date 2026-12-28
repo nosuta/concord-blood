@@ -98,6 +98,29 @@ pub fn new_access(owner: nostr.PubKey) -> Access needs { nostr.Shim, std.sys.Ran
     access
 }
 
+/// Mints the next epoch's split access from the current one: a
+/// fresh community_root, a fresh control_root, root_epoch+1, and
+/// the recomputed control_pk. Identity and owner_salt never change
+/// across a refounding (CORD-06 §3) (Go: RollAccess). The source
+/// must be a split, staff-held epoch.
+pub fn roll_access(from: Access) -> Access needs { nostr.Shim, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    from.validate()?
+    if from.legacy { fail .ControlKey }
+    match from.control_root {
+        .Some(_) => {}
+        .None => fail .ControlKey,
+    }
+    let root = random32()?
+    let control = random32()?
+    let to = from.clone()
+    to.community_root = root
+    to.control_root = .Some(control)
+    to.root_epoch = from.root_epoch + 1u64
+    let key = derive_group_key(LabelControlSigner, control, to.identity.id, .Some(to.root_epoch))?
+    to.control_pk = key.public_key
+    to
+}
+
 /// The member view of this access: the control root is dropped
 /// (Go: Access.MemberView).
 pub fn Access.member_view(a: Access) -> Access {

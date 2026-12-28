@@ -295,7 +295,7 @@ priv fn parse_atoi(s: str) -> Option<i64> {
 /// Reads the authority citation leniently: a vac with fewer than
 /// four values, a non-hex id or hash, or a non-canonical version
 /// reads as absent (CORD-04 §1) (Go: parseVacLenient).
-priv fn parse_vac_lenient(tag: nostr.Tag) -> Option<Vac> {
+pub fn parse_vac_lenient(tag: nostr.Tag) -> Option<Vac> {
     if tag.items.len() != 4u64 { return .None }
     let .Some(eid) = parse_hex32_either_case(tag.items[1u64].clone()) else { return .None }
     let version: Option<u64> = try { .Some(concord.wire.parse_tag_number(tag.items[2u64].clone())?) } catch {

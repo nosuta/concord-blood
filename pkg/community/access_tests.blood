@@ -18,6 +18,33 @@ test "community id and access round trip" {
     }
 }
 
+test "roll access" {
+    // Go: TestRollAccessAndRekeyHelpers (roll assertions).
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = access_owner_key().public_key()
+        let access = new_access(owner)?
+        let rolled = roll_access(access.clone())?
+        assert rolled.identity == access.identity
+        assert rolled.root_epoch == access.root_epoch + 1u64
+        assert rolled.community_root != access.community_root
+        match rolled.control_root {
+            .Some(control) => {
+                match access.control_root {
+                    .Some(old) => assert control != old,
+                    .None => { assert false },
+                }
+                let key = derive_group_key(LabelControlSigner, control, rolled.identity.id, .Some(rolled.root_epoch))?
+                assert key.public_key == rolled.control_pk
+            }
+            .None => { assert false },
+        }
+        rolled.validate()?
+        // A member view cannot roll an epoch.
+        let rejected: bool = try { roll_access(access.member_view())?; false } catch { Error.ControlKey => true, _ => ? }
+        assert rejected
+    }
+}
+
 test "legacy validation" {
     provide { nostr.Shim, std.sys.Random.Live } {
         let owner = access_owner_key().public_key()

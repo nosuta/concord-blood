@@ -1,10 +1,9 @@
 // Rekey. Ported from ../concord-go/pkg/community/rekey.go and
 // rekey_read.go (the CORD-06 epoch-rotation wire layer).
 //
-// Deferred: RollAccess and the Vac citation (Build/ParseRekeyRumor
-// vac tag) need community.Access/Vac types from the Phase 5 fold;
-// the blob, locator, address, and header layer here is complete
-// without them. Go's nostr.Keyer injection becomes nostr.KeySigner.
+// RollAccess itself lives in concord.community (Go: community
+// RollAccess over Access); the Vac citation rides RekeyRumor below.
+// Go's nostr.Keyer injection becomes nostr.KeySigner.
 namespace concord.rekey
 
 /// The rekey-blob rumor kind (CORD-06 §1).
@@ -582,7 +581,6 @@ pub fn channel_rekey_read_view(prior_root: [u8; 32], channel_id: [u8; 32], new_e
 
 /// A kind-3303 rumor the Rotator publishes at the rekey address:
 /// per-recipient blobs plus chunk/continuity tags (CORD-06 §1).
-/// The Vac citation is deferred with the community fold (Phase 5).
 pub struct RekeyRumor {
     /// The rotator's real key (the seal's npub).
     pub rotator: nostr.PubKey,
@@ -593,6 +591,9 @@ pub struct RekeyRumor {
     pub prev_key: [u8; 32],
     pub blobs: Vec<WrappedBlob>,
     pub chunk_size: i64,
+    /// The authority citation every chunk carries (CORD-04 §1);
+    /// None for an owner rotation.
+    pub vac: Option<concord.community.Vac>,
     /// Marks a base rotation as a Severing Refounding (CORD-06 §3):
     /// every chunk carries ["sever","1"] so no chunk can launder it
     /// away.
@@ -602,7 +603,7 @@ pub struct RekeyRumor {
 /// Renders the chunked 3303 rumors. Every chunk shares the same
 /// continuity fields and is correlated by the rotator's sealed
 /// npub, so two concurrent rotators never merge (CORD-06 §2)
-/// (Go: RekeyRumor.Build, minus the Vac tag).
+/// (Go: RekeyRumor.Build).
 pub fn RekeyRumor.build(r: RekeyRumor, created_at: nostr.Timestamp) -> Vec<nostr.Event> fails { Error } {
     if r.blobs.len() == 0u64 { fail .Invalid }
     if r.new_epoch == 0u64 || r.prev_epoch != r.new_epoch - 1u64 { fail .Invalid }
@@ -635,6 +636,10 @@ pub fn RekeyRumor.build(r: RekeyRumor, created_at: nostr.Timestamp) -> Vec<nostr
         evt.created_at = created_at
         evt.content = marshal_wrapped_blobs(slice_blobs)
         evt.tags = rekey_tags(r.scope_id, r.new_epoch, r.prev_epoch, commit, i + 1u64, n)
+        match r.vac.clone() {
+            .Some(vac) => evt.tags.items.push(vac.tag()),
+            .None => {}
+        }
         if r.sever {
             evt.tags.items.push(nostr.Tag { items: ["sever".clone(), "1".clone()] })
         }
@@ -661,6 +666,9 @@ pub struct RekeyHeader {
     pub prev_commit: [u8; 32],
     pub chunk_index: i64,
     pub chunk_count: i64,
+    /// The authority citation; None when the owner acted or the
+    /// citation was malformed (lenient read, CORD-04 §1).
+    pub vac: Option<concord.community.Vac>,
     /// Marks a base rotation as a containment: every link creator
     /// should retire the public links they minted before the new
     /// epoch (CORD-06 §3). Meaningless on a Channel-scoped
@@ -670,9 +678,9 @@ pub struct RekeyHeader {
 
 /// Verifies and parses a 3303 rumor's tags and blobs. The
 /// continuity fields must be present and the epochs contiguous
-/// (Go: ParseRekeyRumor, minus Vac). A `vac` tag is tolerated as
-/// absent: malformed citations read as absent in Go too, and a
-/// non-owner rotation without a valid vac waits.
+/// (Go: ParseRekeyRumor). A malformed `vac` citation reads as
+/// absent (CORD-04 §1): a non-owner rotation without a valid vac
+/// waits, exactly as one citing a Grant not yet synced does.
 pub fn parse_rekey_rumor(rumor: nostr.Event) -> (RekeyHeader, Vec<WrappedBlob>) fails { Error } {
     if rumor.kind != KindRekey || !rumor.check_id() { fail .Blob }
     let header = RekeyHeader {
@@ -682,6 +690,7 @@ pub fn parse_rekey_rumor(rumor: nostr.Event) -> (RekeyHeader, Vec<WrappedBlob>) 
         prev_commit: [0u8; 32],
         chunk_index: 0i64,
         chunk_count: 0i64,
+        vac: .None,
         sever: false,
     }
     let chunk_index: u64 = 0u64
@@ -725,6 +734,12 @@ pub fn parse_rekey_rumor(rumor: nostr.Event) -> (RekeyHeader, Vec<WrappedBlob>) 
             "sever" => {
                 if tag.items[1] != "1" { fail .Blob }
                 header.sever = true
+            }
+            "vac" => {
+                match concord.community.parse_vac_lenient(tag.clone()) {
+                    .Some(vac) => header.vac = .Some(vac),
+                    .None => {}
+                }
             }
             _ => {}
         }
