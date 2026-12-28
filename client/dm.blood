@@ -396,8 +396,9 @@ priv fn touch_dm_thread(account: nostr.PubKey, peer: nostr.PubKey, records: Vec<
 }
 
 /// Persists one decoded message and its thread summary,
-/// reporting fresh=false when already stored (Go: recordDm,
-/// minus invite-link aggregation).
+/// reporting fresh=false when already stored (Go: recordDm).
+/// Incoming messages also aggregate any invite links they
+/// carry into the received-invite inbox (best-effort).
 pub fn Client.record_dm(c: Client, account: nostr.PubKey, msg: concord.dm.Message) -> (DmMessage, bool) needs { concord.store.Store } fails { Error, concord.store.Error } {
     let peer = msg.peer(account)
     if peer == nostr.ZeroPK {
@@ -427,6 +428,9 @@ pub fn Client.record_dm(c: Client, account: nostr.PubKey, msg: concord.dm.Messag
     }
     save_dm_messages(account, peer, kept.clone())?
     touch_dm_thread(account, peer, kept, out.clone())?
+    if !out.outgoing {
+        record_received_invite(account, out.author, out.at, out.content.clone())
+    }
     (out, true)
 }
 

@@ -1,0 +1,874 @@
+// Received-invite inbox: link scanning from chat/DM content
+// and Direct Invite records. Ported from
+// ../concord-go/client/inbox_invites.go.
+//
+// Blood adaptation: records persist as one JSON array blob
+// (Go-compatible field order and omitempty rules) decoded with
+// the balanced-span scanner; failures fold to empty lists
+// (best-effort, like the record hooks in Go). The Direct
+// Invite recording hook needs the DM live loop, which rides
+// the Run driver slice; record_received_direct_invite is ready
+// for it. Token normalization trims ASCII whitespace plus the
+// Go cutsets by codepoint.
+namespace concord.client
+
+/// InviteKindLink: a shareable invite link found in a message.
+pub const InviteKindLink: str = "link"
+
+/// InviteKindDirect: a Direct Invite giftwrapped to the account.
+pub const InviteKindDirect: str = "direct"
+
+/// One invite the account received (Go: ReceivedInvite).
+/// direct carries the bundle of a direct invite (None for a
+/// link invite); it is never sent to a frontend, join uses it
+/// in-process.
+pub struct ReceivedInvite {
+    pub id: str,
+    pub kind: str,
+    pub link: str,
+    pub locator: str,
+    pub fragment: str,
+    pub signer: nostr.PubKey,
+    pub relays: Vec<str>,
+    pub from: nostr.PubKey,
+    pub at: concord.wire.Millis,
+    pub handled: bool,
+    pub name: str,
+    pub label: str,
+    pub description: str,
+    pub icon: Option<concord.community.MediaPointer>,
+    pub banner: Option<concord.community.MediaPointer>,
+    pub expires_at: i64,
+    pub direct: Option<concord.invite.Bundle>,
+}
+
+priv struct ReceivedRecord {
+    pub id: str,
+    pub kind: str,
+    pub link: str,
+    pub locator: str,
+    pub fragment: str,
+    pub signer: str,
+    pub relays: Vec<str>,
+    pub from: str,
+    pub at: i64,
+    pub handled: bool,
+    pub name: str,
+    pub label: str,
+    pub description: str,
+    pub icon: Option<concord.community.MediaPointer>,
+    pub banner: Option<concord.community.MediaPointer>,
+    pub expires_at: i64,
+    pub bundle_raw: str,
+}
+
+/// Blob key of the account's received invites (Go:
+/// receivedInvitesKey).
+pub fn received_invites_key(account: nostr.PubKey) -> str {
+    "concord/invites/${account.hex()}".clone()
+}
+
+priv fn invite_codepoints(s: str) -> Vec<u32> {
+    // Manual UTF-8 decode: .chars() yields the refined Char
+    // type, which does not widen to plain u32 for storage.
+    let out: Vec<u32> = []
+    let b: [u8] = s.clone()
+    let i = 0u64
+    while i < b.len() {
+        let lead = b[i].to_u32()
+        if lead < 0x80u32 {
+            out.push(lead)
+            i += 1u64
+        } else if lead < 0xE0u32 && i + 1u64 < b.len() {
+            out.push(((lead & 0x1Fu32) << 6u32) | (b[i + 1u64].to_u32() & 0x3Fu32))
+            i += 2u64
+        } else if lead < 0xF0u32 && i + 2u64 < b.len() {
+            out.push(((lead & 0x0Fu32) << 12u32) | ((b[i + 1u64].to_u32() & 0x3Fu32) << 6u32) | (b[i + 2u64].to_u32() & 0x3Fu32))
+            i += 3u64
+        } else if i + 3u64 < b.len() {
+            out.push(((lead & 0x07u32) << 18u32) | ((b[i + 1u64].to_u32() & 0x3Fu32) << 12u32) | ((b[i + 2u64].to_u32() & 0x3Fu32) << 6u32) | (b[i + 3u64].to_u32() & 0x3Fu32))
+            i += 4u64
+        } else {
+            out.push(lead)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn invite_push_utf8(bytes: Vec<u8>, cp: u32) -> Vec<u8> {
+    let out = bytes.clone()
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push(0xC0u8 | (cp >> 6u32).to_u8())
+        out.push(0x80u8 | (cp & 0x3Fu32).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push(0xE0u8 | (cp >> 12u32).to_u8())
+        out.push(0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8())
+        out.push(0x80u8 | (cp & 0x3Fu32).to_u8())
+    } else {
+        out.push(0xF0u8 | (cp >> 18u32).to_u8())
+        out.push(0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8())
+        out.push(0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8())
+        out.push(0x80u8 | (cp & 0x3Fu32).to_u8())
+    }
+    out
+}
+
+priv fn invite_from_codepoints(cps: Vec<u32>) -> str {
+    let bytes: Vec<u8> = []
+    for cp in cps.clone() {
+        bytes = invite_push_utf8(bytes.clone(), cp)
+    }
+    let text: str = try { std.text.from_utf8(bytes)? } catch {
+        _ => "".clone(),
+    }
+    text
+}
+
+priv fn invite_cp_in(cps: Vec<u32>, cp: u32) -> bool {
+    for c in cps.clone() {
+        if c == cp {
+            return true
+        }
+    }
+    false
+}
+
+priv fn invite_find_cps(haystack: Vec<u32>, needle: Vec<u32>, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 || haystack.len() < needle.len() {
+        return .None
+    }
+    let i = from
+    while i + needle.len() <= haystack.len() {
+        let matched = true
+        let k = 0u64
+        while k < needle.len() {
+            if haystack[i + k] != needle[k] {
+                matched = false
+            }
+            k += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Isolates one invite token from a whitespace-delimited
+/// field (Go: normalizeInviteToken). Prose can sit directly
+/// against a link without a space, so a leading sentence
+/// prefix and a trailing non-fragment run are cut away; the
+/// fragment ends at the base64url alphabet.
+priv fn normalize_invite_token(raw: str) -> str {
+    let trimmed = disc_trim(raw.clone())
+    let cps = invite_codepoints(trimmed.clone())
+    let left_cut = invite_codepoints("([{\"'「『【〔〈《".clone())
+    let right_cut = invite_codepoints(".,;:!?)]}\"'、。，．；：！？」』】〕〉》）］｝".clone())
+    let start = 0u64
+    let end = cps.len()
+    while start < end && invite_cp_in(left_cut.clone(), cps[start]) {
+        start += 1u64
+    }
+    while end > start && invite_cp_in(right_cut.clone(), cps[end - 1u64]) {
+        end -= 1u64
+    }
+    cps = cps.slice(start, end)
+    match invite_find_cps(cps.clone(), invite_codepoints("https://".clone()), 0u64) {
+        .Some(i) => cps = cps.slice(i, cps.len()),
+        .None => {
+            match invite_find_cps(cps.clone(), invite_codepoints("http://".clone()), 0u64) {
+                .Some(i) => cps = cps.slice(i, cps.len()),
+                .None => {
+                    match invite_find_cps(cps.clone(), invite_codepoints("naddr1".clone()), 1u64) {
+                        .Some(i) => cps = cps.slice(i, cps.len()),
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    let hash_idx: Option<u64> = .None
+    let hi = cps.len()
+    while hi > 0u64 {
+        hi -= 1u64
+        if cps[hi] == 35u32 {
+            hash_idx = .Some(hi)
+            break
+        }
+    }
+    match hash_idx {
+        .Some(h) => {
+            let end2 = h + 1u64
+            while end2 < cps.len() {
+                let c = cps[end2]
+                let is_frag = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 95u32
+                if !is_frag {
+                    break
+                }
+                end2 += 1u64
+            }
+            cps = cps.slice(0u64, end2)
+        }
+        .None => {}
+    }
+    invite_from_codepoints(cps.clone())
+}
+
+/// Extracts the invite links embedded in arbitrary message
+/// text (Go: InviteLinks). A token counts only when both its
+/// locator and fragment parse.
+pub fn invite_links(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let fields: Vec<str> = []
+    let cur: Vec<u8> = []
+    let b: [u8] = text
+    let i = 0u64
+    while i <= b.len() {
+        let at_end = i == b.len()
+        if at_end || b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8 {
+            if cur.len() != 0u64 {
+                let field: str = try { std.text.from_utf8(cur.clone())? } catch {
+                    _ => "".clone(),
+                }
+                if field.len() != 0u64 {
+                    fields.push(field.clone())
+                }
+                cur = []
+            }
+        } else {
+            cur.push(b[i])
+        }
+        i += 1u64
+    }
+    for raw in fields.clone() {
+        let token = normalize_invite_token(raw.clone())
+        if token.len() == 0u64 {
+            continue
+        }
+        let dup = false
+        for prior in out.clone() {
+            if prior == token {
+                dup = true
+            }
+        }
+        if dup || !token.contains("#".clone()) {
+            continue
+        }
+        let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(token.clone())?) } catch {
+            _ => .None,
+        }
+        let (locator, fragment) = match parsed {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let loc_ok: bool = try { concord.invite.parse_locator(locator.clone())?; true } catch {
+            _ => false,
+        }
+        if !loc_ok || fragment.len() == 0u64 {
+            continue
+        }
+        out.push(token.clone())
+    }
+    out
+}
+
+priv fn invite_str_field(first: bool, key: str, value: str) -> str {
+    if value.len() == 0u64 {
+        return "".clone()
+    }
+    if first {
+        "\"${key}\":\"${json_escape(value.clone())}\"".clone()
+    } else {
+        ",\"${key}\":\"${json_escape(value.clone())}\"".clone()
+    }
+}
+
+priv fn received_records_encode(records: Vec<ReceivedRecord>) -> Vec<u8> {
+    let out = "[".clone()
+    let first_rec = true
+    for rec in records.clone() {
+        if !first_rec {
+            out.push(",".clone())
+        }
+        first_rec = false
+        out.push("{".clone())
+        let first_field = true
+        out.push(invite_str_field(first_field, "id".clone(), rec.id.clone()))
+        if rec.id.len() != 0u64 { first_field = false }
+        out.push(invite_str_field(first_field, "kind".clone(), rec.kind.clone()))
+        if rec.kind.len() != 0u64 { first_field = false }
+        out.push(invite_str_field(first_field, "link".clone(), rec.link.clone()))
+        if rec.link.len() != 0u64 { first_field = false }
+        out.push(invite_str_field(first_field, "locator".clone(), rec.locator.clone()))
+        if rec.locator.len() != 0u64 { first_field = false }
+        out.push(invite_str_field(first_field, "fragment".clone(), rec.fragment.clone()))
+        if rec.fragment.len() != 0u64 { first_field = false }
+        out.push(invite_str_field(first_field, "signer".clone(), rec.signer.clone()))
+        if rec.signer.len() != 0u64 { first_field = false }
+        if rec.relays.len() != 0u64 {
+            if !first_field {
+                out.push(",".clone())
+            }
+            out.push("\"relays\":[".clone())
+            let first_relay = true
+            for r in rec.relays.clone() {
+                if !first_relay {
+                    out.push(",".clone())
+                }
+                out.push("\"${json_escape(r.clone())}\"".clone())
+                first_relay = false
+            }
+            out.push("]".clone())
+            first_field = false
+        }
+        out.push(invite_str_field(first_field, "from".clone(), rec.from.clone()))
+        if rec.from.len() != 0u64 { first_field = false }
+        if !first_field {
+            out.push(",".clone())
+        }
+        out.push("\"at\":${rec.at}".clone())
+        first_field = false
+        if rec.handled {
+            out.push(",\"handled\":true".clone())
+        }
+        out.push(invite_str_field(first_field, "name".clone(), rec.name.clone()))
+        if rec.name.len() != 0u64 { first_field = false }
+        out.push(invite_str_field(first_field, "label".clone(), rec.label.clone()))
+        if rec.label.len() != 0u64 { first_field = false }
+        out.push(invite_str_field(first_field, "description".clone(), rec.description.clone()))
+        if rec.description.len() != 0u64 { first_field = false }
+        match rec.icon.clone() {
+            .Some(ptr) => {
+                if !first_field {
+                    out.push(",".clone())
+                }
+                out.push("\"icon\":${invite_media_pointer_json(ptr.clone())}".clone())
+                first_field = false
+            }
+            .None => {}
+        }
+        match rec.banner.clone() {
+            .Some(ptr) => {
+                if !first_field {
+                    out.push(",".clone())
+                }
+                out.push("\"banner\":${invite_media_pointer_json(ptr.clone())}".clone())
+                first_field = false
+            }
+            .None => {}
+        }
+        if rec.expires_at != 0i64 {
+            if !first_field {
+                out.push(",".clone())
+            }
+            out.push("\"expires_at\":${rec.expires_at}".clone())
+            first_field = false
+        }
+        if rec.bundle_raw.len() != 0u64 {
+            if !first_field {
+                out.push(",".clone())
+            }
+            out.push("\"bundle\":${rec.bundle_raw.clone()}".clone())
+            first_field = false
+        }
+        out.push("}".clone())
+    }
+    out.push("]".clone())
+    str_to_bytes(out.clone())
+}
+
+priv fn invite_media_pointer_json(p: concord.community.MediaPointer) -> str {
+    "{\"url\":\"${json_escape(p.url.clone())}\",\"key\":\"${json_escape(p.key.clone())}\",\"nonce\":\"${json_escape(p.nonce.clone())}\",\"hash\":\"${json_escape(p.hash.clone())}\"}".clone()
+}
+
+priv fn invite_media_pointer_of(span: str) -> Option<concord.community.MediaPointer> {
+    let trimmed = disc_trim(span.clone())
+    if trimmed.len() == 0u64 || trimmed == "null" {
+        return .None
+    }
+    let fields = parse_flat_object(trimmed.clone())
+    let url = jstr(fields.clone(), "url".clone())
+    if url.len() == 0u64 {
+        return .None
+    }
+    .Some(concord.community.MediaPointer {
+        url: url,
+        key: jstr(fields.clone(), "key".clone()),
+        nonce: jstr(fields.clone(), "nonce".clone()),
+        hash: jstr(fields.clone(), "hash".clone()),
+    })
+}
+
+priv fn received_get_str(span: str, key: str) -> str {
+    match fold_envelope_field(span.clone(), key.clone()) {
+        .Some(raw) => match fold_envelope_unquote(raw.clone()) {
+            .Some(v) => v,
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+priv fn received_record_of(span: str) -> ReceivedRecord {
+    let relays: Vec<str> = []
+    match fold_envelope_field(span.clone(), "relays".clone()) {
+        .Some(raw_span) => {
+            let rb: [u8] = raw_span.clone()
+            let i = 0u64
+            while i < rb.len() {
+                match held_find(rb, [34u8], i) {
+                    .Some(q) => {
+                        match held_scan_string(rb, q) {
+                            .Some((value, after)) => {
+                                relays.push(value.clone())
+                                i = after
+                            }
+                            .None => break,
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+    let at_secs: i64 = match fold_envelope_field(span.clone(), "at".clone()) {
+        .Some(raw_at) => match fold_parse_i64(raw_at.clone()) {
+            .Some(n) => n,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+    let expires_at: i64 = match fold_envelope_field(span.clone(), "expires_at".clone()) {
+        .Some(raw_exp) => match fold_parse_i64(raw_exp.clone()) {
+            .Some(n) => n,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+    let handled = match fold_envelope_field(span.clone(), "handled".clone()) {
+        .Some(raw_h) => disc_trim(raw_h.clone()) == "true",
+        .None => false,
+    }
+    ReceivedRecord {
+        id: received_get_str(span.clone(), "id".clone()),
+        kind: received_get_str(span.clone(), "kind".clone()),
+        link: received_get_str(span.clone(), "link".clone()),
+        locator: received_get_str(span.clone(), "locator".clone()),
+        fragment: received_get_str(span.clone(), "fragment".clone()),
+        signer: received_get_str(span.clone(), "signer".clone()),
+        relays: relays,
+        from: received_get_str(span.clone(), "from".clone()),
+        at: at_secs,
+        handled: handled,
+        name: received_get_str(span.clone(), "name".clone()),
+        label: received_get_str(span.clone(), "label".clone()),
+        description: received_get_str(span.clone(), "description".clone()),
+        icon: match fold_envelope_field(span.clone(), "icon".clone()) {
+            .Some(raw_icon) => invite_media_pointer_of(raw_icon.clone()),
+            .None => .None,
+        },
+        banner: match fold_envelope_field(span.clone(), "banner".clone()) {
+            .Some(raw_banner) => invite_media_pointer_of(raw_banner.clone()),
+            .None => .None,
+        },
+        expires_at: expires_at,
+        bundle_raw: match fold_envelope_field(span.clone(), "bundle".clone()) {
+            .Some(raw_bundle) => raw_bundle.clone(),
+            .None => "".clone(),
+        },
+    }
+}
+
+priv fn fold_parse_i64(s: str) -> Option<i64> {
+    let t = disc_trim(s.clone())
+    if t.len() == 0u64 {
+        return .None
+    }
+    let b: [u8] = t
+    let neg = b[0u64] == 45u8
+    let start = if neg { 1u64 } else { 0u64 }
+    if start >= b.len() {
+        return .None
+    }
+    let value = 0u64
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        value = value * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    if neg {
+        .Some(0i64 - value.to_i64())
+    } else {
+        .Some(value.to_i64())
+    }
+}
+
+priv fn load_received_records(account: nostr.PubKey) -> Vec<ReceivedRecord> needs { concord.store.Store } {
+    let out: Vec<ReceivedRecord> = []
+    let raw_opt: Option<Vec<u8>> = try { concord.store.Store.blob(received_invites_key(account))? } catch {
+        _ => .None,
+    }
+    let raw = match raw_opt {
+        .Some(b) => b,
+        .None => return out,
+    }
+    let text: str = try { std.text.from_utf8(raw.clone())? } catch {
+        _ => return out,
+    }
+    let b: [u8] = text.clone()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 123u8 {
+            let end = fold_value_end(b, i)
+            if end <= i {
+                break
+            }
+            let span_bytes: Vec<u8> = []
+            let j = i
+            while j < end {
+                span_bytes.push(b[j])
+                j += 1u64
+            }
+            let span: str = try { std.text.from_utf8(span_bytes)? } catch {
+                _ => "".clone(),
+            }
+            if span.len() != 0u64 {
+                out.push(received_record_of(span.clone()))
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn save_received_records(account: nostr.PubKey, records: Vec<ReceivedRecord>) -> bool needs { concord.store.Store } {
+    let stored: bool = try { concord.store.Store.put_blob(received_invites_key(account), received_records_encode(records.clone()))?; true } catch {
+        _ => false,
+    }
+    stored
+}
+
+/// Scans content for invite links and records any new ones
+/// (Go: recordReceivedInvite). Best-effort and idempotent by
+/// link; a newer sighting refreshes time/sender but never
+/// clears the handled flag.
+pub fn record_received_invite(account: nostr.PubKey, from: nostr.PubKey, at: concord.wire.Millis, content: str) -> () needs { concord.store.Store } {
+    let links = invite_links(content.clone())
+    if links.len() == 0u64 {
+        return ()
+    }
+    let records = load_received_records(account)
+    let changed = false
+    for link in links.clone() {
+        let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(link.clone())?) } catch {
+            _ => .None,
+        }
+        let (locator, fragment) = match parsed {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let loc: Option<(nostr.PubKey, Vec<str>)> = try { .Some(concord.invite.parse_locator(locator.clone())?) } catch {
+            _ => .None,
+        }
+        let (signer, relays) = match loc {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let existing: Option<u64> = .None
+        let i = 0u64
+        while i < records.len() {
+            if records[i].link == link {
+                existing = .Some(i)
+            }
+            i += 1u64
+        }
+        match existing {
+            .Some(idx) => {
+                if at.v > records[idx].at {
+                    records[idx].at = at.v
+                    records[idx].from = from.hex()
+                    changed = true
+                }
+            }
+            .None => {
+                records.push(ReceivedRecord {
+                    id: link.clone(),
+                    kind: InviteKindLink.clone(),
+                    link: link.clone(),
+                    locator: locator.clone(),
+                    fragment: fragment.clone(),
+                    signer: signer.hex(),
+                    relays: relays.clone(),
+                    from: from.hex(),
+                    at: at.v,
+                    handled: false,
+                    name: "".clone(),
+                    label: "".clone(),
+                    description: "".clone(),
+                    icon: .None,
+                    banner: .None,
+                    expires_at: 0i64,
+                    bundle_raw: "".clone(),
+                })
+                changed = true
+            }
+        }
+    }
+    if changed {
+        let _saved = save_received_records(account, records.clone())
+    }
+}
+
+priv fn set_direct_preview(rec: ReceivedRecord, bundle: concord.invite.Bundle) -> ReceivedRecord {
+    let out = rec.clone()
+    out.name = bundle.name.clone()
+    out.label = bundle.label.clone()
+    out.description = bundle.description.clone()
+    out.icon = bundle.icon.clone()
+    out.banner = bundle.banner.clone()
+    out.expires_at = bundle.expires_at
+    out
+}
+
+/// Records a Direct Invite opened from a giftwrap (Go:
+/// recordReceivedDirectInvite). Idempotent by community id.
+pub fn record_received_direct_invite(account: nostr.PubKey, inviter: nostr.PubKey, at: concord.wire.Millis, bundle: concord.invite.Bundle) -> () needs { concord.store.Store } {
+    let id = persist_hex32(bundle.community_id)
+    let encoded = bundle.encode()
+    let records = load_received_records(account)
+    let i = 0u64
+    while i < records.len() {
+        if records[i].id == id || (records[i].id.len() == 0u64 && records[i].link == id) {
+            if at.v > records[i].at {
+                records[i].at = at.v
+                records[i].from = inviter.hex()
+                records[i].bundle_raw = encoded.clone()
+                records[i] = set_direct_preview(records[i].clone(), bundle.clone())
+                let _saved = save_received_records(account, records.clone())
+            }
+            return ()
+        }
+        i += 1u64
+    }
+    let fresh = ReceivedRecord {
+        id: id.clone(),
+        kind: InviteKindDirect.clone(),
+        link: "".clone(),
+        locator: "".clone(),
+        fragment: "".clone(),
+        signer: "".clone(),
+        relays: [],
+        from: inviter.hex(),
+        at: at.v,
+        handled: false,
+        name: "".clone(),
+        label: "".clone(),
+        description: "".clone(),
+        icon: .None,
+        banner: .None,
+        expires_at: 0i64,
+        bundle_raw: encoded.clone(),
+    }
+    records.push(set_direct_preview(fresh.clone(), bundle.clone()))
+    let _saved = save_received_records(account, records.clone())
+}
+
+/// The account's received invites, newest first (Go:
+/// ReceivedInvites). Records with an unparseable signer or a
+/// corrupt direct bundle are skipped.
+pub fn Client.received_invites(c: Client, account: nostr.PubKey) -> Vec<ReceivedInvite> needs { nostr.Shim, concord.store.Store } {
+    let records = load_received_records(account)
+    let out: Vec<ReceivedInvite> = []
+    for rec in records.clone() {
+        let id = if rec.id.len() != 0u64 {
+            rec.id.clone()
+        } else {
+            rec.link.clone()
+        }
+        let kind = if rec.kind.len() != 0u64 {
+            rec.kind.clone()
+        } else {
+            InviteKindLink.clone()
+        }
+        let signer: nostr.PubKey = if rec.signer.len() != 0u64 {
+            match cli_hex_pubkey(rec.signer.clone()) {
+                .Some(pk) => pk,
+                .None => continue,
+            }
+        } else {
+            nostr.ZeroPK
+        }
+        let from: nostr.PubKey = match cli_hex_pubkey(rec.from.clone()) {
+            .Some(pk) => pk,
+            .None => nostr.ZeroPK,
+        }
+        let inv = ReceivedInvite {
+            id: id.clone(),
+            kind: kind.clone(),
+            link: rec.link.clone(),
+            locator: rec.locator.clone(),
+            fragment: rec.fragment.clone(),
+            signer: signer,
+            relays: rec.relays.clone(),
+            from: from,
+            at: concord.wire.Millis { v: rec.at },
+            handled: rec.handled,
+            name: rec.name.clone(),
+            label: rec.label.clone(),
+            description: rec.description.clone(),
+            icon: rec.icon.clone(),
+            banner: rec.banner.clone(),
+            expires_at: rec.expires_at,
+            direct: .None,
+        }
+        if kind == InviteKindDirect && rec.bundle_raw.len() != 0u64 {
+            let bundle: Option<concord.invite.Bundle> = try { .Some(concord.invite.parse_bundle(rec.bundle_raw.clone())?) } catch {
+                _ => .None,
+            }
+            let bundle = match bundle {
+                .Some(b) => b,
+                .None => continue,
+            }
+            inv.direct = .Some(bundle.clone())
+            if inv.name.len() == 0u64 {
+                inv.name = bundle.name.clone()
+                inv.label = bundle.label.clone()
+                inv.description = bundle.description.clone()
+                inv.icon = bundle.icon.clone()
+                inv.banner = bundle.banner.clone()
+                inv.expires_at = bundle.expires_at
+            }
+        }
+        out.push(inv.clone())
+    }
+    // Stable insertion sort: At desc, then ID asc.
+    let i = 1u64
+    while i < out.len() {
+        let key_row = out[i].clone()
+        let j = i
+        while j > 0u64 && received_before(key_row.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key_row
+        i += 1u64
+    }
+    let _ = c
+    out
+}
+
+priv fn cli_hex_pubkey(s: str) -> Option<nostr.PubKey> needs { nostr.Shim } {
+    let parsed: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex(s.clone())?) } catch {
+        _ => .None,
+    }
+    parsed
+}
+
+priv fn received_before(a: ReceivedInvite, b: ReceivedInvite) -> bool {
+    if a.at.v != b.at.v {
+        return a.at.v > b.at.v
+    }
+    a.id < b.id
+}
+
+/// Joins the community of a stored received invite by its ID
+/// (Go: JoinReceivedInvite). A link invite resolves over the
+/// network first; a direct invite carries its bundle locally.
+pub fn Client.join_received_invite(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, id: str, at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    let records = load_received_records(account)
+    for rec in records.clone() {
+        let rec_id = if rec.id.len() != 0u64 {
+            rec.id.clone()
+        } else {
+            rec.link.clone()
+        }
+        if rec_id != id {
+            continue
+        }
+        if rec.kind == InviteKindDirect {
+            if rec.bundle_raw.len() == 0u64 {
+                return false
+            }
+            let bundle: Option<concord.invite.Bundle> = try { .Some(concord.invite.parse_bundle(rec.bundle_raw.clone())?) } catch {
+                _ => .None,
+            }
+            let bundle = match bundle {
+                .Some(b) => b,
+                .None => return false,
+            }
+            let can: bool = try { bundle.can_join(at.v)?; true } catch {
+                _ => false,
+            }
+            if !can {
+                return false
+            }
+            let joined: bool = try { c.join(mut pool, config.clone(), account, bundle.clone(), at, signer.clone(), timeout_ms)?; true } catch {
+                _ => false,
+            }
+            return joined
+        }
+        if rec.link.len() == 0u64 {
+            return false
+        }
+        let bundle: Option<concord.invite.Bundle> = resolve_link(mut pool, relays.clone(), config.clone(), rec.link.clone(), timeout_ms)
+        let bundle = match bundle {
+            .Some(b) => b,
+            .None => return false,
+        }
+        let joined: bool = try { c.join(mut pool, config.clone(), account, bundle.clone(), at, signer.clone(), timeout_ms)?; true } catch {
+            _ => false,
+        }
+        return joined
+    }
+    false
+}
+
+/// Records that the user opened (or joined) an invite, by ID
+/// (Go: MarkInviteHandled). Returns whether a record matched.
+pub fn Client.mark_invite_handled(c: Client, account: nostr.PubKey, id: str, handled: bool) -> bool needs { concord.store.Store } {
+    let want = disc_trim(id.clone())
+    let records = load_received_records(account)
+    let i = 0u64
+    while i < records.len() {
+        if records[i].id == want || records[i].link == want {
+            if records[i].handled == handled {
+                return true
+            }
+            records[i].handled = handled
+            return save_received_records(account, records.clone())
+        }
+        i += 1u64
+    }
+    let _ = c
+    false
+}
+
+/// Drops an invite from the account's list by ID (Go:
+/// ForgetReceivedInvite). Returns whether one was removed.
+pub fn Client.forget_received_invite(c: Client, account: nostr.PubKey, id: str) -> bool needs { concord.store.Store } {
+    let records = load_received_records(account)
+    let kept: Vec<ReceivedRecord> = []
+    let removed = false
+    for rec in records.clone() {
+        if rec.id == id || rec.link == id {
+            removed = true
+        } else {
+            kept.push(rec.clone())
+        }
+    }
+    if !removed {
+        return false
+    }
+    save_received_records(account, kept.clone())
+}

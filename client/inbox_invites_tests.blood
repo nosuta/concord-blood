@@ -1,0 +1,281 @@
+// Received-invite inbox tests: link extraction vectors, the
+// record/list/handled/forget aggregate flow (including the DM
+// aggregation hook), Direct Invite preview records, and reads
+// of Go-written blobs. Adapted from
+// ../concord-go/client/inbox_invites_test.go.
+namespace concord.client
+
+priv fn ii_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn ii_id(first: u8) -> nostr.ID {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.ID.from_slice(bytes) ?? nostr.ID.zero()
+}
+
+priv fn ii_link(signer: nostr.PubKey) -> str {
+    concord.invite.link("https://app.example".clone(), signer, ["wss://relay.example".clone()], "ABCDEF".clone())
+}
+
+priv fn ii_bundle(community_id: [u8; 32], name: str) -> concord.invite.Bundle needs { nostr.Shim } {
+    let owner = ii_key(7u8).public_key()
+    concord.invite.Bundle {
+        community_id: community_id,
+        owner: owner,
+        owner_salt: ii_id(0x33u8).bytes,
+        community_root: ii_id(0x44u8).bytes,
+        root_epoch: 2u64,
+        control_pk: .Some(ii_key(8u8).public_key()),
+        channels: [concord.invite.Channel { id: ii_id(0x55u8).bytes, key: ii_id(0x66u8).bytes, epoch: 1u64, name: "general".clone() }],
+        relays: ["wss://relay.example".clone()],
+        name: name.clone(),
+        icon: .Some(concord.community.MediaPointer { url: "https://example.com/icon.png".clone(), key: "aa".clone(), nonce: "bb".clone(), hash: "cc".clone() }),
+        banner: .None,
+        description: "desc".clone(),
+        expires_at: 0i64,
+        creator: .Some(ii_key(9u8).public_key()),
+        label: "Reddit".clone(),
+        hints: [],
+    }
+}
+
+test "invite links extraction" {
+    provide { nostr.Shim } {
+        let signer = ii_key(1u8).public_key()
+        let link = ii_link(signer)
+        let got = invite_links("hey, join us at ${link} please!".clone())
+        assert got.len() == 1u64
+        assert got[0u64] == link
+        // Japanese prose directly against the URL with no
+        // space: prefix and suffix are cut at the scheme and
+        // at the fragment alphabet end.
+        let jp = invite_links("参加はこちら${link}です".clone())
+        assert jp.len() == 1u64
+        assert jp[0u64] == link
+        let quoted = invite_links("「${link}」。".clone())
+        assert quoted.len() == 1u64
+        assert quoted[0u64] == link
+        // Legacy malformed base (/?#/invite/...): the last '#'
+        // delimits the token and ParseLink repairs the route
+        // behind the first one.
+        let rest = link[27u64..link.len()].clone()
+        let broken = "http://localhost:9999/?#/invite/${rest}".clone()
+        let legacy = invite_links(broken.clone())
+        assert legacy.len() == 1u64
+        assert legacy[0u64] == broken
+        // A plain URL and a bare hex pubkey are not invites.
+        let none = invite_links("see https://example.com/foo#bar and ${signer.hex()}".clone())
+        assert none.len() == 0u64
+        // Duplicates collapse.
+        let dup = invite_links("${link} ${link}".clone())
+        assert dup.len() == 1u64
+    }
+}
+
+test "received invites aggregate dedupe handled forget" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let account = ii_key(1u8).public_key()
+            let from = ii_key(2u8).public_key()
+            let signer = ii_key(3u8).public_key()
+            let c = new_client(default_config())?
+            let link = ii_link(signer)
+            assert received_invites_key(account) == "concord/invites/${account.hex()}"
+
+            // An incoming DM carrying the link aggregates it.
+            let incoming = concord.dm.Message {
+                id: ii_id(1u8),
+                wrap_id: ii_id(101u8),
+                author: from,
+                recipient: account,
+                content: "join: ${link}".clone(),
+                at: concord.wire.Millis { v: 1000i64 },
+            }
+            let (_stored, fresh) = c.record_dm(account, incoming.clone())?
+            assert fresh
+            let list = c.received_invites(account)
+            assert list.len() == 1u64
+            assert list[0u64].link == link
+            assert list[0u64].id == link
+            assert list[0u64].kind == InviteKindLink
+            assert list[0u64].from == from
+            assert list[0u64].at.v == 1000i64
+            assert list[0u64].signer == signer
+            assert !list[0u64].handled
+            match list[0u64].direct.clone() {
+                .Some(_b) => { assert false },
+                .None => {}
+            }
+
+            // An outgoing DM does not aggregate its own link.
+            let outgoing = concord.dm.Message {
+                id: ii_id(2u8),
+                wrap_id: ii_id(102u8),
+                author: account,
+                recipient: from,
+                content: "see ${link}".clone(),
+                at: concord.wire.Millis { v: 1500i64 },
+            }
+            let (_stored2, fresh2) = c.record_dm(account, outgoing.clone())?
+            assert fresh2
+            assert c.received_invites(account).len() == 1u64
+
+            // A second sighting dedupes and keeps the newest time.
+            record_received_invite(account, from, concord.wire.Millis { v: 2000i64 }, link.clone())
+            let list2 = c.received_invites(account)
+            assert list2.len() == 1u64
+            assert list2[0u64].at.v == 2000i64
+
+            // An older sighting does not rewind the time.
+            record_received_invite(account, from, concord.wire.Millis { v: 500i64 }, link.clone())
+            assert c.received_invites(account)[0u64].at.v == 2000i64
+
+            assert c.mark_invite_handled(account, link.clone(), true)
+            let list3 = c.received_invites(account)
+            assert list3[0u64].handled
+
+            // A newer sighting refreshes but never clears handled.
+            record_received_invite(account, from, concord.wire.Millis { v: 3000i64 }, link.clone())
+            let list4 = c.received_invites(account)
+            assert list4.len() == 1u64
+            assert list4[0u64].handled
+            assert list4[0u64].at.v == 3000i64
+
+            assert c.forget_received_invite(account, link.clone())
+            assert c.received_invites(account).len() == 0u64
+            assert !c.forget_received_invite(account, link.clone())
+            assert !c.mark_invite_handled(account, link.clone(), true)
+        }
+    }
+}
+
+test "direct invite record preview and dedupe" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let account = ii_key(1u8).public_key()
+            let inviter = ii_key(2u8).public_key()
+            let c = new_client(default_config())?
+            let community_id = ii_id(0x42u8).bytes
+            let bundle = ii_bundle(community_id, "Testville".clone())
+
+            record_received_direct_invite(account, inviter, concord.wire.Millis { v: 1000i64 }, bundle.clone())
+            let list = c.received_invites(account)
+            assert list.len() == 1u64
+            assert list[0u64].kind == InviteKindDirect
+            assert list[0u64].id == persist_hex32(community_id)
+            assert list[0u64].from == inviter
+            assert list[0u64].name == "Testville"
+            assert list[0u64].label == "Reddit"
+            assert list[0u64].description == "desc"
+            match list[0u64].icon.clone() {
+                .Some(p) => assert p.url == "https://example.com/icon.png",
+                .None => { assert false },
+            }
+            match list[0u64].direct.clone() {
+                .Some(b) => {
+                    assert b.community_id == community_id
+                    assert b.name == "Testville"
+                }
+                .None => { assert false },
+            }
+
+            assert c.mark_invite_handled(account, persist_hex32(community_id), true)
+
+            // An older re-receipt changes nothing.
+            let renamed = ii_bundle(community_id, "Renamed".clone())
+            record_received_direct_invite(account, inviter, concord.wire.Millis { v: 500i64 }, renamed.clone())
+            let list2 = c.received_invites(account)
+            assert list2.len() == 1u64
+            assert list2[0u64].name == "Testville"
+            assert list2[0u64].at.v == 1000i64
+
+            // A newer re-receipt refreshes the preview but
+            // never clears the handled flag.
+            record_received_direct_invite(account, inviter, concord.wire.Millis { v: 2000i64 }, renamed.clone())
+            let list3 = c.received_invites(account)
+            assert list3.len() == 1u64
+            assert list3[0u64].name == "Renamed"
+            assert list3[0u64].at.v == 2000i64
+            assert list3[0u64].handled
+        }
+    }
+}
+
+test "received invites read go-written blob" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let account = ii_key(1u8).public_key()
+            let signer = ii_key(3u8).public_key()
+            let from = ii_key(2u8).public_key()
+            let c = new_client(default_config())?
+            // Go encoding/json field order with an escaped
+            // name, a legacy record with no id/kind, and a
+            // corrupt-signer record that must be skipped.
+            let blob = "[{\"id\":\"zlink\",\"kind\":\"link\",\"link\":\"zlink\",\"signer\":\"${signer.hex()}\",\"from\":\"${from.hex()}\",\"at\":5000},{\"id\":\"bad\",\"kind\":\"link\",\"signer\":\"not-hex\",\"at\":99999},{\"link\":\"legacylink\",\"at\":100,\"name\":\"A\\u003cTeam\\u003e\"},{\"id\":\"alink\",\"kind\":\"direct\",\"from\":\"${from.hex()}\",\"at\":5000}]".clone()
+            concord.store.Store.put_blob(received_invites_key(account), str_to_bytes(blob))?
+            let list = c.received_invites(account)
+            assert list.len() == 3u64
+            // Newest first; the 5000 tie sorts by ID ascending.
+            assert list[0u64].id == "alink"
+            assert list[0u64].kind == InviteKindDirect
+            assert list[1u64].id == "zlink"
+            assert list[1u64].signer == signer
+            assert list[1u64].from == from
+            // Legacy record: ID falls back to the link, kind to
+            // link, and the escaped name decodes.
+            assert list[2u64].id == "legacylink"
+            assert list[2u64].kind == InviteKindLink
+            assert list[2u64].name == "A<Team>"
+        }
+    }
+}
+
+priv fn ii_rumor(sk: nostr.SecretKey, kind: nostr.Kind, content: str, sec: i64) -> nostr.Event needs { nostr.Shim } {
+    let tags: Vec<nostr.Tag> = []
+    tags.push(concord.wire.ms(concord.wire.Millis { v: sec * 1000i64 }))
+    let e = nostr.Event.new()
+    e.kind = kind
+    e.pubkey = sk.public_key()
+    e.created_at = nostr.Timestamp { secs: sec }
+    e.content = content.clone()
+    e.tags = nostr.Tags { items: tags }
+    e.id = e.get_id()
+    e
+}
+
+test "chat ingest aggregates other members invite links" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        provide { concord.store.MemStore } {
+            let owner = ii_key(1u8)
+            let owner_pub = owner.public_key()
+            let access = concord.community.new_access(owner_pub)?
+            let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+            let c = new_client(default_config())?
+            let cid: [u8; 32] = [7u8; 32]
+            let author = ii_key(3u8)
+            let author_pub = author.public_key()
+            let signer = ii_key(4u8).public_key()
+            let link = ii_link(signer)
+            let now = concord.wire.Millis { v: 1000000i64 }
+
+            let rumor = ii_rumor(author.clone(), nostr.KindSimpleGroupChatMessage, "join ${link}".clone(), 1000i64)
+            let opened = concord.stream.Opened { wrap: rumor.clone(), seal: rumor.clone(), rumor: rumor.clone() }
+            let _emitted = s.apply_opened(concord.community.PlaneChat, cid, opened, now)?
+            let list = c.received_invites(owner_pub)
+            assert list.len() == 1u64
+            assert list[0u64].link == link
+            assert list[0u64].from == author_pub
+
+            // The account's own post does not aggregate.
+            let link2 = concord.invite.link("https://app.example".clone(), signer, ["wss://relay.example".clone()], "ZZZZZZ".clone())
+            let own = ii_rumor(owner.clone(), nostr.KindSimpleGroupChatMessage, "see ${link2}".clone(), 1001i64)
+            let opened2 = concord.stream.Opened { wrap: own.clone(), seal: own.clone(), rumor: own.clone() }
+            let _emitted2 = s.apply_opened(concord.community.PlaneChat, cid, opened2, concord.wire.Millis { v: 1001000i64 })?
+            assert c.received_invites(owner_pub).len() == 1u64
+        }
+    }
+}

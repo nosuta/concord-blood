@@ -256,6 +256,11 @@ pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Eve
     }
     if s.quiet_held {
         s.record_shown(channel_id, rumor.clone(), wrap_author)
+        // Aggregate invite links other members post (Go:
+        // Session chat ingest; best-effort, never fails).
+        if rumor.pubkey != s.account {
+            record_received_invite(s.account, rumor.pubkey, at, rumor.content.clone())
+        }
         return emitted
     }
     let (quote_id, quote_author) = quote_of(rumor.clone())
@@ -276,6 +281,11 @@ pub fn Session.apply_chat(mut s: Session, channel_id: [u8; 32], rumor: nostr.Eve
         mentions_everyone: s.state.mentions_everyone(rumor.clone()),
     }))
     s.record_shown(channel_id, rumor.clone(), wrap_author)
+    // Aggregate invite links other members post (Go:
+    // Session chat ingest; best-effort, never fails).
+    if rumor.pubkey != s.account {
+        record_received_invite(s.account, rumor.pubkey, at, rumor.content.clone())
+    }
     emitted
 }
 

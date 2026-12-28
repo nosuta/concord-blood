@@ -349,6 +349,12 @@ are this repo's gate (see AGENTS.md).
       the live inbox subscription loop rides the frontend Run
       task). pkg/join gained an inline-predicate view variant
       so client closures can capture session state.
+      Received-invite inbox landed too (`client/inbox_invites.blood`:
+      link extraction from chat/DM content with Japanese-prose
+      token normalization, Go-compatible record blob with Direct
+      Invite previews, handled/forget, join by stored ID; the
+      live DM subscription loop that recordings ride is still
+      part of the Run driver work).
 - [ ] Client APIs: community/admin/DM/invite/media/pins/typing/reactions/
       quotes — port in dependency order; Go client tests (~17k lines)
       are the spec, prioritized by wire-visible behavior. Landed so
