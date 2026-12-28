@@ -365,8 +365,14 @@ under option (B).
       genesis publish, communities, channels, members, history,
       channel-create, send, listen, help — Go's global flags and
       output formats; offline create/channel-create fold locally,
-      send still needs a relay). Remaining Go commands ride later
-      slices.
+      send still needs a relay). The remaining protocol commands
+      then landed too (channel-update/delete/move/rekey, metadata,
+      refound, dissolve, roles/grant/ban/kick, invite
+      create/list/revoke/forget, join --bundle-file), with client
+      cores for move/rotate/dissolve and live smoke verification
+      against a local relay in both directions. Still deferred:
+      discover, call (voice broker), invite --refresh/--prune and
+      join-counts, join --link/--locator resolution.
 - [x] Cross-implementation checks: communities/events created by the Go
       CLI fold identically here and vice versa (verified 2026-12-28
       against a local `nak serve` relay with env-only keys, never
