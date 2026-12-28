@@ -173,31 +173,10 @@ priv fn check_category_transition(chain: Vec<FoldEntry>, e: Edition) -> () fails
 
 priv fn channel_deleted(content: Vec<u8>) -> bool fails { Error } {
     let text = content_str(content.clone())
-    match scan_object(text.clone()) {
-        .Some(fields) => {
-            let sealed_text = match field_raw(fields.clone(), "sealed") {
-                .Some(raw) => {
-                    match decode_str(raw) {
-                        .Some(s) => s,
-                        .None => "".clone(),
-                    }
-                }
-                .None => "".clone(),
-            }
-            let is_private = match field_raw(fields.clone(), "private") {
-                .Some(raw) => raw == "true",
-                .None => false,
-            }
-            if is_private && sealed_text.len() != 0u64 {
-                return match field_raw(fields, "deleted") {
-                    .Some(raw) => raw == "true",
-                    .None => false,
-                }
-            }
-        }
-        .None => {}
+    match parse_sealed_channel(text.clone()) {
+        .Some(sealed) => sealed.deleted,
+        .None => decode_channel_metadata(text)?.deleted,
     }
-    decode_channel_metadata(text)?.deleted
 }
 
 /// Checks the edition actor against the roster. Owners need no

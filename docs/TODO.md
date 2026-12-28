@@ -181,8 +181,11 @@ are this repo's gate (see AGENTS.md).
       and sync handling, can_review_join_requests).
       The Writers ledger landed too (`writers.blood`: codec,
       active-window/cert verification, WriterPostStands, State
-      projection). Remaining: guestbook,
-      sealed channels,
+      projection), as did sealed channels (`channel_sealed.blood`:
+      sealed plain encode/open with prev replay binding, reseal,
+      State outer-metadata projection with private-epoch
+      high-water marks, and State.OpenSealedChannel).
+      Remaining: guestbook,
       compaction/refounding seed paths
       (CORD-02/06), disappearing messages. Port fold vectors
       before the fold itself. `invite` direct/list layers and

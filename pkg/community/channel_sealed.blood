@@ -1,0 +1,385 @@
+// Sealed channels. Ported from
+// ../concord-go/pkg/community/channel_sealed.go.
+//
+// The outer form of a Private Channel's metadata (CORD-03 §2): only
+// `private`, the epoch and the ciphertext are plain; the name,
+// topic, place and creator are sealed under the Channel's key.
+namespace concord.community
+
+/// The outer form of a Private Channel's metadata (Go:
+/// SealedChannel).
+@derive(Eq)
+pub struct SealedChannel {
+    pub epoch: u64,
+    pub sealed: str,
+    pub deleted: bool,
+}
+
+/// The decrypted payload. Every plain-form field except
+/// private/deleted is carried, plus `prev` (the edition's ep) so a
+/// seal cannot be replayed as a newer edition (Go: SealedPlain).
+@derive(Eq)
+pub struct SealedPlain {
+    pub name: str,
+    pub topic: str,
+    pub position: str,
+    pub category: Option<[u8; 32]>,
+    pub view: str,
+    pub custom: Map<str, str>,
+    /// Top-level fields beyond the typed ones (legacy `voice`, and
+    /// whatever a later revision adds); they ride through a seal
+    /// verbatim (CORD-03 §2).
+    pub extra: Map<str, str>,
+    pub creator: Option<[u8; 32]>,
+    pub prev: Option<[u8; 32]>,
+    /// Unix ms, set on a public-to-private conversion.
+    pub public_until: i64,
+}
+
+/// The sealed form of m: every field of the plain form except
+/// private/deleted, unknown fields included (CORD-03 §2)
+/// (Go: SealedPlainFromMetadata).
+pub fn sealed_plain_from_metadata(m: ChannelMetadata) -> SealedPlain {
+    let out = SealedPlain {
+        name: m.name.clone(),
+        topic: m.topic(),
+        position: m.position(),
+        category: .None,
+        view: "".clone(),
+        custom: m.custom.clone(),
+        extra: Map.new(),
+        creator: .None,
+        prev: .None,
+        public_until: 0i64,
+    }
+    match field_raw(m.extra.clone(), "view") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => {
+                    if s.len() != 0u64 {
+                        out.view = s
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let category = m.category_id()
+    if category != [0u8; 32] {
+        out.category = .Some(category)
+    }
+    out.extra = without_keys(m.extra.clone(), ["topic".clone(), "position".clone(), "category".clone(), "view".clone()])
+    out
+}
+
+/// Detects the sealed form. A plain ChannelMetadata has a `name`
+/// and `private` but no `sealed`; the sealed form has no name at
+/// all (Go: ParseSealedChannel).
+pub fn parse_sealed_channel(content: str) -> Option<SealedChannel> {
+    let .Some(fields) = scan_object(content) else { return .None }
+    let is_private = match field_raw(fields.clone(), "private") {
+        .Some(raw) => raw == "true",
+        .None => false,
+    }
+    if !is_private { return .None }
+    let sealed_text = match field_raw(fields.clone(), "sealed") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+        }
+        .None => return .None,
+    }
+    if sealed_text.len() == 0u64 { return .None }
+    let epoch_text = match field_raw(fields.clone(), "epoch") {
+        .Some(raw) => {
+            match decode_str(raw) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+        }
+        .None => return .None,
+    }
+    let epoch: Option<u64> = try { .Some(concord.wire.parse_tag_number(epoch_text)?) } catch {
+        _ => .None,
+    }
+    let epoch_value = match epoch {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let deleted = match field_raw(fields, "deleted") {
+        .Some(raw) => {
+            if raw == "true" {
+                true
+            } else if raw == "false" || raw == "null" {
+                false
+            } else {
+                return .None
+            }
+        }
+        .None => false,
+    }
+    .Some(SealedChannel { epoch: epoch_value, sealed: sealed_text, deleted: deleted })
+}
+
+/// Decrypts a seal with the Channel's conversation key at that
+/// epoch. `ep` is the edition's own prev hash; a seal naming a
+/// different prev is unreadable (the deletion form is exempt and
+/// passes ep=None) (Go: OpenSealedChannel).
+pub fn open_sealed_channel(sealed: SealedChannel, conv_key: [u8; 32], ep: Option<[u8; 32]>) -> SealedPlain fails { Error } {
+    let plain: str = try { nostr.nip44.decrypt(sealed.sealed.clone(), conv_key)? } catch {
+        _ => fail .SealedChannel,
+    }
+    let .Some(fields) = scan_object(plain) else { fail .SealedChannel }
+    let name = match v2_string_field(fields.clone(), "name") {
+        .Some(s) => s,
+        .None => fail .SealedChannel,
+    }
+    if name.len() == 0u64 {
+        fail .SealedChannel // a seal without a name is unreadable
+    }
+    let out = SealedPlain {
+        name: truncate_utf8(name, 64u64),
+        topic: "".clone(),
+        position: "".clone(),
+        category: .None,
+        view: "".clone(),
+        custom: Map.new(),
+        extra: Map.new(),
+        creator: .None,
+        prev: .None,
+        public_until: 0i64,
+    }
+    match v2_string_field(fields.clone(), "topic") {
+        .Some(s) => out.topic = s,
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "position") {
+        .Some(s) => {
+            if valid_rank_key(s.clone()) {
+                out.position = s
+            }
+        }
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "view") {
+        .Some(s) => out.view = s,
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "category") {
+        .Some(s) => {
+            match decode_v2_hex32(s) {
+                .Some(id) => out.category = .Some(id),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "creator") {
+        .Some(s) => {
+            match decode_v2_hex32(s) {
+                .Some(id) => out.creator = .Some(id),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "public_until") {
+        .Some(raw) => {
+            match json_int64(raw) {
+                .Some(n) => out.public_until = n,
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match v2_string_field(fields.clone(), "prev") {
+        .Some(s) => {
+            let .Some(id) = decode_v2_hex32(s) else { fail .SealedChannel }
+            out.prev = .Some(id)
+        }
+        .None => {}
+    }
+    match ep.clone() {
+        .Some(expected) => {
+            match out.prev.clone() {
+                .Some(actual) => {
+                    if actual != expected {
+                        fail .SealedChannel // replayed under another prev
+                    }
+                }
+                .None => fail .SealedChannel,
+            }
+        }
+        .None => {}
+    }
+    match field_raw(fields.clone(), "custom") {
+        .Some(raw) => {
+            // The custom object rides the seal as itself (CORD-02
+            // §6); a malformed custom reads as empty, as Go does.
+            match scan_object(raw) {
+                .Some(custom) => out.custom = custom,
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out.extra = unknown_of(fields, ["name".clone(), "topic".clone(), "position".clone(), "category".clone(), "view".clone(), "custom".clone(), "creator".clone(), "prev".clone(), "public_until".clone()])
+    out
+}
+
+/// Renders a sealed edition. The plaintext carries the fixed
+/// fields in a deterministic order; encryption uses the Channel's
+/// conversation key for the named epoch (CORD-01's self-ECDH)
+/// (Go: EncodeSealedChannel).
+pub fn encode_sealed_channel(plain: SealedPlain, conv_key: [u8; 32], epoch: u64, deleted: bool) -> str needs { std.sys.Random } fails { nostr.nip44.Nip44Error, std.os.Errno } {
+    let buf = "{\"name\":"
+    buf.push(quote_str(plain.name.clone()))
+    buf.push(",\"topic\":")
+    buf.push(quote_str(plain.topic.clone()))
+    if plain.position.len() != 0u64 {
+        buf.push(",\"position\":")
+        buf.push(quote_str(plain.position.clone()))
+    }
+    match plain.category.clone() {
+        .Some(category) => {
+            buf.push(",\"category\":")
+            buf.push(quote_str(hex32(category)))
+        }
+        .None => {}
+    }
+    if plain.view.len() != 0u64 {
+        buf.push(",\"view\":")
+        buf.push(quote_str(plain.view.clone()))
+    }
+    match plain.creator.clone() {
+        .Some(creator) => {
+            buf.push(",\"creator\":")
+            buf.push(quote_str(hex32(creator)))
+        }
+        .None => {}
+    }
+    buf.push(",\"prev\":")
+    match plain.prev.clone() {
+        .Some(prev) => buf.push(quote_str(hex32(prev))),
+        .None => buf.push("null"),
+    }
+    if plain.public_until != 0i64 {
+        buf.push(",\"public_until\":${plain.public_until.to_u64()}")
+    }
+    if plain.custom.len() != 0u64 {
+        buf.push(",\"custom\":")
+        buf.push(render_object(plain.custom.clone()))
+    }
+    // Unknown fields ride through, sorted (CORD-02 §6).
+    for k in sorted_keys(plain.extra.clone()) {
+        buf.push(",")
+        buf.push(quote_str(k.clone()))
+        buf.push(":")
+        match plain.extra.get_view(k.clone()) {
+            .Some(raw) => buf.push(raw.to_owned()),
+            .None => buf.push("null"),
+        }
+    }
+    buf.push("}")
+    let cipher = nostr.nip44.encrypt(buf, conv_key, .None)?
+    let out = "{\"private\":true,\"epoch\":\"${epoch}\",\"sealed\":"
+    out.push(quote_str(cipher))
+    if deleted {
+        out.push(",\"deleted\":true")
+    }
+    out.push("}")
+    out
+}
+
+/// Re-encrypts a Private Channel's metadata under a new epoch's
+/// key (CORD-06 §3 rotation duty). The sealed details are carried
+/// over verbatim; `prev` is rewritten to the new head's
+/// predecessor so the seal cannot be replayed as a newer edition
+/// (Go: ResealChannel).
+pub fn reseal_channel(content: str, old_conv_key: [u8; 32], new_conv_key: [u8; 32], new_epoch: u64, new_prev: Option<[u8; 32]>) -> str needs { std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let sealed = match parse_sealed_channel(content) {
+        .Some(s) => s,
+        .None => fail .SealedChannel,
+    }
+    reseal_sealed_channel(sealed, old_conv_key, new_conv_key, new_epoch, new_prev)?
+}
+
+/// ResealChannel for a State-held outer form (Go:
+/// ResealSealedChannel).
+pub fn reseal_sealed_channel(sealed: SealedChannel, old_conv_key: [u8; 32], new_conv_key: [u8; 32], new_epoch: u64, new_prev: Option<[u8; 32]>) -> str needs { std.sys.Random } fails { Error, nostr.nip44.Nip44Error, std.os.Errno } {
+    let plain = open_sealed_channel(sealed.clone(), old_conv_key, .None)?
+    let resealed = plain.clone()
+    resealed.prev = new_prev
+    resealed.public_until = 0i64 // the conversion marker belongs to the first seal only
+    encode_sealed_channel(resealed, new_conv_key, new_epoch, sealed.deleted)?
+}
+
+/// Tries to decrypt a Private Channel's seal with the held Channel
+/// key at its epoch. A reader that lacks the key (or whose key is
+/// for another epoch) keeps the last readable details and can
+/// retry later (CORD-03 §2). A seal naming another edition's prev
+/// is unreadable; the terminal deletion form is exempt
+/// (Go: State.OpenSealedChannel).
+pub fn State.open_sealed_channel(mut s: State, channel_id: [u8; 32], channel_key: [u8; 32]) -> () needs { nostr.Shim } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let existing: Option<ChannelMetadata> = .None
+    let existing_idx: Option<u64> = .None
+    let i = 0u64
+    while i < s.channels.len() {
+        if s.channels[i].channel_id == channel_id {
+            existing = .Some(s.channels[i].clone())
+            existing_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let ch = match existing {
+        .Some(c) => c,
+        .None => return (),
+    }
+    if ch.sealed.len() == 0u64 {
+        return ()
+    }
+    let idx = match existing_idx {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let key_slice: [u8] = channel_key
+    let id_slice: [u8] = channel_id
+    let group_key = concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(ch.sealed_epoch))?
+    let ep: Option<[u8; 32]> = if ch.deleted {
+        .None // a deletion republishes the seal verbatim
+    } else {
+        ch.sealed_prev.clone()
+    }
+    let sealed = SealedChannel { epoch: ch.sealed_epoch, sealed: ch.sealed.clone(), deleted: ch.deleted }
+    let plain = open_sealed_channel(sealed, group_key.conv_key, ep)?
+    let opened = ch.clone()
+    opened.name = plain.name.clone()
+    opened.custom = plain.custom.clone()
+    // The seal is authoritative once opened: carry exactly the
+    // fields it names, so a conversion or reseal that omitted one
+    // does not leave a stale value from an older plain edition
+    // behind (CORD-03 §2).
+    let extra: Map<str, str> = plain.extra.clone()
+    if plain.topic.len() != 0u64 {
+        extra.insert("topic".clone(), quote_str(plain.topic.clone()))
+    }
+    if plain.position.len() != 0u64 {
+        extra.insert("position".clone(), quote_str(plain.position.clone()))
+    }
+    match plain.category.clone() {
+        .Some(category) => {
+            extra.insert("category".clone(), quote_str(hex32(category)))
+        }
+        .None => {}
+    }
+    if plain.view.len() != 0u64 {
+        extra.insert("view".clone(), quote_str(plain.view.clone()))
+    }
+    opened.extra = extra
+    opened.creator = plain.creator.clone()
+    opened.public_until = plain.public_until
+    s.channels[idx] = opened
+}

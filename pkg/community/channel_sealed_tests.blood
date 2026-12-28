@@ -1,0 +1,202 @@
+// Ported from ../concord-go/pkg/community/channel_sealed_test.go
+// (round trip, plain-from-metadata, State projection/opening
+// without the snapshot half, and reseal).
+namespace concord.community
+
+priv fn sealed_conv_key(channel_key: [u8; 32], channel_id: [u8; 32], epoch: u64) -> [u8; 32] needs { nostr.Shim } fails { concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let key_slice: [u8] = channel_key
+    let id_slice: [u8] = channel_id
+    concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(epoch))?.conv_key
+}
+
+priv fn blank_sealed_plain(name: str) -> SealedPlain {
+    SealedPlain {
+        name: name.clone(),
+        topic: "".clone(),
+        position: "".clone(),
+        category: .None,
+        view: "".clone(),
+        custom: Map.new(),
+        extra: Map.new(),
+        creator: .None,
+        prev: .None,
+        public_until: 0i64,
+    }
+}
+
+priv fn blank_channel_metadata(name: str) -> ChannelMetadata {
+    ChannelMetadata {
+        channel_id: [0u8; 32],
+        name: name.clone(),
+        private: false,
+        deleted: false,
+        custom: Map.new(),
+        extra: Map.new(),
+        sealed: "".clone(),
+        sealed_epoch: 0u64,
+        sealed_prev: .None,
+        creator: .None,
+        public_until: 0i64,
+    }
+}
+
+test "sealed channel round trip" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let channel_key = fold_id(0x31u8)
+        let channel_id = fold_id(0x77u8)
+        let epoch: u64 = 4u64
+        let conv = sealed_conv_key(channel_key, channel_id, epoch)?
+        let prev = fold_id(0x55u8)
+        let creator = fold_id(0x66u8)
+        let category = fold_id(0x44u8)
+        let plain = SealedPlain {
+            name: "discussions".clone(),
+            topic: "Mods only".clone(),
+            position: "B".clone(),
+            category: .Some(category),
+            view: "forum".clone(),
+            custom: Map.new(),
+            extra: Map.new(),
+            creator: .Some(creator),
+            prev: .Some(prev),
+            public_until: 0i64,
+        }
+        plain.custom.insert("armada.git".clone(), "{\"repositories\":[]}".clone())
+        plain.extra.insert("voice".clone(), "true".clone())
+        let content = encode_sealed_channel(plain, conv, epoch, false)?
+        let sealed = match parse_sealed_channel(content.clone()) {
+            .Some(s) => s,
+            .None => fail Error.SealedChannel,
+        }
+        assert sealed.epoch == epoch
+        assert sealed.sealed.len() != 0u64
+        let opened = open_sealed_channel(sealed.clone(), conv, .Some(prev))?
+        assert opened.name == "discussions"
+        assert opened.topic == "Mods only"
+        assert opened.position == "B"
+        assert opened.view == "forum"
+        assert opened.category == .Some(category)
+        assert opened.creator == .Some(creator)
+        match opened.custom.get_view("armada.git".clone()) {
+            .Some(raw) => assert raw.to_owned() == "{\"repositories\":[]}",
+            .None => { assert false },
+        }
+        match opened.extra.get_view("voice".clone()) {
+            .Some(raw) => assert raw.to_owned() == "true",
+            .None => { assert false },
+        }
+        // The plaintext keeps the custom object under "custom" and
+        // unknown top-level fields beside it (CORD-03 §2).
+        let raw_plain = nostr.nip44.decrypt(sealed.sealed.clone(), conv)?
+        assert raw_plain.contains("\"custom\"")
+        assert raw_plain.contains("\"voice\"")
+        assert raw_plain.contains("\"view\":\"forum\"")
+
+        // A seal naming another prev, or opened with another key, is
+        // unreadable.
+        let wrong_prev = fold_id(0x99u8)
+        let rejected_prev: bool = try { open_sealed_channel(sealed.clone(), conv, .Some(wrong_prev))?; false } catch { Error.SealedChannel => true, _ => ? }
+        assert rejected_prev
+        let wrong_conv = sealed_conv_key(fold_id(0x32u8), channel_id, epoch)?
+        let rejected_key: bool = try { open_sealed_channel(sealed.clone(), wrong_conv, .Some(prev))?; false } catch { Error.SealedChannel => true, _ => ? }
+        assert rejected_key
+        // A plain channel is not mistaken for the sealed form.
+        assert parse_sealed_channel("{\"name\":\"general\",\"private\":false}") is .None
+    }
+}
+
+test "sealed plain from metadata" {
+    let category = fold_id(0xabu8)
+    let meta = blank_channel_metadata("discussions")
+    meta.custom.insert("armada.git".clone(), "{\"repositories\":[]}".clone())
+    meta.extra.insert("view".clone(), "\"forum\"".clone())
+    meta.extra.insert("topic".clone(), "\"Release notes\"".clone())
+    meta.extra.insert("position".clone(), "\"M\"".clone())
+    meta.extra.insert("category".clone(), "\"${hex32(category)}\"".clone())
+    meta.extra.insert("voice".clone(), "true".clone())
+    meta.extra.insert("future".clone(), "{\"x\":1}".clone())
+    let plain = sealed_plain_from_metadata(meta.clone())
+    assert plain.name == "discussions"
+    assert plain.view == "forum"
+    assert plain.topic == "Release notes"
+    assert plain.position == "M"
+    assert plain.category == .Some(category)
+    match plain.custom.get_view("armada.git".clone()) {
+        .Some(raw) => assert raw.to_owned() == "{\"repositories\":[]}",
+        .None => { assert false },
+    }
+    match plain.extra.get_view("voice".clone()) {
+        .Some(raw) => assert raw.to_owned() == "true",
+        .None => { assert false },
+    }
+    match plain.extra.get_view("future".clone()) {
+        .Some(raw) => assert raw.to_owned() == "{\"x\":1}",
+        .None => { assert false },
+    }
+    let typed: Vec<str> = ["view".clone(), "topic".clone(), "position".clone(), "category".clone()]
+    for name in typed.clone() {
+        assert plain.extra.get_view(name.clone()) is .None
+    }
+    // A plain chat channel has no view field; the seal must not
+    // invent one.
+    let default_plain = sealed_plain_from_metadata(blank_channel_metadata("general"))
+    assert default_plain.view.len() == 0u64
+    assert default_plain.category is .None
+    assert default_plain.extra.len() == 0u64
+}
+
+test "sealed channel state projection and open" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let (st, access, owner) = permissions_test_state()?
+        let cid = access.identity.id
+        let channel_key = fold_id(0x31u8)
+        let channel_id = fold_id(0x77u8)
+        let epoch: u64 = 1u64
+        let conv = sealed_conv_key(channel_key, channel_id, epoch)?
+        let content = encode_sealed_channel(blank_sealed_plain("staff"), conv, epoch, false)?
+        let rumor = edition_rumor_marked(owner.public_key(), VskChannel, channel_id, 1u64, .None, bytes_of(content), .None, edition_binding(cid), nostr.Timestamp { secs: 1700000000i64 })?
+        st.apply_edition(rumor)?
+        let projected = false
+        for ch in st.channels.clone() {
+            if ch.channel_id == channel_id {
+                projected = ch.sealed.len() != 0u64 && ch.private && ch.name.len() == 0u64
+            }
+        }
+        assert projected
+        st.open_sealed_channel(channel_id, channel_key)?
+        let opened_name = "".clone()
+        for ch in st.channels.clone() {
+            if ch.channel_id == channel_id {
+                opened_name = ch.name.clone()
+            }
+        }
+        assert opened_name == "staff"
+    }
+}
+
+test "reseal channel" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let channel_key1 = fold_id(1u8)
+        let channel_key2 = fold_id(2u8)
+        let channel_id = fold_id(0x77u8)
+        let old_conv = sealed_conv_key(channel_key1, channel_id, 1u64)?
+        let new_conv = sealed_conv_key(channel_key2, channel_id, 2u64)?
+        let prev1 = fold_id(0x33u8)
+        let prev2 = fold_id(0x44u8)
+        let plain = blank_sealed_plain("staff")
+        plain.prev = .Some(prev1)
+        let content = encode_sealed_channel(plain, old_conv, 1u64, false)?
+        let resealed = reseal_channel(content, old_conv, new_conv, 2u64, .Some(prev2))?
+        let outer = match parse_sealed_channel(resealed) {
+            .Some(s) => s,
+            .None => fail Error.SealedChannel,
+        }
+        assert outer.epoch == 2u64
+        let opened = open_sealed_channel(outer.clone(), new_conv, .Some(prev2))?
+        assert opened.name == "staff"
+        assert opened.prev == .Some(prev2)
+        // The old key can no longer open it.
+        let rejected_old: bool = try { open_sealed_channel(outer.clone(), old_conv, .Some(prev2))?; false } catch { Error.SealedChannel => true, _ => ? }
+        assert rejected_old
+    }
+}

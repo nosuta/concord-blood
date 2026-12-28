@@ -53,6 +53,7 @@ pub enum Error {
     V2Entity,
     RankKey,
     WritersLedger,
+    SealedChannel,
 }
 
 /// The Control Plane edition rumor kind (CORD-04 §1).

@@ -7,12 +7,11 @@
 // single object a client syncs toward convergence (CORD-02 §5,
 // CORD-04 §1). Projected so far: Roster (Role/Grant), Banlist,
 // Metadata, plain Channel definitions, the invite-link Registry
-// mirror, ACLs, Categories, and Syncs. Deferred with their
-// slices: the Guestbook fold, sealed-channel projection/opening,
-// and Writers ledgers (writers/sealed codecs, guestbook fold).
-// Editions of those kinds are still accepted into the Fold chain
-// and audit log; they just do not project yet. Permissions
-// resolution over ACLs lands with the permissions slice.
+// mirror, ACLs, Categories, Syncs, Writers ledgers, and
+// sealed-channel outer metadata. Deferred with their slices: the
+// Guestbook fold. Editions of that kind are still accepted into
+// the Fold chain and audit log; they just do not project yet.
+// Permissions resolution over ACLs lives in permissions.blood.
 namespace concord.community
 
 /// One creator's folded Invite-link Registry, keyed by its
@@ -44,6 +43,18 @@ pub struct State {
     /// Restricted Channels' writer ledgers (vsk 18), keyed by
     /// channel_id.
     pub writers: Vec<WritersEntry>,
+    /// The highest channel_epoch a Channel has ever been private
+    /// at, so a public-to-private conversion never reuses an
+    /// epoch (CORD-03 §2).
+    pub private_epochs: Vec<PrivateEpochEntry>,
+}
+
+/// One Channel's private-epoch high-water mark (Go: the
+/// State.PrivateEpoch map value).
+@derive(Eq)
+pub struct PrivateEpochEntry {
+    pub channel_id: [u8; 32],
+    pub epoch: u64,
 }
 
 /// One restricted Channel's folded writers ledger, keyed by
@@ -71,6 +82,7 @@ pub fn new_state(a: Access, now: concord.wire.Millis) -> State needs { nostr.Shi
         categories: [],
         syncs: [],
         writers: [],
+        private_epochs: [],
     }
 }
 
@@ -96,29 +108,6 @@ pub fn State.apply_edition_compacted(mut s: State, rumor: nostr.Event) -> () nee
     s.absorb(e)?
 }
 
-/// Whether a channel edition's content is in sealed form
-/// (private with a non-empty seal): the sealed projection lands
-/// with the channel_sealed slice; until then absorb keeps the
-/// last readable plain fields (i.e. does not project the seal).
-priv fn is_sealed_channel_content(content: Vec<u8>) -> bool {
-    let text = content_str(content)
-    let .Some(fields) = scan_object(text) else { return false }
-    let is_private = match field_raw(fields.clone(), "private") {
-        .Some(raw) => raw == "true",
-        .None => false,
-    }
-    if !is_private { return false }
-    match field_raw(fields, "sealed") {
-        .Some(raw) => {
-            match decode_str(raw) {
-                .Some(s) => s.len() != 0u64,
-                .None => false,
-            }
-        }
-        .None => false,
-    }
-}
-
 /// Projects an accepted edition into the derived views
 /// (Go: State.absorb, minus the deferred projections).
 priv fn State.absorb(mut s: State, e: Edition) -> () fails { Error } {
@@ -140,22 +129,81 @@ priv fn State.absorb(mut s: State, e: Edition) -> () fails { Error } {
             s.meta = .Some(decode_metadata(content_str(e.content.clone()))?)
         }
         VskChannel => {
-            if !is_sealed_channel_content(e.content.clone()) {
-                let ch = decode_channel_metadata(content_str(e.content.clone()))?
-                let ch = ch.with_id(e.eid)
-                let existing: Option<u64> = .None
-                let i = 0u64
-                while i < s.channels.len() {
-                    if s.channels[i].channel_id == e.eid { existing = .Some(i) }
-                    i += 1u64
+            let text = content_str(e.content.clone())
+            match parse_sealed_channel(text.clone()) {
+                .Some(sealed) => {
+                    // Keep the last readable fields; only the
+                    // access-relevant part (private, epoch, the
+                    // seal) is plain on the wire (CORD-03 §2).
+                    let existing: Option<u64> = .None
+                    let i = 0u64
+                    while i < s.channels.len() {
+                        if s.channels[i].channel_id == e.eid { existing = .Some(i) }
+                        i += 1u64
+                    }
+                    let ch = match existing.clone() {
+                        .Some(idx) => s.channels[idx].clone(),
+                        .None => ChannelMetadata {
+                            channel_id: e.eid,
+                            name: "".clone(),
+                            private: false,
+                            deleted: false,
+                            custom: Map.new(),
+                            extra: Map.new(),
+                            sealed: "".clone(),
+                            sealed_epoch: 0u64,
+                            sealed_prev: .None,
+                            creator: .None,
+                            public_until: 0i64,
+                        },
+                    }
+                    ch.private = true
+                    ch.sealed = sealed.sealed.clone()
+                    ch.sealed_epoch = sealed.epoch
+                    ch.sealed_prev = e.prev.clone()
+                    let prev_highest: u64 = 0u64
+                    let hi = 0u64
+                    while hi < s.private_epochs.len() {
+                        if s.private_epochs[hi].channel_id == e.eid {
+                            prev_highest = s.private_epochs[hi].epoch
+                        }
+                        hi += 1u64
+                    }
+                    if sealed.epoch > prev_highest {
+                        let existing_hi: Option<u64> = .None
+                        let k = 0u64
+                        while k < s.private_epochs.len() {
+                            if s.private_epochs[k].channel_id == e.eid { existing_hi = .Some(k) }
+                            k += 1u64
+                        }
+                        match existing_hi {
+                            .Some(idx) => s.private_epochs[idx].epoch = sealed.epoch,
+                            .None => s.private_epochs.push(PrivateEpochEntry { channel_id: e.eid, epoch: sealed.epoch }),
+                        }
+                    }
+                    if sealed.deleted {
+                        ch.deleted = true
+                    }
+                    match existing {
+                        .Some(idx) => s.channels[idx] = ch,
+                        .None => s.channels.push(ch),
+                    }
                 }
-                match existing {
-                    .Some(idx) => s.channels[idx] = ch,
-                    .None => s.channels.push(ch),
+                .None => {
+                    let ch = decode_channel_metadata(text)?
+                    let ch = ch.with_id(e.eid)
+                    let existing: Option<u64> = .None
+                    let i = 0u64
+                    while i < s.channels.len() {
+                        if s.channels[i].channel_id == e.eid { existing = .Some(i) }
+                        i += 1u64
+                    }
+                    match existing {
+                        .Some(idx) => s.channels[idx] = ch,
+                        .None => s.channels.push(ch),
+                    }
                 }
             }
-            // Sealed form: the sealed projection (keeping the last
-            // readable fields) lands with the channel_sealed slice.
         }
         VskInviteRegistry => {
             let reg = decode_invite_registry(content_str(e.content.clone()))?
