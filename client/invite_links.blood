@@ -4,10 +4,11 @@
 // updateRegistry, remember/forget/retire) and the Invite List
 // persistence in client.go.
 //
-// Deferred: published-list recovery merges (recoverInviteList),
-// channel-key rotation on revoke with link re-sealing
-// (RefreshInvite), and expired-link pruning. Discover
-// unlisting on revoke landed in discoverpublish.blood.
+// Published-list recovery (recoverInviteList) landed with
+// the claim window on the Client; load_invite_list remains
+// the local-only read, while every mutating invite op loads
+// through load_invite_list_recovering (Go: LoadInviteList).
+// Discover unlisting on revoke landed in discoverpublish.blood.
 namespace concord.client
 
 /// A created invite link (Go: Invite).
@@ -130,28 +131,157 @@ pub fn Client.load_invite_list(c: Client, account: nostr.PubKey) -> concord.invi
 /// self-encrypted copy best-effort (Go: SaveInviteList).
 pub fn Client.save_invite_list(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, list: concord.invite.InviteList, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.invite.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     c.save_invite_list_local(account, list.clone())?
-    if c.config.relays.len() != 0u64 {
-        let ev_opt: Option<nostr.Event> = try { .Some(concord.invite.invite_list_event_signer(list.clone(), account, signer, nostr.Timestamp { secs: now.v / 1000i64 })?) } catch {
-            _ => .None
+    c.publish_invite_list(mut pool, config.clone(), account, list.clone(), signer, now, timeout_ms)
+}
+
+/// Republishes the account's self-encrypted Invite List
+/// (CORD-05 §4) so a fresh device can rebuild its link
+/// tokens and signer secrets. Best effort: the local save
+/// already succeeded (Go: publishInviteList).
+pub fn Client.publish_invite_list(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, list: concord.invite.InviteList, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    if c.config.relays.len() == 0u64 {
+        return ()
+    }
+    let ev_opt: Option<nostr.Event> = try { .Some(concord.invite.invite_list_event_signer(list.clone(), account, signer, nostr.Timestamp { secs: now.v / 1000i64 })?) } catch {
+        _ => .None
+    }
+    match ev_opt {
+        .Some(ev) => {
+            let _sent = publish_to_relays(mut pool, c.config.relays.clone(), ev, timeout_ms, config.clone())
         }
-        match ev_opt {
-            .Some(ev) => {
-                let _sent = publish_to_relays(mut pool, c.config.relays.clone(), ev, timeout_ms, config.clone())
-            }
-            .None => {}
-        }
+        .None => {}
     }
 }
 
+/// How often one client merges the published Invite List,
+/// in milliseconds (Go: inviteListRecoveryInterval, 10
+/// minutes). The local blob stays authoritative between
+/// attempts.
+pub const InviteListRecoveryIntervalMs: i64 = 600000i64
+
+/// Reserves the next recovery attempt for account, returning
+/// false while a recent attempt is still fresh (Go:
+/// claimInviteListRecovery). Reserving before the fetch
+/// coalesces concurrent loads and keeps a failing relay
+/// from being hit on every invite operation.
+priv fn Client.claim_invite_list_recovery(mut c: Client, account: nostr.PubKey, now: concord.wire.Millis) -> bool {
+    let i = 0u64
+    while i < c.invite_list_fetched.len() {
+        if c.invite_list_fetched[i].account == account {
+            if now.v - c.invite_list_fetched[i].at.v < InviteListRecoveryIntervalMs {
+                return false
+            }
+            c.invite_list_fetched[i].at = now
+            return true
+        }
+        i += 1u64
+    }
+    c.invite_list_fetched.push(InviteListFetchEntry { account: account, at: now })
+    true
+}
+
+/// Reads the newest kind-13303 event this account signed and
+/// opens it (Go: fetchPublishedInviteList). Newest wins,
+/// matching the relay replaceable rule (created_at, then
+/// the greater event id). None when no copy exists or the
+/// newest copy does not open for this signer.
+pub fn fetch_published_invite_list(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, timeout_ms: u64) -> Option<concord.invite.InviteList> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+    if relays.len() == 0u64 {
+        return .None
+    }
+    let filter = nostr.Filter.new()
+    filter.kinds = .Some([concord.invite.KindInviteList])
+    filter.authors = .Some([account])
+    let events: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
+        _ => []
+    }
+    let newest: Option<nostr.Event> = .None
+    for ev in events.clone() {
+        match newest.clone() {
+            .Some(cur) => {
+                if ev.created_at.secs > cur.created_at.secs || (ev.created_at.secs == cur.created_at.secs && ev.id.hex() > cur.id.hex()) {
+                    newest = .Some(ev.clone())
+                }
+            }
+            .None => newest = .Some(ev.clone()),
+        }
+    }
+    let newest = match newest {
+        .Some(ev) => ev,
+        .None => return .None,
+    }
+    let opened: Option<concord.invite.InviteList> = try { .Some(concord.invite.open_invite_list_event_signer(newest.clone(), account, signer)?) } catch {
+        _ => .None,
+    }
+    opened
+}
+
+/// Merges the published Invite List copy into the local
+/// list, at most once per recovery window (Go:
+/// recoverInviteList). A missing or unreadable copy leaves
+/// the local list untouched; a successful merge is
+/// persisted and republished so every device converges on
+/// the same token set.
+pub fn Client.recover_invite_list(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, local: concord.invite.InviteList, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> concord.invite.InviteList needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+    if c.config.relays.len() == 0u64 {
+        return local.clone()
+    }
+    if !c.claim_invite_list_recovery(account, now) {
+        return local.clone()
+    }
+    let remote: Option<concord.invite.InviteList> = fetch_published_invite_list(mut pool, c.config.relays.clone(), config.clone(), account, signer.clone(), timeout_ms)
+    let remote = match remote {
+        .Some(list) => list,
+        .None => return local.clone(),
+    }
+    let merged = local.clone()
+    merged.merge(remote.clone())
+    // Equality mirrors Go's JSON comparison: an unchanged
+    // merge (or an unencodable list, which Go also skips
+    // the shortcut for) leaves the stored list untouched.
+    let local_doc: Option<str> = try { .Some(local.encode_document()?) } catch {
+        _ => .None,
+    }
+    let merged_doc: Option<str> = try { .Some(merged.encode_document()?) } catch {
+        _ => .None,
+    }
+    match (local_doc.clone(), merged_doc.clone()) {
+        (.Some(a), .Some(b)) => {
+            if a == b {
+                return local.clone()
+            }
+        }
+        _ => {}
+    }
+    let saved: bool = try { c.save_invite_list_local(account, merged.clone())?; true } catch {
+        _ => false,
+    }
+    if !saved {
+        return local.clone()
+    }
+    c.publish_invite_list(mut pool, config.clone(), account, merged.clone(), signer, now, timeout_ms)
+    merged
+}
+
+/// Reads the account's Invite List: the local blob first,
+/// then (at most once per recovery window) the published
+/// copy merged in (Go: LoadInviteList). That is how a
+/// fresh device, or one whose local blob was lost, rebuilds
+/// the link tokens and signer secrets.
+pub fn Client.load_invite_list_recovering(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> concord.invite.InviteList needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+    let local = c.load_invite_list_local(account)?
+    c.recover_invite_list(mut pool, config.clone(), account, local.clone(), signer, now, timeout_ms)
+}
+
 priv fn remember_invite(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, entry: concord.invite.InviteEntry, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
-    let list = c.load_invite_list(account)?
+    let list = c.load_invite_list_recovering(mut pool, config.clone(), account, signer.clone(), now, timeout_ms)?
     let list = list.clone()
     list.add(entry)
     c.save_invite_list(mut pool, config, account, list, signer, now, timeout_ms)?
 }
 
 priv fn forget_invite(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, token: [u8; 16], signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
-    let list = c.load_invite_list(account)?
+    let list = c.load_invite_list_recovering(mut pool, config.clone(), account, signer.clone(), now, timeout_ms)?
     let list = list.clone()
     let kept: Vec<concord.invite.InviteEntry> = []
     for e in list.entries.clone() {
@@ -173,7 +303,7 @@ priv fn invite_entry_by_signer(list: concord.invite.InviteList, signer: nostr.Pu
 }
 
 priv fn retire_invite(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer_pub: nostr.PubKey, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
-    let list = c.load_invite_list(account)?
+    let list = c.load_invite_list_recovering(mut pool, config.clone(), account, signer.clone(), now, timeout_ms)?
     let list = list.clone()
     let entry: concord.invite.InviteEntry = match invite_entry_by_signer(list.clone(), signer_pub) {
         .Some(e) => e,
@@ -275,7 +405,7 @@ pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
     // Capture the vended selection before retire drops the
     // entry; losing it only costs the optional rotation.
     let vended: Vec<[u8; 32]> = if rotate_channels {
-        let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
+        let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list_recovering(mut pool, config.clone(), s.account, signer.clone(), at, timeout_ms)?) } catch {
             _ => .None,
         }
         let vended_out: Vec<[u8; 32]> = []
@@ -345,7 +475,7 @@ pub fn Session.revoke_invite(mut s: Session, mut c: Client, mut pool: nostr.tran
 priv fn Session.refresh_links_after_rotate(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, rotated: Vec<RotatedChannel>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (Vec<nostr.PubKey>, Vec<FailedRefresh>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let refreshed: Vec<nostr.PubKey> = []
     let failed: Vec<FailedRefresh> = []
-    let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
+    let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list_recovering(mut pool, config.clone(), s.account, signer_copy_of(author_key.clone()), at, timeout_ms)?) } catch {
         _ => .None,
     }
     let list = match list_opt {
@@ -392,7 +522,8 @@ priv fn Session.refresh_links_after_rotate(mut s: Session, mut c: Client, mut po
 /// rotation; only the encrypted bundle is replaced.
 pub fn Session.refresh_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, signer: nostr.PubKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (Invite, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let ts = manage_timestamp(at)?
-    let list = c.load_invite_list(s.account)?
+    let recovery_signer = signer_copy_of(author_key.clone())
+    let list = c.load_invite_list_recovering(mut pool, config.clone(), s.account, recovery_signer.clone(), at, timeout_ms)?
     let entry_opt: Option<concord.invite.InviteEntry> = .None
     for e in list.entries.clone() {
         if e.signer_sk.public_key() == signer {
@@ -427,7 +558,7 @@ pub fn Session.refresh_invite(mut s: Session, mut c: Client, mut pool: nostr.tra
     // store failure must not report the refresh as failed).
     let updated = entry.clone()
     updated.epoch = bundle.root_epoch
-    let list2_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
+    let list2_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list_recovering(mut pool, config.clone(), s.account, recovery_signer.clone(), at, timeout_ms)?) } catch {
         _ => .None,
     }
     match list2_opt {
@@ -529,7 +660,7 @@ pub fn Session.prune_expired_invites(mut s: Session, mut c: Client, mut pool: no
     }
     let ts = manage_timestamp(concord.wire.Millis { v: now_ms })?
     let emitted: Vec<ClientEvent> = []
-    let list = c.load_invite_list(s.account)?
+    let list = c.load_invite_list_recovering(mut pool, config.clone(), s.account, signer_copy_of(author_key.clone()), concord.wire.Millis { v: now_ms }, timeout_ms)?
     let pruned: Vec<nostr.PubKey> = []
     let expired_present = false
     for entry in list.entries.clone() {

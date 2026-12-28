@@ -349,6 +349,13 @@ are this repo's gate (see AGENTS.md).
       the live inbox subscription loop rides the frontend Run
       task). pkg/join gained an inline-predicate view variant
       so client closures can capture session state.
+      Published Invite List recovery landed too
+      (`client/invite_links.blood`: fetch the newest kind-13303
+      copy, merge at most once per 10-minute claim window
+      tracked on the Client, persist and republish on change;
+      every mutating invite op now loads through
+      load_invite_list_recovering, and load_invite_list
+      remains the local-only read).
       Call lifecycle landed too (`client/presence.blood`
       CallOptions/announce_call/start_call/leave_call as
       best-effort one-shot announce steps frontends pump on

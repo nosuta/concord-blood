@@ -71,6 +71,16 @@ pub struct Client {
     /// Kind-0 profile cache, most-recently-used first (Go:
     /// profileCache + profileLRU).
     pub profile_cache: Vec<ProfileCacheEntry>,
+    /// Last published Invite List recovery attempt per account
+    /// (Go: Client.inviteListFetched).
+    pub invite_list_fetched: Vec<InviteListFetchEntry>,
+}
+
+/// When an account's published Invite List was last merged
+/// (Go: the inviteListFetched map value).
+pub struct InviteListFetchEntry {
+    pub account: nostr.PubKey,
+    pub at: concord.wire.Millis,
 }
 
 /// Builds a Client, applying Config defaults (Go: New). The blob
@@ -93,6 +103,7 @@ pub fn new_client(config: Config) -> Client fails { Error } {
         sessions: [],
         closed: false,
         profile_cache: [],
+        invite_list_fetched: [],
     }
 }
 

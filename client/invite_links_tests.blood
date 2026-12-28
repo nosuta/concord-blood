@@ -248,3 +248,134 @@ test "invite join counts tally present and ever attributions" {
         assert counts[1u64].members == 1u64
     }
 }
+
+test "invite list recovery without relays leaves local untouched" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let me_pub = il_key(1u8).public_key()
+            let cid: [u8; 32] = [7u8; 32]
+            let c = new_client(default_config())?
+            let entry = il_entry(9u8, 3u8, cid, "local".clone())
+            let local = concord.invite.InviteList { entries: [entry.clone()], tombstones: [], extra: Map.new() }
+            c.save_invite_list_local(me_pub, local.clone())?
+            let pool = nostr.transport.Pool.new()
+            let signer = nostr.KeySigner.new(move il_key(1u8))
+            // No configured relays: recovery is a no-op and
+            // does not consume the claim window.
+            let recovered = c.recover_invite_list(mut pool, il_config(), me_pub, local.clone(), signer.clone(), concord.wire.Millis { v: 1000i64 }, 100u64)
+            let fetched: Option<concord.invite.InviteList> = fetch_published_invite_list(mut pool, [], il_config(), me_pub, signer.clone(), 100u64)
+            pool.close("test")
+            assert recovered.entries.len() == 1u64
+            assert recovered.entries[0u64].label == "local"
+            match fetched {
+                .Some(_l) => { assert false },
+                .None => {}
+            }
+        }
+    }
+}
+
+// Live published-list recovery (opt-in via BLOOD_LIVE_RELAY):
+// a published Invite List rebuilds a fresh device's local
+// blob, the 10-minute claim window gates re-fetches, and a
+// later recovery merges two divergent lists.
+test "live invite list recovery merges published copy" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        provide { concord.store.MemStore } {
+            let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+            if relay.len() == 0u64 {
+                return
+            }
+            let me = nostr.SecretKey.generate()?
+            let me_copy = match nostr.SecretKey.from_slice(me.bytes()) {
+                .Some(copy) => copy,
+                .None => return,
+            }
+            let me_pub = me.public_key()
+            let cid: [u8; 32] = [7u8; 32]
+            let cfg = default_config()
+            cfg.relays = [relay.clone()]
+            let c = new_client(cfg)?
+            let signer = nostr.KeySigner.new(move me_copy)
+            let entry1 = il_entry(9u8, 3u8, cid, "one".clone())
+            let list1 = concord.invite.InviteList { entries: [entry1.clone()], tombstones: [], extra: Map.new() }
+            let t0 = concord.wire.Millis { v: 1700000000000i64 }
+            let pool = nostr.transport.Pool.new()
+            let saved: bool = try { c.save_invite_list(mut pool, il_config(), me_pub, list1.clone(), signer.clone(), t0, 20000u64)?; true } catch {
+                _ => false,
+            }
+            // Fresh device: the local blob is gone.
+            let deleted1: bool = try { concord.store.Store.delete_blob(invite_list_key(me_pub))?; true } catch {
+                _ => false,
+            }
+            let recovered1: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list_recovering(mut pool, il_config(), me_pub, signer.clone(), concord.wire.Millis { v: 1700000001000i64 }, 20000u64)?) } catch {
+                _ => .None,
+            }
+            let repopulated: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(me_pub)?) } catch {
+                _ => .None,
+            }
+            // Inside the claim window a second wipe stays wiped.
+            let deleted2: bool = try { concord.store.Store.delete_blob(invite_list_key(me_pub))?; true } catch {
+                _ => false,
+            }
+            let blocked: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list_recovering(mut pool, il_config(), me_pub, signer.clone(), concord.wire.Millis { v: 1700000002000i64 }, 20000u64)?) } catch {
+                _ => .None,
+            }
+            // Past the window recovery runs again.
+            let recovered2: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list_recovering(mut pool, il_config(), me_pub, signer.clone(), concord.wire.Millis { v: 1700000001000i64 + 601000i64 }, 20000u64)?) } catch {
+                _ => .None,
+            }
+            // Diverge locally, then merge past the next window.
+            let entry2 = il_entry(10u8, 4u8, cid, "two".clone())
+            let local2 = concord.invite.InviteList { entries: [entry2.clone()], tombstones: [], extra: Map.new() }
+            let saved_local2: bool = try { c.save_invite_list_local(me_pub, local2.clone())?; true } catch {
+                _ => false,
+            }
+            let merged: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list_recovering(mut pool, il_config(), me_pub, signer.clone(), concord.wire.Millis { v: 1700000001000i64 + 601000i64 + 601000i64 }, 20000u64)?) } catch {
+                _ => .None,
+            }
+            pool.close("test")
+            assert saved
+            assert deleted1
+            assert deleted2
+            assert saved_local2
+            match recovered1 {
+                .Some(list) => {
+                    assert list.entries.len() == 1u64
+                    assert list.entries[0u64].label == "one"
+                }
+                .None => { assert false },
+            }
+            match repopulated {
+                .Some(list) => assert list.entries.len() == 1u64,
+                .None => { assert false },
+            }
+            match blocked {
+                .Some(list) => assert list.entries.len() == 0u64,
+                .None => { assert false },
+            }
+            match recovered2 {
+                .Some(list) => assert list.entries.len() == 1u64,
+                .None => { assert false },
+            }
+            match merged {
+                .Some(list) => {
+                    assert list.entries.len() == 2u64
+                    let has_one = false
+                    let has_two = false
+                    for e in list.entries.clone() {
+                        if e.label == "one" {
+                            has_one = true
+                        }
+                        if e.label == "two" {
+                            has_two = true
+                        }
+                    }
+                    assert has_one
+                    assert has_two
+                }
+                .None => { assert false },
+            }
+        }
+    }
+}

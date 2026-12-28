@@ -1634,8 +1634,12 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
             return true
         }
         // Revoke resolves the signer secret from the persisted list.
-        let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(me)?) } catch {
-            _ => .None,
+        let recovery_signer: Option<nostr.KeySigner> = cli_signer(author_key.clone())
+        let list_opt: Option<concord.invite.InviteList> = match recovery_signer.clone() {
+            .Some(rs) => try { .Some(c.load_invite_list_recovering(mut pool, cli_ws_config(), me, rs, now, 20000u64)?) } catch {
+                _ => .None,
+            },
+            .None => .None,
         }
         let list = match list_opt {
             .Some(l) => l,
@@ -1719,8 +1723,11 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
             }
         }
     } else if cli_flag_present(g.rest.clone(), "--list".clone()) {
-        let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(me)?) } catch {
-            _ => .None,
+        let list_opt: Option<concord.invite.InviteList> = match cli_signer(author_key.clone()) {
+            .Some(rs) => try { .Some(c.load_invite_list_recovering(mut pool, cli_ws_config(), me, rs, now, 20000u64)?) } catch {
+                _ => .None,
+            },
+            .None => .None,
         }
         let list = match list_opt {
             .Some(l) => l,
