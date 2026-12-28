@@ -79,7 +79,7 @@ are this repo's gate (see AGENTS.md).
       ported on the invite link layer (below): a hand scanner
       reproducing Go's invite-link regexp (leftmost, lazy URL
       prefix, signer de-dup), announcements, and the Standing
-      fold. `pkg/invite`'s bundle/direct/list layers remain.
+      fold. `pkg/invite`'s bundle/direct layers have since landed; the list layer remains.
 - [x] `pkg/giftwrap`: seal/open ported on nostr-blood nip44 +
       signing (Go's `BuildSealSigner` API maps to `nostr.KeySigner`
       here).
@@ -99,8 +99,9 @@ are this repo's gate (see AGENTS.md).
       landed and unblocked `pkg/discover`; the encrypted bundle
       layer (Bundle JSON/validate/sanitize, token sealing via the
       A.6 `invite_key` vectors, bundle/revocation events, and the
-      join rendering) has since landed too. Direct invites, the
-      invite list, and `pkg/join` remain.
+      join rendering) has since landed too. Direct invites landed too (`direct.blood`:
+      NIP-59 giftwrap with the k tag signed in, raw-secret and
+      signer variants). The invite list and `pkg/join` remain.
 
 ## Phase 3 — Crypto-dependent packages
 
@@ -223,7 +224,7 @@ are this repo's gate (see AGENTS.md).
       disappearing-message enforcement (the timer codec and
       metadata field landed with the foundation; expiry
       enforcement rides the client chat plane). Port fold vectors
-      before the fold itself. `invite` direct/list layers and
+      before the fold itself. `invite` list layer and
       `join` ride on this (`pins`, voice KeysFor/Room, rekey
       RollAccess/Vac, and discover + the invite link/bundle
       layers already landed on the foundation).

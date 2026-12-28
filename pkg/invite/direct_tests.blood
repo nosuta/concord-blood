@@ -1,0 +1,54 @@
+// Ported from ../concord-go/pkg/invite/invite_test.go
+// (TestDirectInviteRoundTrip) plus a signer-variant round trip.
+namespace concord.invite
+
+priv fn has_tag(tags: nostr.Tags, name: str, value: str) -> bool {
+    for tag in tags.items.clone() {
+        if tag.items.len() == 2u64 && tag.items[0u64] == name && tag.items[1u64] == value {
+            return true
+        }
+    }
+    false
+}
+
+test "direct invite round trip" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let b = test_bundle()
+        let inviter = first_byte_key(31u8)
+        let recipient = first_byte_key(32u8)
+        let recipient_pub = recipient.public_key()
+        let wrap = direct_invite(b.clone(), inviter, recipient_pub)?
+        assert wrap.kind == nostr.KindGiftWrap
+        assert has_tag(wrap.tags.clone(), "k", "3313")
+        assert has_tag(wrap.tags.clone(), "p", recipient_pub.hex())
+        assert wrap.verify_id_and_signature()
+        let (got, from) = open_direct_invite(wrap.clone(), recipient)?
+        assert from == inviter.public_key()
+        assert got == b
+        // A different holder cannot open it.
+        let rejected_other: bool = try { open_direct_invite(wrap.clone(), first_byte_key(33u8))?; false } catch { _ => true }
+        assert rejected_other
+    }
+}
+
+test "direct invite signer round trip" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let b = test_bundle()
+        let inviter = first_byte_key(31u8)
+        let recipient = first_byte_key(32u8)
+        let recipient_pub = recipient.public_key()
+        let wrap = direct_invite_signer(b.clone(), signer_copy_of(inviter), recipient_pub, nostr.Timestamp { secs: 1700000000i64 })?
+        assert has_tag(wrap.tags.clone(), "k", "3313")
+        let (got, from, at) = open_direct_invite_signer(wrap.clone(), recipient_pub, signer_copy_of(recipient))?
+        assert from == inviter.public_key()
+        assert got == b
+        assert at.v == 1700000000000i64
+        // Not addressed to this recipient.
+        let rejected_addr: bool = try { open_direct_invite_signer(wrap.clone(), fold_key_pub(9u8), signer_copy_of(recipient))?; false } catch { Error.NotInviteWrap => true, _ => ? }
+        assert rejected_addr
+    }
+}
+
+priv fn fold_key_pub(first: u8) -> nostr.PubKey needs { nostr.Shim } {
+    first_byte_key(first).public_key()
+}

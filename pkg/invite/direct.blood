@@ -1,0 +1,176 @@
+// Direct invites. Ported from
+// ../concord-go/pkg/invite/direct.go.
+//
+// A Direct Invite hands a bundle straight to a known npub as a
+// standard NIP-59 giftwrap whose rumor is kind 3313; the outer
+// wrap carries the indexed k tag so the recipient can query
+// exactly their invites (CORD-05 §6). The wrap is built inline
+// (mirroring nostr-blood's nip59.gift_wrap) because the k tag must
+// be present before the wrap is signed and nostr-blood's
+// gift_wrap takes no pre-sign modify hook; opening delegates to
+// nostr.nip59.gift_unwrap for the raw-secret path and inlines the
+// signer unwrap for the KeySigner path (as concord.dm does).
+namespace concord.invite
+
+/// The rumor kind a Direct Invite carries (CORD-05 §6)
+/// (Go: KindDirectInvite).
+pub const KindDirectInvite: nostr.Kind = nostr.Kind { v: 3313u16 }
+
+priv fn signer_copy_of(secret: nostr.SecretKey) -> nostr.KeySigner {
+    nostr.KeySigner.new(move nostr.SecretKey.from_slice(secret.bytes()) ?? nostr.SecretKey.zero())
+}
+
+priv fn randomized_past() -> nostr.Timestamp needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let v = std.sys.Random.bytes(8u64)?
+    let n: u64 = 0u64
+    for b in v {
+        n = (n << 8u64) | b.to_u64()
+    }
+    let offset = ((n % 600u64) * 60u64).to_i64()
+    nostr.Timestamp { secs: nostr.Timestamp.now().secs - offset }
+}
+
+/// Seals and gift-wraps a rumor for recipient, signing the seal
+/// through signer and tagging the wrap with k=3313 before signing
+/// it (Go: nip59.GiftWrap with the DirectInvite mutate hook).
+priv fn gift_wrap_direct(rumor: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let rumor_owned = rumor.clone()
+    rumor_owned.sig = nostr.ZeroSig
+    let seal_ct = signer.encrypt(rumor_owned.to_json(), recipient)?
+    let seal = nostr.Event.new()
+    seal.kind = nostr.KindSeal
+    seal.content = seal_ct
+    seal.created_at = randomized_past()?
+    seal.tags = nostr.Tags { items: [] }
+    signer.sign_event(mut seal)?
+    let nonce_sk = nostr.SecretKey.generate()?
+    let temp_ck = nostr.nip44.generate_conversation_key(recipient, nonce_sk)?
+    let gw_ct = nostr.nip44.encrypt(seal.to_json(), temp_ck, .None)?
+    let gw = nostr.Event.new()
+    gw.kind = nostr.KindGiftWrap
+    gw.content = gw_ct
+    gw.created_at = randomized_past()?
+    gw.tags = nostr.Tags { items: [
+        nostr.Tag { items: ["p".clone(), recipient.hex()] },
+        nostr.Tag { items: ["k".clone(), "3313".clone()] },
+    ] }
+    gw.sign(nonce_sk)?
+    nonce_sk.wipe()
+    gw
+}
+
+priv fn direct_invite_with_signer(b: Bundle, inviter_pub: nostr.PubKey, signer: nostr.KeySigner, recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    b.validate()?
+    let plain = b.encode()
+    let rumor = nostr.Event.new()
+    rumor.kind = KindDirectInvite
+    rumor.pubkey = inviter_pub
+    rumor.created_at = created_at
+    rumor.content = plain
+    rumor.tags = nostr.Tags { items: [] }
+    rumor.id = rumor.get_id()
+    gift_wrap_direct(rumor, recipient, signer)?
+}
+
+/// Hands a bundle straight to a known npub as a standard NIP-59
+/// giftwrap whose rumor is kind 3313 (Go: DirectInvite).
+pub fn direct_invite(b: Bundle, inviter: nostr.SecretKey, recipient: nostr.PubKey) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    b.validate()?
+    let recipient_ok: bool = try {
+        let _checked = nostr.PubKey.from_hex_checked(recipient.hex())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !recipient_ok { fail .DirectInvite }
+    direct_invite_with_signer(b, inviter.public_key(), signer_copy_of(inviter), recipient, nostr.Timestamp.now())?
+}
+
+/// DirectInvite for a caller that holds no raw secret
+/// (NIP-07/NIP-46): the rumor and seal are signed through signer.
+/// created_at is the rumor's declared time (unix seconds); zero
+/// uses the wall clock (Go: DirectInviteKeyer).
+pub fn direct_invite_signer(b: Bundle, signer: nostr.KeySigner, recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    b.validate()?
+    if recipient == nostr.ZeroPK { fail .DirectInvite }
+    let inviter_pub = signer.public_key()
+    let created = if created_at.secs == 0i64 {
+        nostr.Timestamp.now()
+    } else {
+        created_at
+    }
+    direct_invite_with_signer(b, inviter_pub, signer, recipient, created)?
+}
+
+/// Verifies and opens a Direct Invite addressed to the holder,
+/// returning the bundle and the inviter's seal-verified npub
+/// (Go: OpenDirectInvite).
+pub fn open_direct_invite(wrap: nostr.Event, recipient: nostr.SecretKey) -> (Bundle, nostr.PubKey) needs { nostr.Shim } fails { Error } {
+    let rumor: nostr.Event = try { nostr.nip59.gift_unwrap(wrap, recipient)? } catch {
+        _ => fail .DirectInvite,
+    }
+    if rumor.kind != KindDirectInvite {
+        fail .NotInviteWrap
+    }
+    let parsed = parse_bundle(rumor.content.clone())?
+    let clean = parsed.sanitize()
+    clean.validate()?
+    (clean, rumor.pubkey)
+}
+
+priv fn addressed_to(wrap: nostr.Event, account: nostr.PubKey) -> bool {
+    let hex = account.hex()
+    for tag in wrap.tags.items.clone() {
+        if tag.items.len() >= 2u64 && tag.items[0u64] == "p" && tag.items[1u64] == hex {
+            return true
+        }
+    }
+    false
+}
+
+/// OpenDirectInvite for a caller that holds no raw secret
+/// (NIP-07/NIP-46), additionally verifying the outer wrap: kind
+/// 1059, a valid signature, and a p tag for the recipient. It
+/// returns the inviter and the rumor's declared time in unix
+/// milliseconds (NIP-59 tweaks the wrap timestamp, so the rumor
+/// is authoritative for when it was sent)
+/// (Go: OpenDirectInviteKeyer).
+pub fn open_direct_invite_signer(wrap: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> (Bundle, nostr.PubKey, concord.wire.Millis) needs { nostr.Shim } fails { Error } {
+    if wrap.kind != nostr.KindGiftWrap {
+        fail .NotInviteWrap
+    }
+    if !wrap.verify_id_and_signature() {
+        fail .DirectInvite
+    }
+    if !addressed_to(wrap.clone(), recipient) {
+        fail .NotInviteWrap
+    }
+    let seal_json: str = try { signer.decrypt(wrap.content.clone(), wrap.pubkey)? } catch {
+        _ => fail .DirectInvite,
+    }
+    let seal: nostr.Event = try { nostr.Event.from_json(seal_json)? } catch {
+        _ => fail .DirectInvite,
+    }
+    if !seal.verify_signature() {
+        fail .DirectInvite
+    }
+    let rumor_json: str = try { signer.decrypt(seal.content.clone(), seal.pubkey)? } catch {
+        _ => fail .DirectInvite,
+    }
+    let rumor_parsed: nostr.Event = try { nostr.Event.from_json(rumor_json)? } catch {
+        _ => fail .DirectInvite,
+    }
+    let rumor = rumor_parsed.clone()
+    rumor.pubkey = seal.pubkey
+    rumor.id = rumor.get_id()
+    if rumor.kind != KindDirectInvite {
+        fail .NotInviteWrap
+    }
+    if rumor.id != rumor.get_id() {
+        fail .DirectInvite
+    }
+    let parsed = parse_bundle(rumor.content.clone())?
+    let clean = parsed.sanitize()
+    clean.validate()?
+    (clean, rumor.pubkey, concord.wire.Millis { v: rumor.created_at.secs * 1000i64 })
+}

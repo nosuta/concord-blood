@@ -17,6 +17,8 @@ pub enum Error {
     Bundle,
     Revoked,
     Expired,
+    DirectInvite,
+    NotInviteWrap,
 }
 
 /// The addressable bundle event kind (CORD-02 Appendix B)
