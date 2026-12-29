@@ -466,8 +466,14 @@ under option (B).
       against a local relay in both directions. Discover then
       landed too (client fetch/discoverpublish cores, CLI
       discover + join --link/--locator, revoke/sever unlisting,
-      smoke-verified live). Still deferred: call (voice broker),
-      invite --refresh/--prune and join-counts.
+      smoke-verified live). Invite --refresh/--prune and the
+      list join-counts have landed (cmd/concord-cli invite:
+      refresh re-seals at the current epoch, prune retires
+      expired links with registry-failure reporting — the
+      Blood result carries signer keys only, so the CLI prints
+      a generic registry failure reason where Go prints the
+      error text). Call (voice broker) remains deferred,
+      dropped per the Phase 7 decision.
 - [x] Cross-implementation checks: communities/events created by the Go
       CLI fold identically here and vice versa (verified 2026-12-28
       against a local `nak serve` relay with env-only keys, never

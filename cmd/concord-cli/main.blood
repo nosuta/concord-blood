@@ -9,12 +9,14 @@
 // keygen, create (with genesis publish), communities, channels,
 // members, history, channel-create/update/delete/move/rekey,
 // send, metadata, refound, dissolve, role-create/update/roles,
-// grant, ban, kick, invite (create/list/revoke/forget), join
+// grant, ban, kick, invite (create/list with join counts/
+// revoke/forget/refresh/prune), join
 // (--bundle-file/--link/--locator), discover, listen, help —
 // with Go's global flags (--store/--secret/--relay/--offline,
 // env fallbacks CONCORD_SECRET/CONCORD_RELAYS, default store
 // ~/.concord/store.db) and output formats. Still deferred:
-// call (voice broker) and published-list recovery merges.
+// call (voice broker, dropped per Phase 7 decision C) and
+// published-list recovery merges.
 //
 // Blood divergences: exit status is success vs failure (no 2);
 // send still requires a reachable relay (publish_to_relays has
@@ -443,7 +445,7 @@ priv fn cli_usage() -> () needs { std.sys.Stdio } {
     cli_err("  join        --bundle-file <path> --token <hex> | --link <url> | --locator <naddr> --fragment <frag>".clone())
     cli_err("  discover    [--limit <n>] [--no-resolve] [--json] [--publish <link>] [--unlist <event-id>]".clone())
     cli_err("  help".clone())
-    cli_err("Not yet: call (voice broker), invite --refresh/--prune.".clone())
+    cli_err("Not yet: call (voice broker — dropped per Phase 7 decision C).".clone())
 }
 
 priv fn cli_ws_config() -> http.WsDialConfig {
