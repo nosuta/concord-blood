@@ -825,11 +825,11 @@ priv fn cli_cmd_listen(mut c: concord.client.Client, mut pool: nostr.transport.P
         cli_print_event(ev.clone())
     }
     let sync_evs: Option<Vec<concord.client.ClientEvent>> = if all_channels {
-        try { let (_res, evs) = s.sync(mut pool, g.relays.clone(), cli_ws_config(), 20000u64, cli_now())?; .Some(evs) } catch {
+        try { let (_res, evs) = s.sync(mut c, mut pool, g.relays.clone(), cli_ws_config(), 20000u64, cli_now())?; .Some(evs) } catch {
             _ => .None,
         }
     } else {
-        try { let (_res, evs) = s.sync_state(mut pool, g.relays.clone(), cli_ws_config(), 20000u64, cli_now())?; .Some(evs) } catch {
+        try { let (_res, evs) = s.sync_state(mut c, mut pool, g.relays.clone(), cli_ws_config(), 20000u64, cli_now())?; .Some(evs) } catch {
             _ => .None,
         }
     }
@@ -1202,7 +1202,7 @@ priv fn cli_cmd_refound(mut c: concord.client.Client, mut pool: nostr.transport.
         }
     }
     if g.relays.len() != 0u64 {
-        let synced: bool = try { s.sync_state(mut pool, g.relays.clone(), cli_ws_config(), 90000u64, cli_now())?; true } catch {
+        let synced: bool = try { s.sync_state(mut c, mut pool, g.relays.clone(), cli_ws_config(), 90000u64, cli_now())?; true } catch {
             _ => false,
         }
         if !synced {

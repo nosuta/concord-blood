@@ -526,6 +526,18 @@ under option (B).
       public/non-staff) also landed in rekey_tests. Remaining
       fake-pool-only scenarios: SyncState/Run adoption
       variants and refound-derived member retention.
+      Update 2026-12-29 (slice 31): Sync/SyncState/SyncChannel
+      now run Go's entry catch-up (`sync_catch_up` in
+      sync.blood: adopt missed rotations with the account's
+      local key before deriving scopes; the three signatures
+      take the Client, warmup/CLI/nosuta callers updated).
+      The env-gated live test gained fresh-device
+      SyncChannel-entry and SyncState-entry scenarios
+      (both rotations adopted at the entry, channel adopted
+      from the compacted Control Plane, new-epoch post
+      visible). Remaining fake-pool-only: the Run-start
+      adoption live variant and refound-derived member
+      retention (TestRefoundDerivedMembersKeepsJoiners).
       Parity audit (2026-12-28): pkg/* is at/above Go test counts
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests

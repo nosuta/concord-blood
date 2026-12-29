@@ -30,8 +30,9 @@ test "sync over empty relays announces zero stored" {
             let owner_pub = owner.public_key()
             let access = concord.community.new_access(owner_pub)?
             let s = syn_session(access.clone(), owner_pub, [7u8; 32])?
+            let c = new_client(default_config())?
             let pool = nostr.transport.Pool.new()
-            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut pool, [], syn_config(), 100u64, concord.wire.Millis { v: 1000000i64 })?) } catch {
+            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut c, mut pool, [], syn_config(), 100u64, concord.wire.Millis { v: 1000000i64 })?) } catch {
                 _ => .None
             }
             match outcome {
@@ -75,8 +76,9 @@ test "sync folds stored wraps without fetching" {
             let scope = s.chat_scope(cid)?
             concord.store.Store.put([concord.store.Event { scope: scope.clone(), event: wrap.clone() }])?
 
+            let c = new_client(default_config())?
             let pool = nostr.transport.Pool.new()
-            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut pool, [], syn_config(), 100u64, now)?) } catch {
+            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut c, mut pool, [], syn_config(), 100u64, now)?) } catch {
                 _ => .None
             }
             match outcome {
@@ -119,8 +121,9 @@ test "sync channel gates unknown channels" {
             let owner_pub = owner.public_key()
             let access = concord.community.new_access(owner_pub)?
             let s = syn_session(access.clone(), owner_pub, [7u8; 32])?
+            let c = new_client(default_config())?
             let pool = nostr.transport.Pool.new()
-            let rejected: bool = try { s.sync_channel(mut pool, [], syn_config(), [9u8; 32], 100u64, concord.wire.Millis { v: 1000000i64 })?; false } catch { _ => true }
+            let rejected: bool = try { s.sync_channel(mut c, mut pool, [], syn_config(), [9u8; 32], 100u64, concord.wire.Millis { v: 1000000i64 })?; false } catch { _ => true }
             assert rejected
             pool.close("test")
         }

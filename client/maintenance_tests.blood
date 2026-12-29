@@ -186,8 +186,9 @@ test "sync purges expired wraps during its pass" {
                 connect_timeout_ms: 5000u64,
                 client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
             }
+            let c = new_client(default_config())?
             let pool = nostr.transport.Pool.new()
-            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut pool, [], config, 100u64, concord.wire.Millis { v: 1500000i64 })?) } catch {
+            let outcome: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(s.sync(mut c, mut pool, [], config, 100u64, concord.wire.Millis { v: 1500000i64 })?) } catch {
                 _ => .None,
             }
             match outcome {

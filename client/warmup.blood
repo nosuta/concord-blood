@@ -92,7 +92,7 @@ pub fn Client.warmup_communities(mut c: Client, mut pool: nostr.transport.Pool, 
     // planes, persisting the opened-rumor cache.
     for sess in sessions.clone() {
         let work = sess.clone()
-        let synced: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(work.sync_state(mut pool, work.relays.clone(), config.clone(), timeout_ms, now)?) } catch {
+        let synced: Option<(SyncResult, Vec<ClientEvent>)> = try { .Some(work.sync_state(mut c, mut pool, work.relays.clone(), config.clone(), timeout_ms, now)?) } catch {
             _ => .None,
         }
         match synced {
@@ -121,7 +121,7 @@ pub fn Client.warmup_communities(mut c: Client, mut pool: nostr.transport.Pool, 
         let i = 0u64
         while i < take {
             let ch_id = channels[i].id
-            let res: Option<SyncResult> = try { let (r, _evs) = work.sync_channel(mut pool, work.relays.clone(), config.clone(), ch_id, timeout_ms, now)?; .Some(r) } catch {
+            let res: Option<SyncResult> = try { let (r, _evs) = work.sync_channel(mut c, mut pool, work.relays.clone(), config.clone(), ch_id, timeout_ms, now)?; .Some(r) } catch {
                 _ => .None,
             }
             match res {
