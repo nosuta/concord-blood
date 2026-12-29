@@ -1,26 +1,21 @@
-// Workspace for concord-blood and its vendored nostr-blood
-// submodule (third_party/nostr-blood, a git submodule of
-// github.com/nosuta/nostr-blood).
-//
-// Blood resolves `.Path` dependencies only between workspace
-// members inside the checkout, so nostr-blood rides along as a
-// submodule: a fresh `git clone --recurse-submodules` of this
-// repo builds standalone. The toolchain pin is root-only and
-// lives here; nostr-blood's own package.blood deliberately
-// carries none (standalone checkouts run unpinned). Bump the
-// submodule pin deliberately when consuming nostr-blood changes.
+// Workspace for concord-blood's packages. nostr-blood is a
+// .Git dependency (tag pinned in each package.blood), not a
+// submodule: Blood refuses to export submodules when this
+// repo is consumed as a .Git dependency, so a fresh clone
+// builds standalone with the nostr sources fetched by tag.
+// The toolchain pin is root-only and lives here.
 Workspace {
     members: [
         "pkg/*",
         "client",
         "cmd/*",
-        "third_party/nostr-blood",
     ]
     toolchain: "0.0.25"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["nostr", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["nostr", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["nostr", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["nostr", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
