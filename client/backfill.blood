@@ -1,10 +1,12 @@
 // Key backfills and rotation warnings. Ported from
 // ../concord-go/client/autobackfill.go and keywarnings.go.
 //
-// Deferred: writer-certificate delivery inside
-// backfillChannelAccess, and join-time delivery wiring in the
-// run loop (join_backfill_channels computes the set; the Run
-// driver slice calls backfill_member_channels).
+// Writer-certificate delivery inside backfillChannelAccess
+// has landed (the restricted half at the end of the op);
+// join-time delivery wiring in the run loop remains the
+// Run driver's business (join_backfill_channels computes
+// the set; the Run driver slice calls
+// backfill_member_channels).
 namespace concord.client
 
 /// How far back a join may be and still trigger key delivery
@@ -558,6 +560,81 @@ pub fn Session.backfill_channel_access(mut s: Session, mut pool: nostr.transport
                                 }
                             }
                             .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // Writer half (Go: backfillChannelAccess's restricted
+    // section): a writer's certificate rides the same access
+    // plane; deliver the epoch secret and a fresh certificate
+    // to every entitled sender this session can certify (only
+    // the epoch's minter holds the certifier secret).
+    match s.writers(channel_id) {
+        .Some(ledger) => {
+            let seal_kind_opt: Option<nostr.Kind> = try { .Some(concord.community.plane_seal_kind(concord.community.PlaneChat)?) } catch {
+                _ => .None
+            }
+            match seal_kind_opt {
+                .Some(seal_kind) => {
+                    for recipient in recipients.clone() {
+                        if !s.state.can_in_channel(recipient, channel_id, concord.community.PermSendMessages) {
+                            continue
+                        }
+                        for entry in ledger.ledger.clone() {
+                            if entry.kind != "writer" {
+                                continue
+                            }
+                            match entry.certifier.clone() {
+                                .Some(_) => {
+                                    let held: Option<WriterKeyEntry> = {
+                                        let found: Option<WriterKeyEntry> = .None
+                                        for wk in s.writer_keys.clone() {
+                                            if wk.channel == channel_id && wk.epoch == entry.epoch && wk.certifier != [0u8; 32] {
+                                                found = .Some(wk.clone())
+                                            }
+                                        }
+                                        found
+                                    }
+                                    match held {
+                                        .Some(wk) => {
+                                            let certifier_sk: nostr.SecretKey = nostr.SecretKey.from_slice(wk.certifier) ?? nostr.SecretKey.zero()
+                                            let sig_opt: Option<Vec<u8>> = try { .Some(concord.community.writer_cert_signature(certifier_sk, s.community_id, channel_id, entry.epoch, recipient)?) } catch {
+                                                _ => .None
+                                            }
+                                            match sig_opt {
+                                                .Some(sig) => {
+                                                    let rumor_opt: Option<nostr.Event> = try { .Some(concord.community.writer_delivery_rumor(secret_copy_of(author_key), channel_id, entry.epoch, wk.secret, recipient, sig.clone(), nostr.Timestamp { secs: at.v / 1000i64 })?) } catch {
+                                                        _ => .None
+                                                    }
+                                                    match rumor_opt {
+                                                        .Some(rumor) => {
+                                                            let wrap_opt: Option<nostr.Event> = try { .Some(concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer_copy_of(author_key), nostr.Tags { items: [] })?) } catch {
+                                                                _ => .None
+                                                            }
+                                                            match wrap_opt {
+                                                                .Some(wrap) => {
+                                                                    if publish_to_relays(mut pool, relays.clone(), wrap, timeout_ms, config.clone()) {
+                                                                        published += 1u64
+                                                                    }
+                                                                }
+                                                                .None => {}
+                                                            }
+                                                        }
+                                                        .None => {}
+                                                    }
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                },
+                                .None => continue,
+                            }
                         }
                     }
                 }

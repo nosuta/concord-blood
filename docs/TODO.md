@@ -384,9 +384,11 @@ are this repo's gate (see AGENTS.md).
       StopWriter/OpenChannelWriters appends, Writers read;
       `send.blood` build_chat_rumor seals under the writer
       address with wepoch/wcert tags when the folded ledger
-      is active and the secret is held). Remaining: writer
-      fan-out deliveries inside backfill (restrict delivers
-      to the owner only, as in Go). run_poll/run_once now take the client and the
+      is active and the secret is held). Writer fan-out has
+      landed too (`backfill_channel_access` restricted half:
+      per-recipient certificates minted with the held
+      certifier secret, secret+cert delivered over the
+      access plane). run_poll/run_once now take the client and the
       account signer explicitly.
       History frontier/backfill landed too (`client/historyfrontier.blood`:
       persisted per-channel frontier proofs with covers()

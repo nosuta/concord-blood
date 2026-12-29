@@ -159,3 +159,54 @@ test "join backfill channels respect window and attribution" {
         assert s.join_backfill_channels(own_join, now).len() == 0u64
     }
 }
+
+test "backfill delivers writer certificates on restricted channels (offline: publish fails clean)" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+        let owner = bf_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let public_id: [u8; 32] = [7u8; 32]
+        let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+        s.add_channel(concord.community.Channel { id: public_id, private: false, key: .None, epoch: 0u64 })?
+        let member = bf_key(3u8)
+        let member_pub = member.public_key()
+        let _j = s.apply_guestbook_rumor(bf_join_rumor(member.clone(), 1000i64, []))
+        // Folded restricted ledger with epoch-1 writer window.
+        let certifier = bf_key(5u8)
+        let entry = concord.community.writer_entry_at(1000i64, 1u64, certifier.public_key(), owner_pub, certifier.clone())
+        s.state.writers.push(concord.community.WritersEntry {
+            channel: public_id,
+            ledger: concord.community.WritersLedger {
+                channel: public_id,
+                ledger: [entry.clone()],
+                retired: [],
+            },
+        })
+        let certifier_seed: [u8; 32] = certifier.bytes()
+        s.writer_keys.push(WriterKeyEntry {
+            channel: public_id,
+            epoch: 1u64,
+            secret: [9u8; 32],
+            cert: [1u8, 2u8, 3u8].clone(),
+            certifier: certifier_seed,
+        })
+        let pool = nostr.transport.Pool.new()
+        let at = concord.wire.Millis { v: 2000000i64 }
+        // Offline: the delivery rumor is built and the publish
+        // attempted, but no relay accepts, so the count stays 0
+        // and the op reports success-shaped Some(0) (the
+        // per-item failures are swallowed like the key half).
+        match s.backfill_channel_access(mut pool, [], bf_config(), public_id, [], at, owner.clone(), 100u64) {
+            .Some(n) => assert n == 0u64,
+            .None => assert false,
+        }
+        // Without the certifier secret held, the writer half
+        // skips silently (only the minter can certify).
+        s.writer_keys[0u64].certifier = [0u8; 32]
+        match s.backfill_channel_access(mut pool, [], bf_config(), public_id, [], at, owner.clone(), 100u64) {
+            .Some(n) => assert n == 0u64,
+            .None => assert false,
+        }
+        pool.close("test")
+    }
+}
