@@ -50,9 +50,9 @@ Lock {
       name: "nostr"
       url: "https://github.com/nosuta/nostr-blood"
       version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "7e2ac685e26872930e0890996719085830b94681"
-      hash: "blake3:a5bb89d97956b6827799417c4de9fe1a3e980f5052aa4f4038f97c6a4a58002f"
+      ref: "refs/tags/v0.1.1"
+      commit: "ea3642ed2905ea2b0bc545574dd71f928d4aa1a1"
+      hash: "blake3:d0c0f50a55ddcb9cc95f7f3f19fbfcd0af993311afe7cd3fcf6ab24cd1aa7803"
       deps: ["http", "md"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
       allow_ffi: true
