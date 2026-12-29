@@ -1,0 +1,119 @@
+// JsDb layer tests: a scripted fake JsDbHost records the JSON
+// requests and answers with canned responses, exercising the
+// wire encoding, row decoding, transaction ops, and error
+// mapping without a real SQLite host.
+namespace concord.store
+
+priv fn fake_write_resp(resp: str, mut out: [u8]) -> i64 {
+    let bytes: [u8] = resp.clone()
+    if bytes.len() > out.len() {
+        return -2i64
+    }
+    for i in 0u64..bytes.len() {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_i64()
+}
+
+priv layer FakeJsDbHost: JsDbHost {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+
+    fn request(_db: i32, req: [u8], mut out: [u8]) -> i64 {
+        let text: str = std.text.from_utf8_lossy(req.clone())
+        recorded.with { mut log => log.push(text.clone()) }
+        if text.contains("\"op\":\"open\"") {
+            return fake_write_resp("{\"ok\":true,\"db\":7}".clone(), mut out)
+        }
+        if text.contains("\"op\":\"query\"") {
+            return fake_write_resp("{\"ok\":true,\"columns\":[\"id\",\"v\"],\"rows\":[[{\"t\":\"int\",\"v\":\"5\"},{\"t\":\"text\",\"v\":\"hi\"}],[{\"t\":\"null\"},{\"t\":\"blob\",\"v\":\"aGk=\"}]],\"changes\":0,\"lastRowid\":\"42\"}".clone(), mut out)
+        }
+        fake_write_resp("{\"ok\":true,\"changes\":2,\"lastRowid\":\"42\"}".clone(), mut out)
+    }
+
+    fn is_web() -> bool {
+        true
+    }
+}
+
+priv layer FakeJsDbHostBusy: JsDbHost {
+    fn request(_db: i32, _req: [u8], mut out: [u8]) -> i64 {
+        if _db == 0i32 {
+            return fake_write_resp("{\"ok\":true,\"db\":3}".clone(), mut out)
+        }
+        fake_write_resp("{\"ok\":false,\"code\":5,\"error\":\"database is locked\"}".clone(), mut out)
+    }
+
+    fn is_web() -> bool {
+        true
+    }
+}
+
+priv layer FakeJsDbHostDown: JsDbHost {
+    fn request(_db: i32, req: [u8], mut out: [u8]) -> i64 {
+        let text: str = std.text.from_utf8_lossy(req.clone())
+        if text.contains("\"op\":\"open\"") {
+            return fake_write_resp("{\"ok\":true,\"db\":3}".clone(), mut out)
+        }
+        -1i64
+    }
+
+    fn is_web() -> bool {
+        true
+    }
+}
+
+test "jsdb: exec/query/pragma/tx over the JSON protocol" {
+    provide { FakeJsDbHost, JsDb("test.db") } {
+        assert sql.Db.dialect() == sql.Dialect.Sqlite
+        let out_exec: sql.BatchOut = sql.Db.run(.Auto, .Exec, "INSERT INTO t VALUES (?, ?, ?)", [sql.int(3i64), sql.text("héllo \"q\""), sql.bytes([104u8, 105u8])], 0u64)?
+        match out_exec {
+            .Exec { changes } => assert changes == 2i64,
+            _ => assert false,
+        }
+        let out_q: sql.BatchOut = sql.Db.run(.Auto, .Query, "SELECT id, v FROM t", [], 0u64)?
+        match out_q {
+            .Rows { rows } => {
+                assert rows.columns == ["id", "v"]
+                assert rows.items.len() == 2u64
+                assert rows.items[0u64].vals[0u64] == sql.Val.Int(5i64)
+                assert rows.items[0u64].vals[1u64] == sql.Val.Text("hi".clone())
+                assert rows.items[1u64].vals[0u64] == sql.Val.Null
+                assert rows.items[1u64].vals[1u64] == sql.Val.Bytes([104u8, 105u8])
+            },
+            _ => assert false,
+        }
+        assert sql.sqlite.Sqlite.last_insert_rowid()? == 5i64
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 5i64
+        sql.Db.exec_script("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);")?
+        let tx: u64 = sql.Db.begin(.Immediate)?
+        let _in_tx: sql.BatchOut = sql.Db.run(.In(tx), .Exec, "UPDATE t SET v = ?", [sql.text("x".clone())], 0u64)?
+        sql.Db.commit(tx)?
+        let _ = JsDbHost.is_web()
+    }
+}
+
+test "jsdb: busy host error maps to sql.Error.Busy" {
+    provide { FakeJsDbHostBusy, JsDb("busy.db") } {
+        let failed: bool = try {
+            let _o: sql.BatchOut = sql.Db.run(.Auto, .Exec, "INSERT INTO t VALUES (1)", [], 0u64)?
+            false
+        } catch {
+            sql.Error.Busy => true,
+            _ => false,
+        }
+        assert failed
+    }
+}
+
+test "jsdb: dead host maps to sql.Error.Internal" {
+    provide { FakeJsDbHostDown, JsDb("down.db") } {
+        let failed: bool = try {
+            let _o: sql.BatchOut = sql.Db.run(.Auto, .Exec, "INSERT INTO t VALUES (1)", [], 0u64)?
+            false
+        } catch {
+            sql.Error.Internal => true,
+            _ => false,
+        }
+        assert failed
+    }
+}

@@ -1,0 +1,443 @@
+// JS-host SQLite backend for web (the JsDb layer).
+//
+// On wasm32-unknown-unknown the Blood runtime's libc write
+// path never reaches the JS host, so bsqlite's file VFS cannot
+// open a database (nosuta web Init fails closed). Instead the
+// web host (blooder web/worker.js createJsDb) embeds the
+// official SQLite JS/Wasm build with its OPFS VFS — the same
+// distribution godash ships for go-wasmsqlite — and this layer
+// implements sql.Db + sql.sqlite.Sqlite over JSON
+// request/response round-trips (host_db_request). Natively the
+// host symbols are stubs (blooder csrc/host_stub.c) and this
+// layer is never provided; AppStoreLive selects it only when
+// JsDbHost.is_web().
+//
+// Wire protocol (one JSON object each way):
+//   req:  {"op":"open","path":...}
+//         {"op":"close"}
+//         {"op":"exec","sql":...,"params":[val...]}
+//         {"op":"query","sql":...,"params":[val...]}
+//         {"op":"exec_script","sql":...}
+//   val:  {"t":"null"} | {"t":"bool","v":true}
+//         | {"t":"int","v":"<decimal i64 as string>"}
+//         | {"t":"float","v":<number>} | {"t":"text","v":...}
+//         | {"t":"blob","v":"<base64>"}
+//   resp: {"ok":true,"db":N,"changes":N,"lastRowid":"N",
+//          "columns":[...],"rows":[[val...]]}
+//         | {"ok":false,"code":<sqlite result code>,"error":"..."}
+namespace concord.store
+
+/// Raw host symbols (web/worker.js satisfies them; native
+/// host_stub.c stubs fail requests and report is_web = 0).
+shareable extern service JsDbHostSys {
+    fn request(db: i32, req: [u8], mut out: [u8]) -> i64 = "host_db_request"
+    fn is_web() -> i32 = "host_is_web"
+}
+
+/// Host database bridge. The default layer forwards to the
+/// extern symbols; tests substitute a scripted fake.
+pub shareable service JsDbHost default JsDbHostLive {
+    fn request(db: i32, req: [u8], mut out: [u8]) -> i64
+    fn is_web() -> bool
+}
+
+/// Default JsDbHost layer over the raw host symbols.
+pub layer JsDbHostLive: JsDbHost needs { JsDbHostSys } {
+    fn request(db: i32, req: [u8], mut out: [u8]) -> i64 {
+        JsDbHostSys.request(db, req, mut out)
+    }
+
+    fn is_web() -> bool {
+        JsDbHostSys.is_web() == 1i32
+    }
+}
+
+struct JsResp {
+    ok: bool = false,
+    code: i64 = 1i64,
+    error: str = "",
+    db: i32 = 0i32,
+    changes: i64 = 0i64,
+    last_rowid: i64 = 0i64,
+    columns: Vec<str> = [],
+    rows: Vec<Vec<sql.Val>> = [],
+}
+
+struct JsDbState {
+    depth: i64 = 0i64,
+    next_tx: u64 = 1u64,
+}
+
+priv fn jsdb_escape(s: str) -> str {
+    let out: Vec<u8> = []
+    let bytes: [u8] = s.clone()
+    for b in bytes {
+        match b {
+            34u8 => out.push_bytes("\\\"".clone()),
+            92u8 => out.push_bytes("\\\\".clone()),
+            10u8 => out.push_bytes("\\n".clone()),
+            13u8 => out.push_bytes("\\r".clone()),
+            9u8 => out.push_bytes("\\t".clone()),
+            8u8 => out.push_bytes("\\b".clone()),
+            12u8 => out.push_bytes("\\f".clone()),
+            _ => {
+                if b < 32u8 {
+                    out.push_bytes("\\u00".clone())
+                    let hexd: [u8] = "0123456789abcdef".clone()
+                    out.push(hexd[b.to_u64() >> 4u64])
+                    out.push(hexd[b.to_u64() & 15u64])
+                } else {
+                    out.push(b)
+                }
+            },
+        }
+    }
+    std.text.from_utf8_lossy(out.clone())
+}
+
+priv fn jsdb_b64(data: [u8]) -> str {
+    let encoded_len = std.enc.base64_encoded_len(data.len(), std.enc.Base64.Standard)
+    let out: Vec<u8> = []
+    for _ in 0..encoded_len { out.push(0u8) }
+    let _n = std.enc.base64_encode_into(data, std.enc.Base64.Standard, mut out.view_of_mut())
+    std.text.from_utf8_lossy(out.clone())
+}
+
+priv fn jsdb_val_json(v: sql.Val) -> str fails { sql.Error } {
+    match v.clone() {
+        .Null => "{\"t\":\"null\"}".clone(),
+        .Bool(b) => if b { "{\"t\":\"bool\",\"v\":true}".clone() } else { "{\"t\":\"bool\",\"v\":false}".clone() },
+        .Int(i) => "{\"t\":\"int\",\"v\":\"${i}\"}".clone(),
+        .Real(f) => "{\"t\":\"float\",\"v\":${f}}".clone(),
+        .Text(t) => "{\"t\":\"text\",\"v\":\"${jsdb_escape(t.clone())}\"}".clone(),
+        .Bytes(b) => "{\"t\":\"blob\",\"v\":\"${jsdb_b64(b.view_of())}\"}".clone(),
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+priv fn jsdb_params_json(params: [sql.Val]) -> str fails { sql.Error } {
+    let parts: Vec<str> = []
+    for p in params {
+        parts.push(jsdb_val_json(p.clone())?)
+    }
+    "[${join_strs(parts.clone(), ",")}]".clone()
+}
+
+priv fn jsdb_val_decode(cur: std.json.Cursor) -> sql.Val fails { std.json.Bad } {
+    let t: str = cur.opt_str("t")? ?? ""
+    match t.clone() {
+        "null" => sql.Val.Null,
+        "bool" => sql.Val.Bool(cur.opt_bool("v")? ?? false),
+        "int" => {
+            let raw: str = cur.opt_str("v")? ?? "0"
+            let parsed: i64 = try { std.text.parse_i64(raw.clone())? } catch { _ => 0i64 }
+            sql.Val.Int(parsed)
+        },
+        "float" => sql.Val.Real(cur.opt_f64("v")? ?? 0.0),
+        "text" => sql.Val.Text(cur.opt_str("v")? ?? ""),
+        "blob" => {
+            let raw: str = cur.opt_str("v")? ?? ""
+            let bytes: Vec<u8> = try { std.enc.base64_decode_vec(raw.clone(), std.enc.Base64.Standard)? } catch { _ => [] }
+            sql.Val.Bytes(bytes.clone())
+        },
+        _ => sql.Val.Null,
+    }
+}
+
+priv fn jsdb_parse_resp(bytes: [u8]) -> JsResp {
+    let parsed: Option<JsResp> = try {
+        let cur = std.json.Cursor.new(bytes)
+        let resp = JsResp.new()
+        resp.ok = cur.opt_bool("ok")? ?? false
+        resp.code = cur.opt_i64("code")? ?? 1i64
+        resp.error = cur.opt_str("error")? ?? ""
+        resp.db = (cur.opt_i64("db")? ?? 0i64).to_i32()
+        resp.changes = cur.opt_i64("changes")? ?? 0i64
+        let last_raw: str = cur.opt_str("lastRowid")? ?? "0"
+        resp.last_rowid = try { std.text.parse_i64(last_raw.clone())? } catch { _ => 0i64 }
+        match cur.opt_field("columns")? {
+            .Some(cols) => {
+                let cols = cols
+                loop {
+                    match cols.next_elem()? {
+                        .Some(elem) => resp.columns.push(elem.as_str()?),
+                        .None => break,
+                    }
+                }
+            },
+            .None => {}
+        }
+        match cur.opt_field("rows")? {
+            .Some(rows) => {
+                let rows = rows
+                loop {
+                    match rows.next_elem()? {
+                        .Some(row) => {
+                            let row = row
+                            let vals: Vec<sql.Val> = []
+                            loop {
+                                match row.next_elem()? {
+                                    .Some(cell) => vals.push(jsdb_val_decode(cell)?),
+                                    .None => break,
+                                }
+                            }
+                            resp.rows.push(vals.clone())
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => {}
+        }
+        .Some(resp.clone())
+    } catch {
+        _ => .None
+    }
+    match parsed.clone() {
+        .Some(r) => r.clone(),
+        .None => JsResp { ok: false, code: 1i64, error: "malformed host db response".clone() },
+    }
+}
+
+pub fn JsResp.new() -> JsResp {
+    JsResp { ok: false, code: 1i64, error: "".clone(), db: 0i32, changes: 0i64, last_rowid: 0i64, columns: [], rows: [] }
+}
+
+priv fn jsdb_map_error(code: i64, message: str) -> sql.Error {
+    if code == 5i64 {
+        return sql.Error.Busy
+    }
+    if code == 2067i64 {
+        return sql.Error.UniqueViolation
+    }
+    if code == 787i64 {
+        return sql.Error.ForeignKeyViolation
+    }
+    if code == 19i64 || code == 1555i64 || code == 275i64 {
+        return sql.Error.Constraint
+    }
+    if code == 1i64 && message.clone().contains("syntax") {
+        return sql.Error.Syntax { at: 0u64 }
+    }
+    sql.Error.Internal
+}
+
+priv fn jsdb_call(db: i32, req: str) -> JsResp needs { JsDbHost } {
+    let req_bytes: Vec<u8> = []
+    let raw: [u8] = req.clone()
+    req_bytes.push_bytes(raw)
+    let cap: u64 = 65536u64
+    let parsed: JsResp = loop (n: u64 = 0u64) {
+        let out: Vec<u8> = Vec.filled(cap, 0u8)
+        let written: i64 = JsDbHost.request(db, req_bytes.view_of(), mut out.view_of_mut())
+        if written == -2i64 && cap < 16777216u64 {
+            cap *= 2u64
+            continue(n + 1u64)
+        }
+        if written < 0i64 {
+            break JsResp { ok: false, code: 1i64, error: "host_db_request failed".clone() }
+        }
+        break jsdb_parse_resp(out.view_of()[0u64..written.to_u64()].clone())
+    }
+    parsed
+}
+
+priv fn jsdb_call_ok(db: i32, req: str) -> JsResp needs { JsDbHost } fails { sql.Error } {
+    let resp = jsdb_call(db, req.clone())
+    if !resp.ok {
+        fail jsdb_map_error(resp.code, resp.error.clone())
+    }
+    resp
+}
+
+priv fn jsdb_open(path: str) -> i32 needs { JsDbHost } fails { sql.Error } {
+    let req = "{\"op\":\"open\",\"path\":\"${jsdb_escape(path.clone())}\"}".clone()
+    let resp = jsdb_call_ok(0i32, req)?
+    resp.db
+}
+
+priv fn jsdb_close(db: i32) needs { JsDbHost } {
+    let _resp = jsdb_call(db, "{\"op\":\"close\"}".clone())
+}
+
+priv fn jsdb_exec_req(db: i32, sql_text: str, params: [sql.Val]) -> JsResp needs { JsDbHost } fails { sql.Error } {
+    let req = "{\"op\":\"exec\",\"sql\":\"${jsdb_escape(sql_text.clone())}\",\"params\":${jsdb_params_json(params)?}}".clone()
+    jsdb_call_ok(db, req.clone())?
+}
+
+priv fn jsdb_query_req(db: i32, sql_text: str, params: [sql.Val]) -> JsResp needs { JsDbHost } fails { sql.Error } {
+    let req = "{\"op\":\"query\",\"sql\":\"${jsdb_escape(sql_text.clone())}\",\"params\":${jsdb_params_json(params)?}}".clone()
+    jsdb_call_ok(db, req.clone())?
+}
+
+priv fn jsdb_scalar_i64(db: i32, sql_text: str) -> i64 needs { JsDbHost } fails { sql.Error } {
+    let resp = jsdb_query_req(db, sql_text.clone(), [])?
+    if resp.rows.len() == 0u64 {
+        fail sql.Error.NotFound
+    }
+    let row: Vec<sql.Val> = resp.rows[0u64].clone()
+    if row.len() == 0u64 {
+        fail sql.Error.NotFound
+    }
+    match row[0u64].clone() {
+        .Int(i) => i,
+        .Real(f) => f.to_i64(),
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn jsdb_begin_sql(mode: sql.TxMode) -> str {
+    match mode.clone() {
+        .Immediate => "BEGIN IMMEDIATE".clone(),
+        .Exclusive => "BEGIN EXCLUSIVE".clone(),
+        _ => "BEGIN".clone(),
+    }
+}
+
+/// JS-host SQLite Db layer (web): sql.Db + sql.sqlite.Sqlite over
+/// the host_db_request JSON protocol. One host connection per
+/// layer instance (the host caches by path); transactions map
+/// to BEGIN/COMMIT/ROLLBACK on that connection, nested begins
+/// to savepoints (the sql.tx helper drives run_savepoint's
+/// default body on top of run()).
+pub layer JsDb(path: str): sql.Db, sql.sqlite.Sqlite needs { JsDbHost } fails { sql.Error } {
+    let db: i32 = jsdb_open(path)?
+    defer jsdb_close(db)
+    let state: std.sync.Mutex<JsDbState> = std.sync.Mutex.new(JsDbState { depth: 0i64, next_tx: 1u64 })
+
+    fn dialect() -> sql.Dialect {
+        .Sqlite
+    }
+
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match kind.clone() {
+            .Exec => {
+                let resp = jsdb_exec_req(db, s.clone(), params)?
+                sql.BatchOut.Exec { changes: resp.changes }
+            },
+            _ => {
+                let resp = jsdb_query_req(db, s.clone(), params)?
+                let items: Vec<sql.Record> = []
+                for row in resp.rows.clone() {
+                    items.push(sql.Record { vals: row.clone() })
+                }
+                sql.BatchOut.Rows { rows: sql.Rows { columns: resp.columns.clone(), items: items.clone() } }
+            },
+        }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let req = "{\"op\":\"exec_script\",\"sql\":\"${jsdb_escape(s.clone())}\"}".clone()
+        let _resp = jsdb_call_ok(db, req)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let (tx_id, depth): (u64, i64) = state.with { mut st => {
+            let id: u64 = st.next_tx
+            st.next_tx += 1u64
+            st.depth += 1i64
+            (id, st.depth)
+        } }
+        if depth == 1i64 {
+            let _resp = jsdb_exec_req(db, jsdb_begin_sql(mode.clone()), [])?
+        } else {
+            let _resp = jsdb_exec_req(db, "SAVEPOINT sp_${tx_id}".clone(), [])?
+        }
+        tx_id
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let depth: i64 = state.with { mut st => {
+            st.depth -= 1i64
+            st.depth
+        } }
+        if depth == 0i64 {
+            let _resp = jsdb_exec_req(db, "COMMIT".clone(), [])?
+        } else {
+            let _resp = jsdb_exec_req(db, "RELEASE SAVEPOINT sp_${tx_id}".clone(), [])?
+        }
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let depth: i64 = state.with { mut st => {
+            st.depth -= 1i64
+            st.depth
+        } }
+        if depth == 0i64 {
+            let _resp = jsdb_exec_req(db, "ROLLBACK".clone(), [])?
+        } else {
+            let _resp = jsdb_exec_req(db, "ROLLBACK TO SAVEPOINT sp_${tx_id}".clone(), [])?
+            let _resp2 = jsdb_exec_req(db, "RELEASE SAVEPOINT sp_${tx_id}".clone(), [])?
+        }
+    }
+
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } {
+        sql.validate_ident(name.clone())?
+        jsdb_scalar_i64(db, "PRAGMA ${name}".clone())?
+    }
+
+    fn pragma_str(name: str) -> str fails { sql.Error } {
+        sql.validate_ident(name.clone())?
+        let resp = jsdb_query_req(db, "PRAGMA ${name}".clone(), [])?
+        if resp.rows.len() == 0u64 {
+            fail sql.Error.NotFound
+        }
+        let row: Vec<sql.Val> = resp.rows[0u64].clone()
+        if row.len() == 0u64 {
+            fail sql.Error.NotFound
+        }
+        match row[0u64].clone() {
+            .Text(t) => t.clone(),
+            _ => fail sql.Error.Decode,
+        }
+    }
+
+    fn pragma_exec(pragma: str) fails { sql.Error } {
+        let bytes: [u8] = pragma.clone()
+        for b in bytes {
+            if b == 59u8 || b == 0u8 {
+                fail sql.Error.Usage
+            }
+        }
+        let _resp = jsdb_exec_req(db, "PRAGMA ${pragma}".clone(), [])?
+    }
+
+    fn last_insert_rowid() -> i64 fails { sql.Error } {
+        jsdb_scalar_i64(db, "SELECT last_insert_rowid()".clone())?
+    }
+
+    fn changes() -> i64 fails { sql.Error } {
+        jsdb_scalar_i64(db, "SELECT changes()".clone())?
+    }
+
+    fn wal_checkpoint_mode(mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } {
+        let mode_sql: str = match mode.clone() {
+            .Passive => "PASSIVE".clone(),
+            .Full => "FULL".clone(),
+            .Restart => "RESTART".clone(),
+            .Truncate => "TRUNCATE".clone(),
+        }
+        let resp = jsdb_query_req(db, "PRAGMA wal_checkpoint(${mode_sql})".clone(), [])?
+        if resp.rows.len() == 0u64 {
+            return sql.sqlite.CheckpointStatus { busy: -1i64, log: -1i64, checkpointed: -1i64 }
+        }
+        let status = sql.sqlite.CheckpointStatus { busy: -1i64, log: -1i64, checkpointed: -1i64 }
+        let row: Vec<sql.Val> = resp.rows[0u64].clone()
+        let idx: u64 = 0u64
+        while idx < row.len() && idx < 3u64 {
+            let cell_val: i64 = match row[idx].clone() {
+                .Int(i) => i,
+                _ => -1i64,
+            }
+            if idx == 0u64 {
+                status.busy = cell_val
+            } else if idx == 1u64 {
+                status.log = cell_val
+            } else {
+                status.checkpointed = cell_val
+            }
+            idx += 1u64
+        }
+        status
+    }
+}
