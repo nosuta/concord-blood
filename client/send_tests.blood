@@ -30,7 +30,7 @@ priv fn snd_session(access: concord.community.Access, owner_pub: nostr.PubKey, c
 }
 
 test "build chat rumor binds channel epoch and ms" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
         let owner = snd_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -67,7 +67,7 @@ test "build chat rumor binds channel epoch and ms" {
 }
 
 test "send message with no relays fails publish" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         let owner = snd_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -87,7 +87,7 @@ test "send message with no relays fails publish" {
 }
 
 test "live send opt-in" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         let url = std.sys.Env.var("NOSTR_BLOOD_LOCAL_RELAY") ?? ""
         if url == "" {
             return
@@ -174,7 +174,7 @@ test "send option tag builders" {
 }
 
 test "send with options validates subject before publish" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         let owner = snd_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

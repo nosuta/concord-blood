@@ -86,7 +86,7 @@ priv fn forget_latest_channels(mut s: Session, channels: Vec<[u8; 32]>) -> () ne
 /// cached newest timestamp the filters share a since bound
 /// (oldest cached second minus the overlap) so relays
 /// return only what is genuinely new.
-pub fn Session.sync_chat_tails(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, limit: u64, timeout_ms: u64) -> u64 needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Session.sync_chat_tails(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, limit: u64, timeout_ms: u64) -> u64 needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let effective_limit = if limit == 0u64 {
         DefaultChatTailLimit
     } else {

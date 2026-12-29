@@ -105,7 +105,7 @@ priv fn be64_vec(v: u64) -> Vec<u8> {
 /// verifies it derives to the Channel's group address via
 /// channel_key_matches) (CORD-03 §5, CORD-06 §1)
 /// (Go: OpenChannelDelivery).
-pub fn open_channel_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, community_id: [u8; 32]) -> [u8; 32] needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error } {
+pub fn open_channel_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, community_id: [u8; 32]) -> [u8; 32] needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error } {
     let (header, _blobs) = parse_delivery_rumor(rumor.clone())?
     if header.form != DeliveryAccess || header.scope_id != channel_id || header.epoch != epoch {
         fail .Delivery
@@ -138,7 +138,7 @@ pub fn channel_key_matches(key: [u8; 32], channel_id: [u8; 32], epoch: u64, expe
 /// Builds a delivery rumor carrying one member's 72-byte Channel
 /// blob. The caller seals and publishes it on the Channel's
 /// access plane (CORD-03 §5) (Go: ChannelDeliveryRumor).
-pub fn channel_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, channel_key: [u8; 32], recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn channel_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, channel_key: [u8; 32], recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let plain: Vec<u8> = []
     for c in channel_id { plain.push(c) }
     for c in be64_vec(epoch) { plain.push(c) }
@@ -164,7 +164,7 @@ pub fn channel_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32
 /// conversation key — never the secret, so the recipient can
 /// decrypt that epoch's history but cannot sign into it
 /// (Go: HistoryDeliveryRumor).
-pub fn history_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], past_epoch: u64, past_key: [u8; 32], recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn history_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], past_epoch: u64, past_key: [u8; 32], recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let key_slice: [u8] = past_key
     let id_slice: [u8] = channel_id
     let derived = concord.ckdf.new_group_key(LabelChannel, key_slice, id_slice, .Some(past_epoch))?
@@ -195,7 +195,7 @@ pub fn history_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32
 /// must be the Channel's history scope; a plain base-rotation blob
 /// at the same width is not accepted as history (CORD-03 §5)
 /// (Go: OpenHistoryDelivery).
-pub fn open_history_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], community_id: [u8; 32]) -> (u64, nostr.PubKey, [u8; 32]) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error } {
+pub fn open_history_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], community_id: [u8; 32]) -> (u64, nostr.PubKey, [u8; 32]) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error } {
     let (header, _blobs) = parse_delivery_rumor(rumor.clone())?
     if header.form != DeliveryHistory {
         fail .Delivery
@@ -221,7 +221,7 @@ pub fn open_history_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channe
 /// certificate on the Channel's access plane (CORD-03 §1). The
 /// 72-byte blob's scope is the writer scope, so it can never be
 /// mistaken for a read key (Go: WriterDeliveryRumor).
-pub fn writer_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, writer_secret: [u8; 32], recipient: nostr.PubKey, cert_sig: Vec<u8>, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn writer_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32], epoch: u64, writer_secret: [u8; 32], recipient: nostr.PubKey, cert_sig: Vec<u8>, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let scope = writer_scope(channel_id)
     let plain: Vec<u8> = []
     for c in scope { plain.push(c) }
@@ -249,7 +249,7 @@ pub fn writer_delivery_rumor(move rotator: nostr.SecretKey, channel_id: [u8; 32]
 /// its epoch, secret and certificate signature. The caller
 /// verifies the certificate against the folded ledger's certifier
 /// (Go: OpenWriterDelivery).
-pub fn open_writer_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], community_id: [u8; 32]) -> (u64, [u8; 32], Vec<u8>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error } {
+pub fn open_writer_delivery(rumor: nostr.Event, holder: nostr.SecretKey, channel_id: [u8; 32], community_id: [u8; 32]) -> (u64, [u8; 32], Vec<u8>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error } {
     let (header, _blobs) = parse_delivery_rumor(rumor.clone())?
     if header.form != DeliveryAccess {
         fail .Delivery

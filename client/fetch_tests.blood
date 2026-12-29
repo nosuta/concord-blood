@@ -20,7 +20,7 @@ priv fn fr_config() -> http.WsDialConfig {
 }
 
 test "reference fetches refuse hintless and malformed references" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner_pub = fr_key(1u8).public_key()
         let fragment = concord.invite.encode_fragment([9u8; 16], [])?
         let pool = nostr.transport.Pool.new()
@@ -86,7 +86,7 @@ test "reference fetches refuse hintless and malformed references" {
 // addressable and replaceable naddr fetches, exact nevent
 // fetch, and invite preview from link hints only.
 test "live reference fetches resolve from hints" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

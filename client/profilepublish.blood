@@ -95,12 +95,12 @@ priv fn profile_marshal_fields(fields: Vec<(str, JsonVal)>) -> str {
     out
 }
 
-priv fn profile_account_relays(mut c: Client, mut pool: nostr.transport.Pool, configured: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn profile_account_relays(mut c: Client, mut pool: nostr.transport.Pool, configured: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let own = c.dm_own_relays(mut pool, account, config.clone(), timeout_ms)
     merge_relays([configured.clone(), own, session_relays_of(c.clone(), account)])
 }
 
-priv fn profile_edit_content(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, draft: ProfileDraft, timeout_ms: u64) -> (str, nostr.Timestamp) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+priv fn profile_edit_content(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, draft: ProfileDraft, timeout_ms: u64) -> (str, nostr.Timestamp) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let fields: Vec<(str, JsonVal)> = []
     let previous = nostr.Timestamp { secs: 0i64 }
     let filter = nostr.Filter.new()
@@ -206,7 +206,7 @@ priv fn profile_edit_content(mut c: Client, mut pool: nostr.transport.Pool, rela
 /// cached/persisted content is the fallback). The event goes
 /// to every effective relay and succeeds when at least one
 /// accepts, matching publish_to_relays.
-pub fn Client.publish_profile(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, draft: ProfileDraft, at: concord.wire.Millis, timeout_ms: u64) -> Profile needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, std.os.Errno, std.Malformed } {
+pub fn Client.publish_profile(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, draft: ProfileDraft, at: concord.wire.Millis, timeout_ms: u64) -> Profile needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, std.os.Errno, std.Malformed } {
     if author_key.public_key() != account {
         fail .WrongAuthor
     }

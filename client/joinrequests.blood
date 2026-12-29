@@ -107,7 +107,7 @@ priv fn join_can_review(s: Session) -> bool {
 /// PublishPublicCard). Only the owner may publish; advertising
 /// the request lane requires a split Community holding
 /// control_root so the current-epoch Join Inbox can be derived.
-pub fn Session.publish_public_card(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: PublicCardOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.PublicCard, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.join.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.publish_public_card(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: PublicCardOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.PublicCard, nostr.Event) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.join.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     if s.account != s.access.identity.owner {
         fail .NotStaff
     }
@@ -187,7 +187,7 @@ priv fn join_card_newer(card_ev: nostr.Event, chosen_ev: nostr.Event) -> bool {
 /// Fetches and validates the newest owner-signed Public Card
 /// for a community from relays (Go: Client.FetchPublicCard).
 /// The caller passes the full target relay set.
-pub fn fetch_public_card(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, community_id: [u8; 32], timeout_ms: u64) -> Option<(concord.join.PublicCard, nostr.Event)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn fetch_public_card(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, community_id: [u8; 32], timeout_ms: u64) -> Option<(concord.join.PublicCard, nostr.Event)> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     if relays.len() == 0u64 {
         return .None
     }
@@ -229,7 +229,7 @@ pub fn fetch_public_card(mut pool: nostr.transport.Pool, relays: Vec<str>, confi
 /// Fetches this session community's Public Card using the
 /// given relays plus the session's community relays (Go:
 /// Session.FetchPublicCard).
-pub fn Session.fetch_public_card(s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> Option<(concord.join.PublicCard, nostr.Event)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Session.fetch_public_card(s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> Option<(concord.join.PublicCard, nostr.Event)> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let merged = merge_relays([relays.clone(), s.relays.clone()])
     fetch_public_card(mut pool, merged.clone(), config.clone(), s.community_id, timeout_ms)
 }
@@ -238,7 +238,7 @@ pub fn Session.fetch_public_card(s: Session, mut pool: nostr.transport.Pool, rel
 /// coordinate from relays, newest first (Go:
 /// Client.ListPublicCards). Cards without a request lane are
 /// included; filter with card.request_lane().
-pub fn list_public_cards(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: PublicCardListOptions, timeout_ms: u64) -> Vec<PublicCardListing> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn list_public_cards(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: PublicCardListOptions, timeout_ms: u64) -> Vec<PublicCardListing> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let out: Vec<PublicCardListing> = []
     if relays.len() == 0u64 {
         return out
@@ -373,7 +373,7 @@ priv fn staff_join_lane(s: Session, card: concord.join.PublicCard) -> Option<(co
     .Some((keys, lane))
 }
 
-priv fn load_join_card(s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: JoinInboxOptions, timeout_ms: u64) -> Option<concord.join.PublicCard> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn load_join_card(s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: JoinInboxOptions, timeout_ms: u64) -> Option<concord.join.PublicCard> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     match opts.card.clone() {
         .Some(card) => {
             if s.verify_public_card(card.clone()) {
@@ -412,7 +412,7 @@ priv fn join_wrap_kind(ev: nostr.Event) -> str {
     }
 }
 
-priv fn read_join_inbox_into(mut inbox: concord.join.Inbox, mut pool: nostr.transport.Pool, keys: concord.community.PlaneKeys, lane: concord.join.JoinDescriptor, limit: u64, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, community_id: [u8; 32]) -> concord.join.Inbox needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn read_join_inbox_into(mut inbox: concord.join.Inbox, mut pool: nostr.transport.Pool, keys: concord.community.PlaneKeys, lane: concord.join.JoinDescriptor, limit: u64, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, community_id: [u8; 32]) -> concord.join.Inbox needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let secret: nostr.SecretKey = match keys.write_key.clone() {
         .Some(sk) => sk,
         .None => return inbox.clone(),
@@ -472,7 +472,7 @@ priv fn build_join_view(s: Session, inbox: concord.join.Inbox, now: concord.wire
 
 /// Fetches and folds the current-epoch Join Inbox for the
 /// session's staff reviewer (Go: Session.JoinInbox).
-pub fn Session.join_inbox(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: JoinInboxOptions, now: concord.wire.Millis, timeout_ms: u64) -> JoinInboxResult needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+pub fn Session.join_inbox(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: JoinInboxOptions, now: concord.wire.Millis, timeout_ms: u64) -> JoinInboxResult needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     if !join_can_review(s.clone()) {
         fail .NotStaff
     }
@@ -501,7 +501,7 @@ pub fn Session.join_inbox(mut s: Session, mut pool: nostr.transport.Pool, relays
 /// Sends an applicant's Join Request wrap to the Join Inbox
 /// advertised by card (Go: SendJoinRequest). Passive: it
 /// carries no keys and grants no membership until approved.
-pub fn send_join_request(mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, card: concord.join.PublicCard, opts: JoinRequestOptions, at: concord.wire.Millis, timeout_ms: u64) -> (concord.join.Request, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn send_join_request(mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, card: concord.join.PublicCard, opts: JoinRequestOptions, at: concord.wire.Millis, timeout_ms: u64) -> (concord.join.Request, nostr.Event) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     card.validate()?
     let lane = match card.request_lane() {
         .Some(l) => l,
@@ -547,7 +547,7 @@ pub fn send_join_request(mut pool: nostr.transport.Pool, config: http.WsDialConf
 /// Sends the applicant's terminal withdrawal tombstone for
 /// (account, request_id) to the Join Inbox advertised by card
 /// (Go: WithdrawJoinRequest).
-pub fn withdraw_join_request(mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, card: concord.join.PublicCard, request_id: [u8; 32], expiration: nostr.Timestamp, at: concord.wire.Millis, timeout_ms: u64) -> (concord.join.Request, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn withdraw_join_request(mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, card: concord.join.PublicCard, request_id: [u8; 32], expiration: nostr.Timestamp, at: concord.wire.Millis, timeout_ms: u64) -> (concord.join.Request, nostr.Event) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     card.validate()?
     let lane = match card.request_lane() {
         .Some(l) => l,
@@ -594,18 +594,18 @@ priv fn find_request_view(view: concord.join.InboxView, key: concord.join.Reques
 /// ApproveJoinRequest). Refuses banned, withdrawn, or expired
 /// requests and re-checks the Banlist before publishing and
 /// again before delivery.
-pub fn Session.approve_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.approve_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     s.decide_join_request(mut c, mut pool, relays.clone(), config.clone(), card.clone(), req.clone(), true, opts.clone(), at, author_key.clone(), timeout_ms)?
 }
 
 /// Publishes a declined Join Decision (Go:
 /// DeclineJoinRequest). A decline is a recorded review
 /// opinion; an approved Decision still dominates it.
-pub fn Session.decline_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.decline_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     s.decide_join_request(mut c, mut pool, relays.clone(), config.clone(), card.clone(), req.clone(), false, opts.clone(), at, author_key.clone(), timeout_ms)?
 }
 
-priv fn Session.decide_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, approved: bool, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+priv fn Session.decide_join_request(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, req: concord.join.Request, approved: bool, opts: JoinDecisionOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.join.Decision, nostr.Event) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if !join_can_review(s.clone()) {
         fail .NotStaff
     }
@@ -678,7 +678,7 @@ priv fn Session.decide_join_request(mut s: Session, mut c: Client, mut pool: nos
 /// Re-sends the Direct Invite for an approved, still-live,
 /// unbanned request after a fresh Inbox read (Go:
 /// ResendJoinInvite). Returns whether the invite was sent.
-pub fn Session.resend_join_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, applicant: nostr.PubKey, request_id: [u8; 32], opts: InviteOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.resend_join_invite(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, card: concord.join.PublicCard, applicant: nostr.PubKey, request_id: [u8; 32], opts: InviteOptions, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> bool needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.join.Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if !join_can_review(s.clone()) {
         fail .NotStaff
     }

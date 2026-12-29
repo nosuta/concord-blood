@@ -40,7 +40,7 @@ priv fn mc_def(name: str, private: bool) -> concord.community.ChannelDefinition 
 }
 
 test "create channel best effort registers and folds" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = mc_key(1u8)
             let owner_pub = owner.public_key()
@@ -107,7 +107,7 @@ test "category reads sort and hide deleted" {
 }
 
 test "category limit and move validation" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = mc_key(1u8)
             let owner_pub = owner.public_key()
@@ -139,7 +139,7 @@ test "category limit and move validation" {
 }
 
 test "overwrite sync and delete validation gates" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = mc_key(1u8)
             let owner_pub = owner.public_key()
@@ -201,7 +201,7 @@ test "sealed channel content round-trips" {
 }
 
 test "sealed update without held key refuses" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = mc_key(1u8)
             let owner_pub = owner.public_key()

@@ -601,7 +601,7 @@ pub fn Client.dm_thread_blocked(c: Client, account: nostr.PubKey, peer: nostr.Pu
 
 // ---- relay resolution and send ----
 
-priv fn dm_relay_list_from(mut pool: nostr.transport.Pool, relays: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn dm_relay_list_from(mut pool: nostr.transport.Pool, relays: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let filter = nostr.Filter.new()
     filter.kinds = .Some([concord.dm.KindDMRelayList])
     filter.authors = .Some([account])
@@ -643,7 +643,7 @@ priv fn session_relays_of(c: Client, account: nostr.PubKey) -> Vec<str> {
 /// The account's own DM relay set: configured DM relays, or
 /// its advertised kind-10050 list (Go: dmOwnRelays, without
 /// the TTL cache).
-pub fn Client.dm_own_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Client.dm_own_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let configured = merge_relays([c.config.dm_relays.clone()])
     if configured.len() != 0u64 {
         return configured
@@ -654,7 +654,7 @@ pub fn Client.dm_own_relays(mut c: Client, mut pool: nostr.transport.Pool, accou
 
 /// The peer's advertised kind-10050 DM relays (Go:
 /// dmPeerRelays). Fails PeerNoDmRelays when none exist.
-pub fn Client.dm_peer_relays(mut c: Client, mut pool: nostr.transport.Pool, peer: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+pub fn Client.dm_peer_relays(mut c: Client, mut pool: nostr.transport.Pool, peer: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
     let via = merge_relays([c.config.relays.clone(), c.config.read_relays.clone(), c.config.dm_relays.clone()])
     let list = dm_relay_list_from(mut pool, via, peer, config, timeout_ms)
     if list.len() == 0u64 {
@@ -669,7 +669,7 @@ pub fn Client.dm_peer_relays(mut c: Client, mut pool: nostr.transport.Pool, peer
 /// SendDm). Returns (stored, emitted, delivered): a peer
 /// publish failure still stores and announces, with
 /// delivered=false.
-pub fn Client.send_dm(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, peer: nostr.PubKey, text: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (DmMessage, Vec<ClientEvent>, bool) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.dm.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Client.send_dm(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, peer: nostr.PubKey, text: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (DmMessage, Vec<ClientEvent>, bool) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.dm.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if account == nostr.ZeroPK || peer == nostr.ZeroPK || account == peer {
         fail concord.client.Error.NoRecipient
     }

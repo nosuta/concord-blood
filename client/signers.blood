@@ -82,7 +82,7 @@ pub fn Client.require_local_key(c: Client, pk: nostr.PubKey) -> nostr.SecretKey 
 /// Signs an event with a registered account's key or signer,
 /// reporting whether the account was found (Go: signing
 /// through accountSigner at send call sites).
-pub fn Client.sign_event(mut c: Client, pk: nostr.PubKey, mut evt: nostr.Event) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Client.sign_event(mut c: Client, pk: nostr.PubKey, mut evt: nostr.Event) -> bool needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let i = 0u64
     while i < c.accounts.len() {
         if c.accounts[i].pubkey == pk {

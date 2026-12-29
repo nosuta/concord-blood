@@ -1225,7 +1225,7 @@ pub fn open_event(ev: nostr.Event, sk: nostr.SecretKey) -> (Fragment, i64) needs
 
 /// OpenEvent for a signer holding no raw secret (Go:
 /// OpenEventKeyer; nostr.KeySigner stands in for Go's Keyer).
-pub fn open_event_keyer(ev: nostr.Event, signer: nostr.KeySigner) -> (Fragment, i64) needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn open_event_keyer(ev: nostr.Event, signer: nostr.KeySigner) -> (Fragment, i64) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let pubkey = signer.public_key()
     if ev.kind != KindCommunityList || !ev.verify_id_and_signature() || ev.pubkey != pubkey {
         fail .NotList
@@ -1240,7 +1240,7 @@ pub fn open_event_keyer(ev: nostr.Event, signer: nostr.KeySigner) -> (Fragment, 
 
 /// EncodeEvent for a signer holding no raw secret (Go:
 /// EncodeEventKeyer).
-pub fn encode_event_keyer(f: Fragment, index: i64, signer: nostr.KeySigner, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn encode_event_keyer(f: Fragment, index: i64, signer: nostr.KeySigner, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if index < 0i64 { fail .List }
     let pubkey = signer.public_key()
     let plaintext = marshal_fragment(f)

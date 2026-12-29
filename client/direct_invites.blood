@@ -318,7 +318,7 @@ pub fn Session.invite_bundle(s: Session, opts: InviteOptions) -> concord.invite.
     }
 }
 
-priv fn relay_list_from(mut pool: nostr.transport.Pool, relays: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> (Vec<str>, Vec<str>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn relay_list_from(mut pool: nostr.transport.Pool, relays: Vec<str>, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> (Vec<str>, Vec<str>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let filter = nostr.Filter.new()
     filter.kinds = .Some([nostr.KindRelayListMetadata])
     filter.authors = .Some([account])
@@ -354,7 +354,7 @@ priv fn relay_list_from(mut pool: nostr.transport.Pool, relays: Vec<str>, accoun
 /// kind-10050 DM relays, then their NIP-65 read relays, with
 /// the sender's community relays as fallback (Go:
 /// directInviteRelays). Hints widen discovery only.
-pub fn Client.direct_invite_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, recipient: nostr.PubKey, hints: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> (Vec<str>, Vec<str>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Client.direct_invite_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, recipient: nostr.PubKey, hints: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> (Vec<str>, Vec<str>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let communities = session_relays_of(c.clone(), account)
     let via = merge_relays([c.config.relays.clone(), c.config.read_relays.clone(), c.config.dm_relays.clone(), communities.clone(), metadata_relays(hints.clone())])
     let dm_list = dm_relay_list_from(mut pool, via.clone(), recipient, config.clone(), timeout_ms)
@@ -374,7 +374,7 @@ pub fn Client.direct_invite_relays(mut c: Client, mut pool: nostr.transport.Pool
 /// relays, then NIP-65 read relays, then community relays.
 /// Returns any emitted events (a store bookkeeping failure
 /// surfaces as an ErrorEvent, never failing the send).
-pub fn Client.send_direct_invite(mut c: Client, mut s: Session, mut pool: nostr.transport.Pool, config: http.WsDialConfig, recipient: nostr.PubKey, opts: InviteOptions, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Client.send_direct_invite(mut c: Client, mut s: Session, mut pool: nostr.transport.Pool, config: http.WsDialConfig, recipient: nostr.PubKey, opts: InviteOptions, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.invite.Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let emitted: Vec<ClientEvent> = []
     if recipient == nostr.ZeroPK || recipient == s.account {
         fail .BadBundle

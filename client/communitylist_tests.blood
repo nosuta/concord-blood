@@ -176,7 +176,7 @@ test "preserve list entry bumps rev only on content change" {
 // Skipped otherwise, so the default suite never touches the
 // network (mirrors nostr-blood's live-relay smoke pattern).
 test "live publish then sync opens the membership" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {
@@ -225,7 +225,7 @@ test "live publish then sync opens the membership" {
 }
 
 test "move community persists order offline" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = cl_key(1u8)
             let owner_pub = owner.public_key()

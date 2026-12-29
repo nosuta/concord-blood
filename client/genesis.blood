@@ -13,7 +13,7 @@ pub const DefaultGenesisChannel: str = "general"
 /// Metadata and channel publishes are best-effort when no
 /// relays are configured, so an offline genesis still folds
 /// locally. Returns the genesis channel.
-pub fn Session.publish_genesis(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, name: str, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.publish_genesis(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, name: str, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Channel, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let meta_name = if name.len() == 0u64 {
         "community".clone()
     } else {

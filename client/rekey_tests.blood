@@ -55,7 +55,7 @@ priv fn rk_member_plain(to: concord.community.Access, staff: bool) -> Vec<u8> {
     }
 }
 
-priv fn rk_base_rumor(rotator: nostr.SecretKey, prev_key: [u8; 32], new_epoch: u64, prev_epoch: u64, plain: Vec<u8>, recipient: nostr.PubKey, sever: bool) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+priv fn rk_base_rumor(rotator: nostr.SecretKey, prev_key: [u8; 32], new_epoch: u64, prev_epoch: u64, plain: Vec<u8>, recipient: nostr.PubKey, sever: bool) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let wrapped = concord.rekey.wrap_blob(plain, signer_copy_of(rotator.clone()), recipient)?
     let rumors = concord.rekey.RekeyRumor {
         rotator: rotator.public_key(),
@@ -71,7 +71,7 @@ priv fn rk_base_rumor(rotator: nostr.SecretKey, prev_key: [u8; 32], new_epoch: u
     rumors[0u64].clone()
 }
 
-priv fn rk_channel_rumor(rotator: nostr.SecretKey, channel_id: [u8; 32], prev_key: [u8; 32], new_key: [u8; 32], recipient: nostr.PubKey) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+priv fn rk_channel_rumor(rotator: nostr.SecretKey, channel_id: [u8; 32], prev_key: [u8; 32], new_key: [u8; 32], recipient: nostr.PubKey) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { concord.rekey.Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let plain = concord.rekey.ChannelBlob { scope_id: channel_id, epoch: 1u64, new_key: new_key }.encode()
     let wrapped = concord.rekey.wrap_blob(plain, signer_copy_of(rotator.clone()), recipient)?
     let rumors = concord.rekey.RekeyRumor {
@@ -152,7 +152,7 @@ test "adopt access resets fold keeps prior root and chatPast" {
 }
 
 test "adopt base rekey rumor advances epoch member and staff" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = rk_key(1u8)
             let owner_pub = owner.public_key()
@@ -217,7 +217,7 @@ test "adopt base rekey rumor advances epoch member and staff" {
 }
 
 test "adopt base rekey rumor gates commitment epoch and recipient" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = rk_key(1u8)
             let owner_pub = owner.public_key()
@@ -277,7 +277,7 @@ test "adopt base rekey rumor gates commitment epoch and recipient" {
 }
 
 test "adopt channel rekey rumor rotates key and remembers scope" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = rk_key(1u8)
             let owner_pub = owner.public_key()
@@ -328,7 +328,7 @@ test "adopt channel rekey rumor rotates key and remembers scope" {
 }
 
 test "catch up rekeys throttles and clears adoption flag" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = rk_key(1u8)
             let owner_pub = owner.public_key()
@@ -396,7 +396,7 @@ test "retire links on sever drops pre-sever entries only" {
 }
 
 test "refound needs a reachable relay and does not adopt on failure" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = rk_key(1u8)
             let owner_pub = owner.public_key()
@@ -448,7 +448,7 @@ test "refound needs a reachable relay and does not adopt on failure" {
 }
 
 test "rotate channel key gates unknown public and staff" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = rk_key(1u8)
             let owner_pub = owner.public_key()
@@ -487,7 +487,7 @@ test "rotate channel key gates unknown public and staff" {
 }
 
 test "dissolve gates owner and publish acceptance" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = rk_key(1u8)
             let owner_pub = owner.public_key()
@@ -585,7 +585,7 @@ test "apply dissolved verifies stores and seals once" {
 /// (chatPast). The member runs on a separate MemStore, as a
 /// second device would.
 test "live: member adopts missed refounds and history spans epochs" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, nostr.transport.JsWs } {
         let url = std.sys.Env.var("NOSTR_BLOOD_LOCAL_RELAY") ?? ""
         if url == "" {
             return
@@ -761,7 +761,7 @@ priv fn rk_seed_channel_meta(mut s: Session, owner_pub: nostr.PubKey, priv_id: [
 /// are refused before any publish; the owner's private
 /// rotation proceeds to publish (and fails offline).
 test "rotate channel key gates: unknown, public, non-staff" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         let owner = rk_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

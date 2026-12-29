@@ -264,7 +264,7 @@ pub fn Session.control_heads(s: Session) -> Vec<concord.stream.Opened> needs { n
 /// account (Go: adoptBaseRekeyOpened). Returns whether the
 /// session advanced, plus events to surface (RefoundedEvent,
 /// sever-retire emissions).
-pub fn Session.adopt_base_rekey_opened(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, opened: concord.stream.Opened, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Session.adopt_base_rekey_opened(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, opened: concord.stream.Opened, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let parsed: Option<concord.rekey.RekeyHeader> = try { let (h, _b) = concord.rekey.parse_rekey_rumor(opened.rumor.clone())?; .Some(h) } catch {
         _ => .None,
     }
@@ -362,7 +362,7 @@ pub fn Session.adopt_base_rekey_opened(mut s: Session, mut c: Client, mut pool: 
 /// Fetches the next base rotation and adopts the first wrap
 /// that verifies for this account (Go: AdoptBaseRekey).
 /// Returns whether the session advanced.
-pub fn Session.adopt_base_rekey(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.adopt_base_rekey(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let keys_opt: Option<concord.stream.KeySet> = try { .Some(concord.rekey.base_rekey_read_view(s.access.community_root, s.community_id, s.access.root_epoch + 1u64)?) } catch {
         _ => .None,
@@ -409,7 +409,7 @@ pub fn Session.adopt_base_rekey(mut s: Session, mut c: Client, mut pool: nostr.t
 /// unreadable old seal is skipped with an emitted error
 /// rather than replaced; a channel with no sealed head is a
 /// no-op.
-pub fn Session.reseal_channel_after_rekey(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, old: concord.community.Channel, updated: concord.community.Channel, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.reseal_channel_after_rekey(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, old: concord.community.Channel, updated: concord.community.Channel, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let meta_opt: Option<concord.community.ChannelMetadata> = .None
     for m in s.state.channels.clone() {
@@ -456,7 +456,7 @@ pub fn Session.reseal_channel_after_rekey(mut s: Session, mut pool: nostr.transp
 /// not match is skipped, never an error: channels are
 /// independent and one bad wrap must not strand the rest.
 /// Returns (advanced, emitted, failed).
-priv fn adopt_channel_rekey_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opened: concord.stream.Opened, ch: concord.community.Channel, author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>, bool) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+priv fn adopt_channel_rekey_rumor(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opened: concord.stream.Opened, ch: concord.community.Channel, author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>, bool) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let key_bytes: [u8; 32] = match ch.key.clone() {
         .Some(k) => k,
@@ -527,7 +527,7 @@ priv fn adopt_channel_rekey_rumor(mut s: Session, mut pool: nostr.transport.Pool
 /// Adopts one private Channel's next rotation sealed under
 /// `prior_root` (Go: adoptChannelRekey). Returns (advanced,
 /// emitted, failed).
-priv fn adopt_one_channel_rekey(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch: concord.community.Channel, prior_root: [u8; 32], author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>, bool) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+priv fn adopt_one_channel_rekey(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, ch: concord.community.Channel, prior_root: [u8; 32], author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>, bool) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let new_epoch = ch.epoch + 1u64
     let keys_opt: Option<concord.stream.KeySet> = try { .Some(concord.rekey.channel_rekey_read_view(prior_root, ch.id, new_epoch)?) } catch {
@@ -567,7 +567,7 @@ priv fn adopt_one_channel_rekey(mut s: Session, mut pool: nostr.transport.Pool, 
 /// before the base rotation advances it; after a base
 /// rotation it transparently uses the retained prior root.
 /// Returns (channels advanced, emitted).
-pub fn Session.adopt_channel_rekeys(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.adopt_channel_rekeys(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, at: concord.wire.Millis, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let advanced = 0u64
     let root = channel_rekey_root(s.clone())
@@ -598,7 +598,7 @@ pub fn Session.adopt_channel_rekeys(mut s: Session, mut pool: nostr.transport.Po
 /// adopts channel rotations before the base rotation,
 /// because a channel rekey seals under the root it rotates
 /// away from. Returns (base epochs adopted, emitted).
-pub fn Session.adopt_pending_rekeys(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.adopt_pending_rekeys(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let advanced = 0u64
     let step = 0u64
@@ -626,7 +626,7 @@ pub fn Session.adopt_pending_rekeys(mut s: Session, mut c: Client, mut pool: nos
 /// catchUpRekeys). Frontends and the Run driver call this
 /// before subscribing or syncing; Blood's sync signatures
 /// carry no signer, so the composition stays explicit.
-pub fn Session.catch_up_rekeys(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, author_key: nostr.SecretKey, timeout_ms: u64, now: concord.wire.Millis) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.catch_up_rekeys(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, author_key: nostr.SecretKey, timeout_ms: u64, now: concord.wire.Millis) -> (u64, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     if s.rekeys_checked_at.v != 0i64 && now.v - s.rekeys_checked_at.v < RekeyCatchUpIntervalMs {
         return (0u64, emitted)
@@ -683,7 +683,7 @@ pub fn retire_links_on_sever(list: concord.invite.InviteList, community_id: [u8;
 /// unchanged, so restarting at version 1 would fork it).
 /// Discover announcements carrying retired links are un-listed
 /// best-effort (discoverpublish.blood).
-pub fn Session.retire_links_on_sever(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, new_epoch: u64, reg_version: u64, reg_prev: Option<[u8; 32]>, had_reg: bool, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.retire_links_on_sever(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, new_epoch: u64, reg_version: u64, reg_prev: Option<[u8; 32]>, had_reg: bool, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let list_opt: Option<concord.invite.InviteList> = try { .Some(c.load_invite_list(s.account)?) } catch {
         _ => .None,
@@ -770,7 +770,7 @@ pub fn Session.retire_links_on_sever(mut s: Session, mut c: Client, mut pool: no
 /// compaction -> channels -> snapshots) because the publish
 /// callback cannot capture the pool; a snapshot-stage failure
 /// is non-gating, as in Go.
-pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: RefoundOptions, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Access, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: RefoundOptions, author_key: nostr.SecretKey, timeout_ms: u64) -> (concord.community.Access, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if s.access.legacy {
         fail .NotStaff
     }
@@ -916,7 +916,7 @@ pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.
 /// under the prior community root with a prevcommit naming the
 /// held key; the sealed metadata is republished under the new
 /// key. Returns the new epoch.
-pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> (u64, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     let current: Option<concord.community.Channel> = .None
     for ch in s.channels.clone() {
@@ -1004,7 +1004,7 @@ pub fn Session.rotate_channel_key(mut s: Session, mut pool: nostr.transport.Pool
 /// there is no un-dissolve. The tombstone wrap is stored and
 /// the session seals locally via apply_dissolved, the same
 /// path sync/live ingestion takes.
-pub fn Session.dissolve(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.dissolve(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let ts = manage_timestamp(at)?
     if s.account != s.access.identity.owner {
         fail .NotStaff

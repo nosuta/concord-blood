@@ -785,7 +785,7 @@ priv fn received_before(a: ReceivedInvite, b: ReceivedInvite) -> bool {
 /// Joins the community of a stored received invite by its ID
 /// (Go: JoinReceivedInvite). A link invite resolves over the
 /// network first; a direct invite carries its bundle locally.
-pub fn Client.join_received_invite(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, id: str, at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Client.join_received_invite(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, id: str, at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let records = load_received_records(account)
     for rec in records.clone() {
         let rec_id = if rec.id.len() != 0u64 {

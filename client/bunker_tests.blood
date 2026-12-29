@@ -139,7 +139,7 @@ test "add bunker keyer registers offline and tracks relays" {
     }
 }
 
-priv fn bk_response_event(target_sk: nostr.SecretKey, client_pub: nostr.PubKey, payload: str) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+priv fn bk_response_event(target_sk: nostr.SecretKey, client_pub: nostr.PubKey, payload: str) -> Option<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let signer = bk_signer(target_sk.clone())
     let content: Option<str> = try { .Some(signer.encrypt(payload.clone(), client_pub)?) } catch {
         _ => .None,
@@ -165,7 +165,7 @@ priv fn bk_response_event(target_sk: nostr.SecretKey, client_pub: nostr.PubKey, 
 }
 
 test "bunker response parsing gates" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let client_key = bk_key(11u8)
         let client_pub = client_key.public_key()
         let target_sk = bk_key(12u8)
@@ -215,7 +215,7 @@ test "bunker response parsing gates" {
 // BLOOD_LIVE_RELAY): the test plays the signer between the
 // client's publish and await steps.
 test "live bunker rpc round trip" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
         if relay.len() == 0u64 {
             return
@@ -310,7 +310,7 @@ test "live bunker rpc round trip" {
 }
 
 test "add bunker account refuses malformed uri without network" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let c = new_client(default_config())?
             let pool = nostr.transport.Pool.new()
@@ -325,7 +325,7 @@ test "add bunker account refuses malformed uri without network" {
 }
 
 test "bunker account signer fails against dead relays" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let c = new_client(default_config())?
             let acct_pub = bk_key(1u8).public_key()
@@ -360,7 +360,7 @@ test "bunker account signer fails against dead relays" {
 // key-1 account on BLOOD_LIVE_RELAY with the key-2 client
 // authorized.
 test "live bunker account signs through client" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

@@ -59,7 +59,7 @@ priv fn wrap_rekey_chunks(chunks: Vec<nostr.Event>, signer: nostr.SecretKey, key
 /// receives only the staff form. `to` must be the split
 /// next-epoch access the refounder already holds
 /// (Go: BuildBaseBlobs).
-pub fn build_base_blobs(refounder: nostr.SecretKey, to: Access, members: Vec<nostr.PubKey>, staff: Vec<nostr.PubKey>) -> Vec<concord.rekey.WrappedBlob> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn build_base_blobs(refounder: nostr.SecretKey, to: Access, members: Vec<nostr.PubKey>, staff: Vec<nostr.PubKey>) -> Vec<concord.rekey.WrappedBlob> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let valid: bool = try { to.validate()?; true } catch {
         _ => false,
     }
@@ -245,7 +245,7 @@ pub fn Refounding.authorize(r: Refounding, roster: Roster) -> () needs { nostr.S
 
 /// Renders the four publication batches without publishing
 /// anything (Go: Refounding.Build).
-pub fn Refounding.build(r: Refounding) -> RefoundingPublication needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Refounding.build(r: Refounding) -> RefoundingPublication needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     r.validate()?
     let rotator_pub = r.refounder.public_key()
     let created_at = nostr.Timestamp { secs: r.at.v / 1000i64 }
@@ -256,7 +256,7 @@ pub fn Refounding.build(r: Refounding) -> RefoundingPublication needs { nostr.Sh
     new_refounding_publication(base, compaction, channels, snapshots)?
 }
 
-priv fn Refounding.build_base(r: Refounding, rotator_pub: nostr.PubKey, created_at: nostr.Timestamp) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+priv fn Refounding.build_base(r: Refounding, rotator_pub: nostr.PubKey, created_at: nostr.Timestamp) -> Vec<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let blobs = build_base_blobs(r.refounder, r.to.clone(), r.members.clone(), r.staff.clone())?
     let chunks = concord.rekey.RekeyRumor {
         rotator: rotator_pub,
@@ -282,7 +282,7 @@ priv fn Refounding.build_compaction(r: Refounding) -> Vec<nostr.Event> needs { n
 /// Assembles the wraps that rotate one private channel's key
 /// under the prior community root, delivering the fresh key to
 /// ch.Members (CORD-06 §3) (Go: BuildChannelRekey).
-pub fn build_channel_rekey(move rotator: nostr.SecretKey, prior_root: [u8; 32], ch: ChannelRekey, at: nostr.Timestamp, chunk_size: i64, vac: Option<Vac>) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn build_channel_rekey(move rotator: nostr.SecretKey, prior_root: [u8; 32], ch: ChannelRekey, at: nostr.Timestamp, chunk_size: i64, vac: Option<Vac>) -> Vec<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if ch.members.len() == 0u64 {
         return []
     }
@@ -319,7 +319,7 @@ pub fn build_channel_rekey(move rotator: nostr.SecretKey, prior_root: [u8; 32], 
     wrap_rekey_chunks(chunks, rotator, keys)?
 }
 
-priv fn Refounding.build_channel_rekeys(r: Refounding, created_at: nostr.Timestamp) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+priv fn Refounding.build_channel_rekeys(r: Refounding, created_at: nostr.Timestamp) -> Vec<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let wraps: Vec<nostr.Event> = []
     for ch in r.channels.clone() {
         let rotator_copy = nostr.SecretKey.from_slice(r.refounder.bytes()) ?? nostr.SecretKey.zero()
@@ -410,7 +410,7 @@ pub struct ChannelRotation {
 }
 
 /// Renders the wrapped rotation chunks (Go: ChannelRotation.Build).
-pub fn ChannelRotation.build(r: ChannelRotation) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn ChannelRotation.build(r: ChannelRotation) -> Vec<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, concord.rekey.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if r.members.len() == 0u64 || r.new_epoch == 0u64 {
         fail .Refounding
     }

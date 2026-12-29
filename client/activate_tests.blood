@@ -25,7 +25,7 @@ priv fn act_session(access: concord.community.Access, account: nostr.PubKey, cid
 }
 
 test "activate roles v2 carries roles and publishes everyone" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = act_key(1u8)
             let owner_pub = owner.public_key()
@@ -94,7 +94,7 @@ test "activate roles v2 carries roles and publishes everyone" {
 }
 
 test "activate roles v2 requires the owner" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = act_key(1u8)
             let owner_pub = owner.public_key()
@@ -111,7 +111,7 @@ test "activate roles v2 requires the owner" {
 }
 
 test "tenure early returns and role removal" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             assert role_removed([[1u8; 32]], [])
             assert !role_removed([[1u8; 32]], [[1u8; 32]])

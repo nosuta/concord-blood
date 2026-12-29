@@ -84,7 +84,7 @@ priv fn disc_dedupe(events: Vec<nostr.Event>) -> Vec<nostr.Event> {
     out
 }
 
-priv fn disc_drain(mut pool: nostr.transport.Pool, relays: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn disc_drain(mut pool: nostr.transport.Pool, relays: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
         _ => []
     }
@@ -120,7 +120,7 @@ priv fn disc_sign_announcement(author_key: nostr.SecretKey, kind: nostr.Kind, ac
 /// and nothing else (Go: PublishDiscoverListing). Fails
 /// DiscoverListing for an unparseable link or timestamp,
 /// PublishFailed when no relay accepts.
-pub fn publish_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, link: str, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.invite.Error, std.os.Errno, std.Malformed } {
+pub fn publish_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, link: str, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.invite.Error, std.os.Errno, std.Malformed } {
     let trimmed = disc_trim(link.clone())
     let valid: bool = try { concord.invite.parse_link(trimmed.clone())?; true } catch {
         _ => false,
@@ -141,7 +141,7 @@ pub fn publish_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>
 /// Un-lists several of the account's own announcements with
 /// one NIP-09 deletion (Go: RemoveDiscoverListings). Duplicate
 /// ids collapse; a zero or empty set fails DiscoverListing.
-pub fn remove_discover_listings(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, announcement_ids: Vec<nostr.ID>, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, std.os.Errno, std.Malformed } {
+pub fn remove_discover_listings(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, announcement_ids: Vec<nostr.ID>, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, std.os.Errno, std.Malformed } {
     let ids: Vec<nostr.ID> = []
     for id in announcement_ids.clone() {
         if id == nostr.ID.zero() {
@@ -176,7 +176,7 @@ pub fn remove_discover_listings(mut pool: nostr.transport.Pool, relays: Vec<str>
 }
 
 /// Un-lists one announcement (Go: RemoveDiscoverListing).
-pub fn remove_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, announcement_id: nostr.ID, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, std.os.Errno, std.Malformed } {
+pub fn remove_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, announcement_id: nostr.ID, at: concord.wire.Millis, timeout_ms: u64) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, std.os.Errno, std.Malformed } {
     remove_discover_listings(mut pool, relays.clone(), config.clone(), account, author_key, [announcement_id], at, timeout_ms)?
 }
 
@@ -184,7 +184,7 @@ pub fn remove_discover_listing(mut pool: nostr.transport.Pool, relays: Vec<str>,
 /// the given link signers (Go: RemoveDiscoverListingsForLinks).
 /// Best-effort: returns how many announcements were un-listed,
 /// 0 when none matched or anything failed.
-pub fn remove_discover_listings_for_links(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, link_signers: Vec<nostr.PubKey>, at: concord.wire.Millis, timeout_ms: u64) -> u64 needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn remove_discover_listings_for_links(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, author_key: nostr.SecretKey, link_signers: Vec<nostr.PubKey>, at: concord.wire.Millis, timeout_ms: u64) -> u64 needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     if link_signers.len() == 0u64 || relays.len() == 0u64 {
         return 0u64
     }
@@ -223,7 +223,7 @@ pub fn remove_discover_listings_for_links(mut pool: nostr.transport.Pool, relays
 /// per link signer. With resolve, each listing's bundle is
 /// fetched and decrypted; revoked links drop entirely.
 /// Best-effort: fetch failures fold to empty pages.
-pub fn discover_page(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: DiscoverOptions, timeout_ms: u64) -> DiscoverPage needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn discover_page(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: DiscoverOptions, timeout_ms: u64) -> DiscoverPage needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let empty = DiscoverPage { invites: [], next_cursor: 0i64 }
     if relays.len() == 0u64 {
         return empty
@@ -294,7 +294,7 @@ pub fn discover_page(mut pool: nostr.transport.Pool, relays: Vec<str>, config: h
     DiscoverPage { invites: kept, next_cursor: next_cursor }
 }
 
-priv fn resolve_outcome_link(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link: str, timeout_ms: u64) -> BundleOutcome needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn resolve_outcome_link(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link: str, timeout_ms: u64) -> BundleOutcome needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(link.clone())?) } catch {
         _ => .None,
     }
@@ -307,7 +307,7 @@ priv fn resolve_outcome_link(mut pool: nostr.transport.Pool, relays: Vec<str>, c
 
 /// The first page of Discover listings, newest first (Go:
 /// DiscoverInvites).
-pub fn discover_invites(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: DiscoverOptions, timeout_ms: u64) -> Vec<DiscoveredInvite> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn discover_invites(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: DiscoverOptions, timeout_ms: u64) -> Vec<DiscoveredInvite> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let page = discover_page(mut pool, relays.clone(), config.clone(), opts.clone(), timeout_ms)
     page.invites
 }

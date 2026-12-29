@@ -145,7 +145,7 @@ test "frontier reads go-written blob" {
 }
 
 test "history page answers from frontier without relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner_pub = hf_key(1u8).public_key()
             let author = hf_key(3u8)
@@ -195,7 +195,7 @@ test "history page answers from frontier without relays" {
 }
 
 test "backfill gates zero cursor unknown channel and no relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner_pub = hf_key(1u8).public_key()
             let access = concord.community.new_access(owner_pub)?
@@ -239,7 +239,7 @@ test "backfill gates zero cursor unknown channel and no relays" {
 // dropped from the local store, and HistoryPage/backfill
 // must fetch, open, and store them again.
 test "live history page backfills older messages" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

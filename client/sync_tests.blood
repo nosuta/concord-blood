@@ -24,7 +24,7 @@ priv fn syn_session(access: concord.community.Access, owner_pub: nostr.PubKey, c
 }
 
 test "sync over empty relays announces zero stored" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = syn_key(1u8)
             let owner_pub = owner.public_key()
@@ -58,7 +58,7 @@ test "sync over empty relays announces zero stored" {
 }
 
 test "sync folds stored wraps without fetching" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = syn_key(1u8)
             let owner_pub = owner.public_key()
@@ -115,7 +115,7 @@ test "sync folds stored wraps without fetching" {
 }
 
 test "sync channel gates unknown channels" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = syn_key(1u8)
             let owner_pub = owner.public_key()
@@ -131,7 +131,7 @@ test "sync channel gates unknown channels" {
 }
 
 test "run once subscribes and polls empty" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = syn_key(1u8)
             let owner_pub = owner.public_key()

@@ -65,7 +65,7 @@ test "comment tags predicate and inherit root pointers" {
 }
 
 test "ephemeral wrap carries expiration" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
         let owner = var_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -98,7 +98,7 @@ test "ephemeral wrap carries expiration" {
 }
 
 test "reaction and delete validation" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         provide { concord.store.MemStore } {
             let owner = var_key(1u8)
             let owner_pub = owner.public_key()
@@ -125,7 +125,7 @@ test "reaction and delete validation" {
 }
 
 test "delete message authorizes against the store scan" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         provide { concord.store.MemStore } {
             let owner = var_key(1u8)
             let owner_pub = owner.public_key()
@@ -285,7 +285,7 @@ test "foreign delete is ignored in history" {
 // Live delete round trip (opt-in via BLOOD_LIVE_RELAY):
 // send then delete, and the message leaves history.
 test "live delete message round trip" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

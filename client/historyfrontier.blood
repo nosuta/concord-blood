@@ -285,7 +285,7 @@ priv fn history_backfill_scopes(s: Session, channel_id: [u8; 32]) -> Vec<PlaneSc
 /// cannot open still proves older history exists; the
 /// cursor's own wrap is the one exception. Fetching runs
 /// over every retained epoch, newest scope first.
-pub fn Session.backfill_channel_before(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], before: HistoryCursor, limit: u64, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+pub fn Session.backfill_channel_before(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], before: HistoryCursor, limit: u64, now: concord.wire.Millis, timeout_ms: u64) -> (bool, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let emitted: Vec<ClientEvent> = []
     if before.is_zero() {
         return (false, emitted)
@@ -370,7 +370,7 @@ pub fn Session.backfill_channel_before(mut s: Session, mut pool: nostr.transport
 /// probe can fetch the wraps. Probe failures are best-effort
 /// and return the stored page. The returned events are the
 /// probe's folds (empty when no probe ran).
-pub fn Session.history_page(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], before: HistoryCursor, limit: u64, now: concord.wire.Millis, timeout_ms: u64) -> (Vec<HistoryMessage>, bool, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
+pub fn Session.history_page(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], before: HistoryCursor, limit: u64, now: concord.wire.Millis, timeout_ms: u64) -> (Vec<HistoryMessage>, bool, Vec<ClientEvent>) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.store.Error, nostr.nip44.Nip44Error } {
     let emitted: Vec<ClientEvent> = []
     let (messages, more) = s.history_before(channel_id, before.clone(), limit, now)?
     if more || limit == 0u64 {

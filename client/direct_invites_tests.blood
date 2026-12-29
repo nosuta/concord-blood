@@ -108,7 +108,7 @@ test "invite bundle vends held private channels only" {
 }
 
 test "send direct invite gates" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = di_key(1u8)
             let owner_pub = owner.public_key()

@@ -64,7 +64,7 @@ pub struct WarmupResult {
 /// then the newest page of every channel (unless skipped),
 /// capped per membership. Fails NoAccount for an
 /// unregistered account.
-pub fn Client.warmup_communities(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, opts: WarmupOptions, now: concord.wire.Millis, timeout_ms: u64) -> WarmupResult needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error } {
+pub fn Client.warmup_communities(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, opts: WarmupOptions, now: concord.wire.Millis, timeout_ms: u64) -> WarmupResult needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error } {
     if !c.has_account(account) {
         fail .NoAccount
     }

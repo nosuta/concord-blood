@@ -445,7 +445,7 @@ priv fn suggestion_before(a: KeyRotationSuggestion, b: KeyRotationSuggestion) ->
 /// lack it (Go: backfillChannelAccess, key half; writer
 /// certificates deferred). None when the channel is unknown.
 /// Internal failures skip the recipient silently.
-pub fn Session.backfill_channel_access(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], only: Vec<nostr.PubKey>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Option<u64> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.backfill_channel_access(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], only: Vec<nostr.PubKey>, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Option<u64> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let ch: concord.community.Channel = match find_known_channel(s.clone(), channel_id) {
         .Some(c) => c,
         .None => return .None,
@@ -648,7 +648,7 @@ pub fn Session.backfill_channel_access(mut s: Session, mut pool: nostr.transport
 
 /// Delivers the queued keys from local permission gains
 /// (Go: drainAutoBackfill). Unknown channels skip silently.
-pub fn Session.drain_auto_backfill(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.drain_auto_backfill(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     if s.auto_backfill.len() == 0u64 {
         return emitted
@@ -663,7 +663,7 @@ pub fn Session.drain_auto_backfill(mut s: Session, mut pool: nostr.transport.Poo
 
 /// Delivers a channel's current key to one member (Go:
 /// backfillMemberChannels).
-pub fn Session.backfill_member_channels(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_ids: Vec<[u8; 32]>, member: nostr.PubKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Session.backfill_member_channels(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_ids: Vec<[u8; 32]>, member: nostr.PubKey, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> () needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     for channel_id in channel_ids.clone() {
         let _delivered = s.backfill_channel_access(mut pool, relays.clone(), config.clone(), channel_id, [member], at, author_key, timeout_ms)
     }

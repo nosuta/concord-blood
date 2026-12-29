@@ -52,7 +52,7 @@ priv fn list_session_relays(c: Client, account: nostr.PubKey) -> Vec<str> {
 /// the account's NIP-65 write relays, open sessions' relays,
 /// and the stock dictionary relays (Go: accountRelays +
 /// fetchCommunityList's stock merge).
-priv fn list_read_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn list_read_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let own = c.dm_own_relays(mut pool, account, config.clone(), timeout_ms)
     merge_relays([c.config.relays.clone(), own, list_session_relays(c.clone(), account), concord.invite.stock_relays()])
 }
@@ -60,12 +60,12 @@ priv fn list_read_relays(mut c: Client, mut pool: nostr.transport.Pool, account:
 /// The relay set for a personal Community List change (leave,
 /// forget, rail reorder): configured + NIP-65 write + stock,
 /// never a community's own relays (Go: personalListRelays).
-priv fn list_personal_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn list_personal_relays(mut c: Client, mut pool: nostr.transport.Pool, account: nostr.PubKey, config: http.WsDialConfig, timeout_ms: u64) -> Vec<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let own = c.dm_own_relays(mut pool, account, config.clone(), timeout_ms)
     merge_relays([c.config.relays.clone(), own, concord.invite.stock_relays()])
 }
 
-priv fn list_fetch_from(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, timeout_ms: u64) -> concord.communitylist.Fragment needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+priv fn list_fetch_from(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, timeout_ms: u64) -> concord.communitylist.Fragment needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let empty = concord.communitylist.Fragment.new()
     if relays.len() == 0u64 {
         return empty
@@ -200,7 +200,7 @@ priv fn preserve_list_entry(next_in: concord.communitylist.Entry, prev: concord.
 /// drops tombstoned memberships, and republishes every
 /// fragment index the previous list used. Best-effort:
 /// returns false on any failure.
-pub fn Client.publish_community_list_to(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, extra_tombstones: Vec<concord.communitylist.Tombstone>, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Client.publish_community_list_to(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, extra_tombstones: Vec<concord.communitylist.Tombstone>, timeout_ms: u64) -> bool needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     if relays.len() == 0u64 {
         return false
     }
@@ -289,14 +289,14 @@ pub fn Client.publish_community_list_to(mut c: Client, mut pool: nostr.transport
 
 /// Publishes the account's Community List to the configured
 /// relays (Go: PublishCommunityList).
-pub fn Client.publish_community_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Client.publish_community_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     c.publish_community_list_to(mut pool, relays.clone(), config.clone(), account, signer.clone(), at, [], timeout_ms)
 }
 
 /// Publishes the account's Community List to its personal relay
 /// set (own + stock, never a community's) (Go:
 /// publishCommunityListPersonal).
-pub fn Client.publish_community_list_personal(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, extra_tombstones: Vec<concord.communitylist.Tombstone>, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Client.publish_community_list_personal(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, extra_tombstones: Vec<concord.communitylist.Tombstone>, timeout_ms: u64) -> bool needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let relays = list_personal_relays(mut c, mut pool, account, config.clone(), timeout_ms)
     c.publish_community_list_to(mut pool, relays.clone(), config.clone(), account, signer.clone(), at, extra_tombstones.clone(), timeout_ms)
 }
@@ -541,7 +541,7 @@ priv fn seed_order_from_entry(mut s: Session, entry: concord.communitylist.Entry
 /// for every membership this client does not already hold
 /// (Go: SyncCommunityList). Local leave tombstones win over
 /// relay copies. Returns the community ids newly opened.
-pub fn Client.sync_community_list(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> Vec<[u8; 32]> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Client.sync_community_list(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, now: concord.wire.Millis, timeout_ms: u64) -> Vec<[u8; 32]> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let opened_ids: Vec<[u8; 32]> = []
     let relays = list_read_relays(mut c, mut pool, account, config.clone(), timeout_ms)
     let merged = list_fetch_from(mut pool, relays.clone(), config.clone(), account, signer.clone(), timeout_ms)
@@ -647,7 +647,7 @@ priv fn ordered_account_sessions(c: Client, account: nostr.PubKey) -> Vec<Sessio
 /// neighbour may be zero to mean the start or the end. The
 /// republish is best-effort: the local order is persisted
 /// first. Returns whether the move happened.
-pub fn Client.move_community(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, id: [u8; 32], before: [u8; 32], after: [u8; 32], at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Client.move_community(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, id: [u8; 32], before: [u8; 32], after: [u8; 32], at: concord.wire.Millis, timeout_ms: u64) -> bool needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     if id == before || id == after {
         return false
     }

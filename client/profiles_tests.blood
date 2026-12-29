@@ -161,7 +161,7 @@ test "match profile names ranks label and short npub" {
 }
 
 test "fetch profiles serves persisted snapshot and caches misses" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let c = new_client(default_config())?
             let alice_pub = pf_key(3u8).public_key()
@@ -205,7 +205,7 @@ test "fetch profiles serves persisted snapshot and caches misses" {
 // created_at within the same second), then fetch from a
 // fresh client over the same store.
 test "live publish and fetch profile round-trip" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {
@@ -271,7 +271,7 @@ test "live publish and fetch profile round-trip" {
 }
 
 test "publish profile gates account and relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = pf_key(1u8)
             let owner_pub = owner.public_key()

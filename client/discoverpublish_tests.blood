@@ -26,7 +26,7 @@ priv fn dp_link(signer: nostr.PubKey) -> str needs { nostr.Shim, std.sys.Random 
 }
 
 test "publish discover listing validates link and relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner = dp_key(1u8)
         let owner_pub = owner.public_key()
         let now = concord.wire.Millis { v: 1700000000000i64 }
@@ -52,7 +52,7 @@ test "publish discover listing validates link and relays" {
 }
 
 test "remove discover listings gates ids" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner = dp_key(1u8)
         let owner_pub = owner.public_key()
         let pool = nostr.transport.Pool.new()
@@ -70,7 +70,7 @@ test "remove discover listings gates ids" {
 }
 
 test "discover page and resolve fold empty without relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let good = dp_link(dp_key(9u8).public_key())?
         let pool = nostr.transport.Pool.new()
         let page = discover_page(mut pool, [], dp_config(), DiscoverOptions { limit: 0u64, resolve: true, until: 0i64 }, 100u64)

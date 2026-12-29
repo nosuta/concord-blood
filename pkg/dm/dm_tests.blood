@@ -15,7 +15,7 @@ priv fn repeated(s: str, n: u64) -> str {
 }
 
 test "seal open round trip" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let sender_sk = key_from_first(0x21u8)
         let recv_sk = key_from_first(0x22u8)
         let sender = nostr.KeySigner.new(move sender_sk)
@@ -43,7 +43,7 @@ test "seal open round trip" {
 }
 
 test "open rejects foreign and tampered" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let sender = nostr.KeySigner.new(move key_from_first(0x23u8))
         let recv = nostr.KeySigner.new(move key_from_first(0x24u8))
         let other = nostr.KeySigner.new(move key_from_first(0x25u8))
@@ -80,7 +80,7 @@ test "relays parse" {
 }
 
 test "seal plaintext cap" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let sender = nostr.KeySigner.new(move key_from_first(0x26u8))
         let recipient = key_from_first(0x27u8).public_key()
         let big = repeated("a", concord.wire.MaxPlaintextSize + 1u64)

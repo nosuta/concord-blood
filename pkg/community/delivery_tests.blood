@@ -6,7 +6,7 @@ priv fn delivery_ts() -> nostr.Timestamp {
 }
 
 test "channel access delivery" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let rotator = fold_key(1u8)
         let recipient = fold_key(2u8)
         let recipient_pub = recipient.public_key()
@@ -60,7 +60,7 @@ test "channel creation delivery key form" {
 }
 
 test "history delivery" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, nostr.transport.JsWs } {
         let rotator = fold_key(1u8)
         let recipient = fold_key(2u8)
         let recipient_pub = recipient.public_key()
@@ -84,7 +84,7 @@ test "history delivery" {
 }
 
 test "writer delivery with certificate" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let cid = fold_id(0x99u8)
         let ch_id = fold_id(0x02u8)
         let epoch: u64 = 1u64

@@ -19,7 +19,7 @@ priv fn sgn_event(pub: nostr.PubKey) -> nostr.Event {
 }
 
 test "external account registers and signs without raw key" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let sk = sgn_key(3u8)
         let pub = sk.public_key()
         let signer = nostr.KeySigner.new(move sk)
@@ -76,7 +76,7 @@ test "external account validation" {
 }
 
 test "local account signer and raw key gates" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner = sgn_key(1u8)
         let owner_pub = owner.public_key()
         let c = new_client(default_config())?

@@ -25,7 +25,7 @@ priv fn pin_session(access: concord.community.Access, owner_pub: nostr.PubKey, c
 }
 
 test "pin publishes fail closed without relays and state stays empty" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = pin_key(1u8)
             let owner_pub = owner.public_key()
@@ -74,7 +74,7 @@ test "pin publishes fail closed without relays and state stays empty" {
 }
 
 test "pin list ceiling refuses new pins" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = pin_key(1u8)
             let owner_pub = owner.public_key()

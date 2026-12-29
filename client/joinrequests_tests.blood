@@ -44,7 +44,7 @@ priv fn jr_card(access: concord.community.Access, inbox_relays: Vec<str>) -> con
 }
 
 test "publish public card gates owner and relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = jr_key(1u8)
             let owner_pub = owner.public_key()
@@ -117,7 +117,7 @@ test "verify public card checks lane derivation" {
 }
 
 test "send join request gates lane and publish" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = jr_key(1u8)
             let owner_pub = owner.public_key()
@@ -152,7 +152,7 @@ test "send join request gates lane and publish" {
 }
 
 test "join inbox refuses non-staff" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = jr_key(1u8)
             let owner_pub = owner.public_key()
@@ -173,7 +173,7 @@ test "join inbox refuses non-staff" {
 // cannot carry the lane): publish a card, send a request,
 // read the staff inbox, approve it.
 test "live join request round-trip" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 || !relay.starts_with("wss://".clone()) {

@@ -451,7 +451,7 @@ pub fn profile_from_event(ev: nostr.Event) -> Option<Profile> {
     })
 }
 
-priv fn profile_query(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, timeout_ms: u64) -> Vec<(nostr.PubKey, Profile)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn profile_query(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, timeout_ms: u64) -> Vec<(nostr.PubKey, Profile)> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let out: Vec<(nostr.PubKey, Profile)> = []
     if relays.len() == 0u64 || pubkeys.len() == 0u64 {
         return out
@@ -519,7 +519,7 @@ priv fn profile_merge_into(dst: Vec<(nostr.PubKey, Profile)>, src: Vec<(nostr.Pu
     out
 }
 
-priv fn profile_fetch_wire(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, timeout_ms: u64) -> Vec<(nostr.PubKey, Profile)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn profile_fetch_wire(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, timeout_ms: u64) -> Vec<(nostr.PubKey, Profile)> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let fetched = profile_query(mut pool, relays.clone(), config.clone(), pubkeys.clone(), timeout_ms)
     // The account's own profile also lives on its write relays;
     // a miss here could clear fields the user never saw, so own
@@ -609,7 +609,7 @@ priv fn profile_result_add(mut keys: Vec<nostr.PubKey>, mut profiles: Vec<Profil
 /// snapshot on a transient empty response); authors with no
 /// snapshot fetch from relays. Missing authors are cached as
 /// misses for the TTL window.
-pub fn Client.fetch_profiles(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, now: concord.wire.Millis, timeout_ms: u64) -> Vec<Profile> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Client.fetch_profiles(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, now: concord.wire.Millis, timeout_ms: u64) -> Vec<Profile> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let unique: Vec<nostr.PubKey> = []
     for pk in pubkeys.clone() {
         if pk == nostr.ZeroPK {
@@ -786,7 +786,7 @@ pub fn Client.fetch_profiles(mut c: Client, mut pool: nostr.transport.Pool, rela
 
 /// The kind-0 metadata for pubkeys from the community's relays
 /// plus the configured defaults (Go: Session.FetchProfiles).
-pub fn Session.fetch_profiles(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, now: concord.wire.Millis, timeout_ms: u64) -> Vec<Profile> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Session.fetch_profiles(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, pubkeys: Vec<nostr.PubKey>, now: concord.wire.Millis, timeout_ms: u64) -> Vec<Profile> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
     let relays = merge_relays([s.relays.clone(), c.config.relays.clone()])
     c.fetch_profiles(mut pool, relays.clone(), config.clone(), pubkeys.clone(), now, timeout_ms)
 }

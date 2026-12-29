@@ -33,7 +33,7 @@ priv fn randomized_past() -> nostr.Timestamp needs { std.sys.Random, std.sys.Clo
 /// Seals and gift-wraps a rumor for recipient, signing the seal
 /// through signer and tagging the wrap with k=3313 before signing
 /// it (Go: nip59.GiftWrap with the DirectInvite mutate hook).
-priv fn gift_wrap_direct(rumor: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+priv fn gift_wrap_direct(rumor: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let rumor_owned = rumor.clone()
     rumor_owned.sig = nostr.ZeroSig
     let seal_ct = signer.encrypt(rumor_owned.to_json(), recipient)?
@@ -59,7 +59,7 @@ priv fn gift_wrap_direct(rumor: nostr.Event, recipient: nostr.PubKey, signer: no
     gw
 }
 
-priv fn direct_invite_with_signer(b: Bundle, inviter_pub: nostr.PubKey, signer: nostr.KeySigner, recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+priv fn direct_invite_with_signer(b: Bundle, inviter_pub: nostr.PubKey, signer: nostr.KeySigner, recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     b.validate()?
     let plain = b.encode()
     let rumor = nostr.Event.new()
@@ -74,7 +74,7 @@ priv fn direct_invite_with_signer(b: Bundle, inviter_pub: nostr.PubKey, signer: 
 
 /// Hands a bundle straight to a known npub as a standard NIP-59
 /// giftwrap whose rumor is kind 3313 (Go: DirectInvite).
-pub fn direct_invite(b: Bundle, inviter: nostr.SecretKey, recipient: nostr.PubKey) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn direct_invite(b: Bundle, inviter: nostr.SecretKey, recipient: nostr.PubKey) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     b.validate()?
     let recipient_ok: bool = try {
         let _checked = nostr.PubKey.from_hex_checked(recipient.hex())?
@@ -90,7 +90,7 @@ pub fn direct_invite(b: Bundle, inviter: nostr.SecretKey, recipient: nostr.PubKe
 /// (NIP-07/NIP-46): the rumor and seal are signed through signer.
 /// created_at is the rumor's declared time (unix seconds); zero
 /// uses the wall clock (Go: DirectInviteKeyer).
-pub fn direct_invite_signer(b: Bundle, signer: nostr.KeySigner, recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn direct_invite_signer(b: Bundle, signer: nostr.KeySigner, recipient: nostr.PubKey, created_at: nostr.Timestamp) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     b.validate()?
     if recipient == nostr.ZeroPK { fail .DirectInvite }
     let inviter_pub = signer.public_key()
@@ -135,7 +135,7 @@ priv fn addressed_to(wrap: nostr.Event, account: nostr.PubKey) -> bool {
 /// milliseconds (NIP-59 tweaks the wrap timestamp, so the rumor
 /// is authoritative for when it was sent)
 /// (Go: OpenDirectInviteKeyer).
-pub fn open_direct_invite_signer(wrap: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> (Bundle, nostr.PubKey, concord.wire.Millis) needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random, nostr.ReverseSigner } fails { Error } {
+pub fn open_direct_invite_signer(wrap: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> (Bundle, nostr.PubKey, concord.wire.Millis) needs { nostr.transport.JsWs, nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random, nostr.ReverseSigner } fails { Error } {
     if wrap.kind != nostr.KindGiftWrap {
         fail .NotInviteWrap
     }

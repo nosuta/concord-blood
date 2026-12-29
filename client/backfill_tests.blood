@@ -102,7 +102,7 @@ test "lost views become rotation suggestions after ban" {
 }
 
 test "gained views queue and drain" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let (owner, owner_pub, access, s, cid, private_id) = bf_setup()?
             let member = bf_key(3u8)
@@ -161,7 +161,7 @@ test "join backfill channels respect window and attribution" {
 }
 
 test "backfill delivers writer certificates on restricted channels (offline: publish fails clean)" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore, nostr.transport.JsWs } {
         let owner = bf_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

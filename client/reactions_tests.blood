@@ -218,7 +218,7 @@ test "backfill reactions fold without emitting" {
 }
 
 test "message delete emission is judged by target authorship" {
-    provide { nostr.ReverseSignerUnavailable, nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
         let owner = rxn_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

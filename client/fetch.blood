@@ -20,7 +20,7 @@ priv enum BundleOutcome {
     Failed,
 }
 
-priv fn fetch_newest_disc(mut pool: nostr.transport.Pool, relays: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn fetch_newest_disc(mut pool: nostr.transport.Pool, relays: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Option<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let wraps: Vec<nostr.Event> = try { pool.fetch(relays.clone(), filter, timeout_ms, config.clone())? } catch {
         _ => []
     }
@@ -51,7 +51,7 @@ priv fn bundle_filter(link_signer: nostr.PubKey) -> nostr.Filter {
     f
 }
 
-priv fn fetch_bundle_full(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link_signer: nostr.PubKey, token: Vec<u8>, timeout_ms: u64) -> BundleOutcome needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn fetch_bundle_full(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, link_signer: nostr.PubKey, token: Vec<u8>, timeout_ms: u64) -> BundleOutcome needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     if relays.len() == 0u64 {
         return .Failed
     }
@@ -80,7 +80,7 @@ priv fn fetch_bundle_full(mut pool: nostr.transport.Pool, relays: Vec<str>, conf
 /// configured relays; when several copies return the newest
 /// wins, so a newer revocation tombstone retires an older
 /// live bundle. None when no bundle resolves.
-pub fn fetch_invite_bundle(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, link_signer: nostr.PubKey, relay_hints: Vec<str>, token: Vec<u8>, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn fetch_invite_bundle(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, link_signer: nostr.PubKey, relay_hints: Vec<str>, token: Vec<u8>, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let relays = merge_relays([relay_hints.clone(), configured_relays.clone()])
     match fetch_bundle_full(mut pool, relays, config.clone(), link_signer, token.clone(), timeout_ms) {
         .Bundle(b) => .Some(b),
@@ -88,7 +88,7 @@ pub fn fetch_invite_bundle(mut pool: nostr.transport.Pool, configured_relays: Ve
     }
 }
 
-priv fn resolve_outcome(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, locator: str, fragment: str, timeout_ms: u64) -> BundleOutcome needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+priv fn resolve_outcome(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, locator: str, fragment: str, timeout_ms: u64) -> BundleOutcome needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let parsed: Option<(nostr.PubKey, Vec<str>)> = try { .Some(concord.invite.parse_locator(locator.clone())?) } catch {
         _ => .None,
     }
@@ -125,7 +125,7 @@ priv fn resolve_outcome(mut pool: nostr.transport.Pool, configured_relays: Vec<s
 /// Turns a link locator and fragment into an open bundle
 /// (Go: ResolveInvite). None when the bundle cannot be fetched
 /// or opened (including a revoked link).
-pub fn resolve_invite(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, locator: str, fragment: str, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn resolve_invite(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, locator: str, fragment: str, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     match resolve_outcome(mut pool, configured_relays.clone(), config.clone(), locator.clone(), fragment.clone(), timeout_ms) {
         .Bundle(b) => .Some(b),
         _ => .None,
@@ -134,7 +134,7 @@ pub fn resolve_invite(mut pool: nostr.transport.Pool, configured_relays: Vec<str
 
 /// Parses a shareable invite link and resolves its bundle
 /// (Go: ResolveLink).
-pub fn resolve_link(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, link: str, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn resolve_link(mut pool: nostr.transport.Pool, configured_relays: Vec<str>, config: http.WsDialConfig, link: str, timeout_ms: u64) -> Option<concord.invite.Bundle> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
     let parsed: Option<(str, str)> = try { .Some(concord.invite.parse_link(link.clone())?) } catch {
         _ => .None,
     }
@@ -153,7 +153,7 @@ pub fn resolve_link(mut pool: nostr.transport.Pool, configured_relays: Vec<str>,
 /// every configured relay. The `d` tag applies only to
 /// addressable kinds (30000-39999), so a replaceable
 /// coordinate (kind 0/3/10xxx) matches too.
-pub fn fetch_naddr_with_relays(mut pool: nostr.transport.Pool, extra_relays: Vec<str>, config: http.WsDialConfig, naddr: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+pub fn fetch_naddr_with_relays(mut pool: nostr.transport.Pool, extra_relays: Vec<str>, config: http.WsDialConfig, naddr: str, timeout_ms: u64) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
     let decoded: Option<(str, nostr.nip19.Decoded)> = try { .Some(nostr.nip19.decode(disc_trim(naddr.clone()))?) } catch {
         _ => .None,
     }
@@ -188,7 +188,7 @@ pub fn fetch_naddr_with_relays(mut pool: nostr.transport.Pool, extra_relays: Vec
 
 /// Fetches the newest event at the naddr coordinate from
 /// the naddr's own relay hints only (Go: FetchNaddr).
-pub fn fetch_naddr(mut pool: nostr.transport.Pool, config: http.WsDialConfig, naddr: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+pub fn fetch_naddr(mut pool: nostr.transport.Pool, config: http.WsDialConfig, naddr: str, timeout_ms: u64) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
     fetch_naddr_with_relays(mut pool, [], config.clone(), naddr.clone(), timeout_ms)?
 }
 
@@ -198,7 +198,7 @@ pub fn fetch_naddr(mut pool: nostr.transport.Pool, config: http.WsDialConfig, na
 /// id (and, when the pointer carries them, author and kind)
 /// matches and whose signature verifies is returned; the id
 /// addresses one event, so the first valid copy is canonical.
-pub fn fetch_nevent_with_relays(mut pool: nostr.transport.Pool, extra_relays: Vec<str>, config: http.WsDialConfig, nevent: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+pub fn fetch_nevent_with_relays(mut pool: nostr.transport.Pool, extra_relays: Vec<str>, config: http.WsDialConfig, nevent: str, timeout_ms: u64) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
     let decoded: Option<(str, nostr.nip19.Decoded)> = try { .Some(nostr.nip19.decode(disc_trim(nevent.clone()))?) } catch {
         _ => .None,
     }
@@ -248,7 +248,7 @@ pub fn fetch_nevent_with_relays(mut pool: nostr.transport.Pool, extra_relays: Ve
 
 /// Fetches the exact event a nevent points to, from the
 /// nevent's own relay hints only (Go: FetchNevent).
-pub fn fetch_nevent(mut pool: nostr.transport.Pool, config: http.WsDialConfig, nevent: str, timeout_ms: u64) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+pub fn fetch_nevent(mut pool: nostr.transport.Pool, config: http.WsDialConfig, nevent: str, timeout_ms: u64) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error } {
     fetch_nevent_with_relays(mut pool, [], config.clone(), nevent.clone(), timeout_ms)?
 }
 
@@ -258,7 +258,7 @@ pub fn fetch_nevent(mut pool: nostr.transport.Pool, config: http.WsDialConfig, n
 /// refused with NoRelayHints; a fragment-less link fails in
 /// fragment decoding (invite.Error.Link); a revoked bundle
 /// surfaces invite.Error.Revoked.
-pub fn preview_invite(mut pool: nostr.transport.Pool, config: http.WsDialConfig, link: str, timeout_ms: u64) -> concord.invite.Bundle needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.invite.Error } {
+pub fn preview_invite(mut pool: nostr.transport.Pool, config: http.WsDialConfig, link: str, timeout_ms: u64) -> concord.invite.Bundle needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.invite.Error } {
     let (locator, fragment) = concord.invite.parse_link(link.clone())?
     let (link_signer, locator_relays) = concord.invite.parse_locator(locator.clone())?
     let (token, fragment_relays) = concord.invite.decode_fragment(fragment.clone())?

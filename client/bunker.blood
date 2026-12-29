@@ -193,7 +193,7 @@ priv fn secret_is_zero(sk: nostr.SecretKey) -> bool {
 /// (Go: bunkerTransport.rpc's request half). The request id
 /// is the fixed one-shot id; sequential calls on one pool
 /// cannot overlap, so correlation stays unambiguous.
-pub fn bunker_build_request(client_key: nostr.SecretKey, target: nostr.PubKey, method: str, params: Vec<str>, now: concord.wire.Millis) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+pub fn bunker_build_request(client_key: nostr.SecretKey, target: nostr.PubKey, method: str, params: Vec<str>, now: concord.wire.Millis) -> Option<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let signer = match bunker_client_signer(client_key.clone()) {
         .Some(s) => s,
         .None => return .None,
@@ -240,7 +240,7 @@ priv fn rpc_params_json(params: Vec<str>) -> str {
 /// expected request id (Go: bunkerTransport.dispatch +
 /// rpc's wait). Our own request echoes never match, and a
 /// response carrying an error folds to None.
-pub fn bunker_parse_response(client_key: nostr.SecretKey, target: nostr.PubKey, ev: nostr.Event) -> Option<str> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random, nostr.ReverseSigner } {
+pub fn bunker_parse_response(client_key: nostr.SecretKey, target: nostr.PubKey, ev: nostr.Event) -> Option<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random, nostr.ReverseSigner } {
     if ev.kind != nostr.KindNostrConnect {
         return .None
     }
@@ -272,7 +272,7 @@ pub fn bunker_parse_response(client_key: nostr.SecretKey, target: nostr.PubKey, 
 /// Fetches signer responses on the bunker relays and
 /// returns the result matching the one-shot request id
 /// (Go: the transport's response subscription, one-shot).
-pub fn bunker_await_response(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, client_key: nostr.SecretKey, target: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+pub fn bunker_await_response(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, client_key: nostr.SecretKey, target: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     if relays.len() == 0u64 {
         return .None
     }
@@ -302,7 +302,7 @@ pub fn bunker_await_response(mut pool: nostr.transport.Pool, relays: Vec<str>, c
 /// subscriptions), then polled until the matching response
 /// arrives or the budget lapses. None on any transport,
 /// crypto, or signer rejection.
-pub fn bunker_rpc(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, method: str, params: Vec<str>, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+pub fn bunker_rpc(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, method: str, params: Vec<str>, timeout_ms: u64) -> Option<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let now_ms = nostr.Timestamp.now().secs * 1000i64
     let ev = match bunker_build_request(client_key.clone(), target, method.clone(), params.clone(), concord.wire.Millis { v: now_ms }) {
         .Some(e) => e,
@@ -374,7 +374,7 @@ pub fn Client.add_bunker_keyer(mut c: Client, acct: BunkerAccount) -> Option<nos
 /// one; the effective key is returned so the caller can
 /// persist it alongside the URI for an offline restart.
 /// None on any failure (parse, connect, get_public_key).
-pub fn Client.add_bunker_account(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, uri: str, client_key_in: nostr.SecretKey, timeout_ms: u64) -> Option<(nostr.PubKey, nostr.SecretKey)> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
+pub fn Client.add_bunker_account(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, uri: str, client_key_in: nostr.SecretKey, timeout_ms: u64) -> Option<(nostr.PubKey, nostr.SecretKey)> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let parsed: Option<BunkerURI> = try { .Some(parse_bunker_uri(uri.clone())?) } catch {
         _ => .None,
     }
@@ -429,7 +429,7 @@ pub fn Client.add_bunker_account(mut c: Client, mut pool: nostr.transport.Pool, 
 /// Asks the remote signer to sign an event and installs the
 /// returned copy after verifying it carries the account key
 /// and a valid signature (Go: nip46Keyer.SignEvent).
-pub fn bunker_sign_event(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, account_pub: nostr.PubKey, ev: nostr.Event, timeout_ms: u64) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+pub fn bunker_sign_event(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, account_pub: nostr.PubKey, ev: nostr.Event, timeout_ms: u64) -> Option<nostr.Event> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let result: Option<str> = bunker_rpc(mut pool, relays.clone(), config.clone(), target, client_key.clone(), "sign_event".clone(), [ev.to_json()], timeout_ms)
     let result = match result {
         .Some(r) => r,
@@ -450,12 +450,12 @@ pub fn bunker_sign_event(mut pool: nostr.transport.Pool, relays: Vec<str>, confi
 
 /// NIP-44 encrypt through the signer (Go:
 /// nip46Keyer.Encrypt).
-pub fn bunker_encrypt(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, plaintext: str, recipient: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+pub fn bunker_encrypt(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, plaintext: str, recipient: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     bunker_rpc(mut pool, relays.clone(), config.clone(), target, client_key.clone(), "nip44_encrypt".clone(), [recipient.hex(), plaintext.clone()], timeout_ms)
 }
 
 /// NIP-44 decrypt through the signer (Go:
 /// nip46Keyer.Decrypt).
-pub fn bunker_decrypt(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, ciphertext: str, sender: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
+pub fn bunker_decrypt(mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, target: nostr.PubKey, client_key: nostr.SecretKey, ciphertext: str, sender: nostr.PubKey, timeout_ms: u64) -> Option<str> needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     bunker_rpc(mut pool, relays.clone(), config.clone(), target, client_key.clone(), "nip44_decrypt".clone(), [sender.hex(), ciphertext.clone()], timeout_ms)
 }

@@ -38,7 +38,7 @@ pub fn PlaneStream.publish(ps: PlaneStream, seal_kind: nostr.Kind, rumor: nostr.
 /// Publish for a caller that holds no raw secret key (for example
 /// a NIP-07 browser extension): the seal is signed through the
 /// signer (Go: PlaneStream.PublishSigner).
-pub fn PlaneStream.publish_signer(ps: PlaneStream, seal_kind: nostr.Kind, rumor: nostr.Event, signer: nostr.KeySigner, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn PlaneStream.publish_signer(ps: PlaneStream, seal_kind: nostr.Kind, rumor: nostr.Event, signer: nostr.KeySigner, extra_tags: nostr.Tags) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     ps.check_seal_kind(seal_kind)?
     concord.stream.publish_signer(ps.key_set.clone(), seal_kind, rumor, signer, extra_tags)?
 }
