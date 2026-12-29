@@ -57,7 +57,7 @@ priv fn normalize_relay_set(relays: Vec<str>) -> Vec<str> {
 /// buildRelayList): write-only relays carry "write", read
 /// only "read", both carry no marker. None when the signer
 /// does not hold the account.
-priv fn build_relay_list_event(account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+priv fn build_relay_list_event(account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner) -> Option<nostr.Event> needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     if signer.public_key() != account {
         return .None
     }
@@ -132,7 +132,7 @@ priv fn build_relay_list_event(account: nostr.PubKey, read: Vec<str>, write: Vec
 /// Publishes the account's NIP-65 relay list (kind 10002)
 /// to the effective relays (Go: PublishRelayList). Succeeds
 /// when at least one relay accepted.
-pub fn Client.publish_relay_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Client.publish_relay_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, read: Vec<str>, write: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let ev = match build_relay_list_event(account, read.clone(), write.clone(), at, signer.clone()) {
         .Some(e) => e,
         .None => return false,
@@ -147,7 +147,7 @@ pub fn Client.publish_relay_list(mut c: Client, mut pool: nostr.transport.Pool, 
 /// 10050), advertising where it wants to receive direct
 /// messages (Go: PublishDmRelayList). Succeeds when at
 /// least one relay accepted.
-pub fn Client.publish_dm_relay_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, dm_relays: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Client.publish_dm_relay_list(mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, account: nostr.PubKey, dm_relays: Vec<str>, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     if signer.public_key() != account {
         return false
     }

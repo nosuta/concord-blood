@@ -86,7 +86,7 @@ test "open session is blocked by a local leave tombstone" {
 }
 
 test "leave community forgets records and records tombstone" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = lv_key(1u8)
             let owner_pub = owner.public_key()
@@ -122,7 +122,7 @@ test "leave community forgets records and records tombstone" {
 }
 
 test "forget account drops every membership" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = lv_key(1u8)
             let owner_pub = owner.public_key()
@@ -157,7 +157,7 @@ test "forget account drops every membership" {
 }
 
 test "leave community refuses unknown account" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let c = new_client(default_config())?
             let signer = nostr.KeySigner.new(move lv_key(1u8))
@@ -173,7 +173,7 @@ test "leave community refuses unknown account" {
 }
 
 test "leave community tolerates rejecting relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = lv_key(1u8)
             let owner_pub = owner.public_key()
@@ -217,7 +217,7 @@ test "leave community tolerates rejecting relays" {
 // reach the relay, a wiped device does not re-adopt from
 // the published list, and rejoining clears the tombstone.
 test "live leave publishes tombstone and rejoin clears it" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {
@@ -354,7 +354,7 @@ test "live leave publishes tombstone and rejoin clears it" {
 }
 
 test "send leave folds the departure" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let owner = lv_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

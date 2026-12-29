@@ -239,7 +239,7 @@ test "backfill gates zero cursor unknown channel and no relays" {
 // dropped from the local store, and HistoryPage/backfill
 // must fetch, open, and store them again.
 test "live history page backfills older messages" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

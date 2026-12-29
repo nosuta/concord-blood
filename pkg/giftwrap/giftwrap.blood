@@ -108,7 +108,7 @@ pub fn build_seal(seal_kind: nostr.Kind, rumor: nostr.Event, author_key: nostr.S
 /// BuildSealSigner; Blood's nostr.KeySigner stands in for Go's
 /// nostr.Signer interface — external NIP-07/bunker signers are a
 /// client-phase concern).
-pub fn build_seal_signer(seal_kind: nostr.Kind, rumor: nostr.Event, signer: nostr.KeySigner, conv_key: [u8; 32]) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn build_seal_signer(seal_kind: nostr.Kind, rumor: nostr.Event, signer: nostr.KeySigner, conv_key: [u8; 32]) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if rumor.pubkey != signer.public_key() {
         fail .InvalidSigningKey
     }

@@ -149,7 +149,7 @@ test "public card sanitizes inbox relays" {
 }
 
 test "request wrap round trip and validation" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let applicant_sk = first_byte_key(3u8)
         let inbox_sk = first_byte_key(4u8)
         let inbox_pub = inbox_sk.public_key()
@@ -263,7 +263,7 @@ test "request wrap round trip and validation" {
 }
 
 test "decision wrap round trip and validation" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let actor_sk = first_byte_key(5u8)
         let inbox_sk = first_byte_key(6u8)
         let inbox_pub = inbox_sk.public_key()

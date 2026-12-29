@@ -296,7 +296,7 @@ priv fn sync_scopes(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<
 /// local key when held (external accounts degrade to a
 /// no-op walk). Errors never fail the sync (Go ignores them
 /// here too); the walk's events ride along in the result.
-priv fn sync_catch_up(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+priv fn sync_catch_up(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let author_key: nostr.SecretKey = match Client.account_key(c.clone(), s.account) {
         .Some(k) => k,
         .None => nostr.SecretKey.zero(),
@@ -305,7 +305,7 @@ priv fn sync_catch_up(mut s: Session, mut c: Client, mut pool: nostr.transport.P
     evs
 }
 
-pub fn Session.sync(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+pub fn Session.sync(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let cu_evs = sync_catch_up(mut s, mut c, mut pool, config.clone(), timeout_ms, now)
     let scopes = s.scopes()?
     let (result, evs) = sync_scopes(mut s, mut pool, relays, config, scopes, timeout_ms, now, SyncPageSize, false)
@@ -323,7 +323,7 @@ pub fn Session.sync(mut s: Session, mut c: Client, mut pool: nostr.transport.Poo
 /// (Go: SyncState). The state planes are complete reads, so
 /// the pass stops on the first short page: a plane that fits
 /// in one page costs one request.
-pub fn Session.sync_state(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+pub fn Session.sync_state(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let cu_evs = sync_catch_up(mut s, mut c, mut pool, config.clone(), timeout_ms, now)
     let all = s.scopes()?
     let scopes: Vec<PlaneScope> = []
@@ -345,7 +345,7 @@ pub fn Session.sync_state(mut s: Session, mut c: Client, mut pool: nostr.transpo
 
 /// One differential sync for a single channel's chat plane
 /// (Go: SyncChannel).
-pub fn Session.sync_channel(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+pub fn Session.sync_channel(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], timeout_ms: u64, now: concord.wire.Millis) -> (SyncResult, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let cu_evs = sync_catch_up(mut s, mut c, mut pool, config.clone(), timeout_ms, now)
     let primary: PlaneScope = match session_chat_scope(s.clone(), channel_id) {
         .Some(sc) => sc,
@@ -383,7 +383,7 @@ pub fn Session.sync_channel(mut s: Session, mut c: Client, mut pool: nostr.trans
 /// from a scoped task; a throttled pass still releases
 /// held messages. Never fails: subscribe/poll failures
 /// fold to empty passes.
-pub fn Session.run_once(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Session.run_once(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64, now: concord.wire.Millis, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let sig: str = try { run_scope_signature(s.clone())? } catch {
         _ => "".clone(),
@@ -448,7 +448,7 @@ pub fn Session.run_once(mut s: Session, mut c: Client, mut pool: nostr.transport
 /// with a state sync when adoption reset it, then adopt
 /// any public channels. Frontends call this once before
 /// their run_once loop.
-pub fn Session.run_start(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Session.run_start(mut s: Session, mut c: Client, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, author_key: nostr.SecretKey, now: concord.wire.Millis, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let (advanced, evs) = s.catch_up_rekeys(mut c, mut pool, config.clone(), author_key.clone(), timeout_ms, now)
     for ev in evs.clone() {

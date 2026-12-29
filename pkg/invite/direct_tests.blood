@@ -12,7 +12,7 @@ priv fn has_tag(tags: nostr.Tags, name: str, value: str) -> bool {
 }
 
 test "direct invite round trip" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let b = test_bundle()
         let inviter = first_byte_key(31u8)
         let recipient = first_byte_key(32u8)
@@ -32,7 +32,7 @@ test "direct invite round trip" {
 }
 
 test "direct invite signer round trip" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let b = test_bundle()
         let inviter = first_byte_key(31u8)
         let recipient = first_byte_key(32u8)

@@ -25,7 +25,7 @@
 namespace concord.cli
 
 pub fn main() fails { std.Malformed, sql.Error } {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup, nostr.ReverseSignerUnavailable } {
         run_cli(std.os.args())?
     }
 }
@@ -515,7 +515,7 @@ priv fn cli_require_session(mut c: concord.client.Client, mut pool: nostr.transp
     }
 }
 
-priv fn cli_cmd_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let args = g.rest.clone()
     let name: str = match cli_flag_value(args.clone(), "--name".clone()) {
         .Some(n) => n,
@@ -575,7 +575,7 @@ priv fn cli_cmd_create(mut c: concord.client.Client, mut pool: nostr.transport.P
     true
 }
 
-priv fn cli_cmd_communities(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_communities(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let restored: bool = try { c.restore(now)?; true } catch {
         _ => false,
     }
@@ -706,7 +706,7 @@ priv fn cli_cmd_history(mut c: concord.client.Client, mut pool: nostr.transport.
     true
 }
 
-priv fn cli_cmd_channel_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_channel_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -739,7 +739,7 @@ priv fn cli_cmd_channel_create(mut c: concord.client.Client, mut pool: nostr.tra
     true
 }
 
-priv fn cli_cmd_send(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_send(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -807,7 +807,7 @@ priv fn cli_print_event(ev: concord.client.ClientEvent) -> () needs { std.sys.St
     }
 }
 
-priv fn cli_cmd_listen(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_listen(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -857,7 +857,7 @@ priv fn cli_cmd_listen(mut c: concord.client.Client, mut pool: nostr.transport.P
     false
 }
 
-priv fn cli_cmd_channel_update(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_channel_update(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -932,7 +932,7 @@ priv fn cli_cmd_channel_update(mut c: concord.client.Client, mut pool: nostr.tra
     true
 }
 
-priv fn cli_cmd_channel_delete(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_channel_delete(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -965,7 +965,7 @@ priv fn cli_cmd_channel_delete(mut c: concord.client.Client, mut pool: nostr.tra
     true
 }
 
-priv fn cli_cmd_channel_move(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_channel_move(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1086,7 +1086,7 @@ priv fn cli_cmd_channel_move(mut c: concord.client.Client, mut pool: nostr.trans
     true
 }
 
-priv fn cli_cmd_channel_rekey(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_channel_rekey(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1121,7 +1121,7 @@ priv fn cli_cmd_channel_rekey(mut c: concord.client.Client, mut pool: nostr.tran
     }
 }
 
-priv fn cli_cmd_metadata(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_metadata(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1182,7 +1182,7 @@ priv fn cli_cmd_metadata(mut c: concord.client.Client, mut pool: nostr.transport
     true
 }
 
-priv fn cli_cmd_refound(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_refound(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1232,7 +1232,7 @@ priv fn cli_cmd_refound(mut c: concord.client.Client, mut pool: nostr.transport.
     }
 }
 
-priv fn cli_cmd_dissolve(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_dissolve(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1308,7 +1308,7 @@ priv fn cli_role_from_flags(args: Vec<str>, role_id: [u8; 32], op: str) -> Optio
     })
 }
 
-priv fn cli_cmd_role_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_role_create(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1336,7 +1336,7 @@ priv fn cli_cmd_role_create(mut c: concord.client.Client, mut pool: nostr.transp
     }
 }
 
-priv fn cli_cmd_role_update(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_role_update(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1391,7 +1391,7 @@ priv fn cli_cmd_roles(mut c: concord.client.Client, mut pool: nostr.transport.Po
     true
 }
 
-priv fn cli_cmd_grant(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_grant(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1442,7 +1442,7 @@ priv fn cli_cmd_grant(mut c: concord.client.Client, mut pool: nostr.transport.Po
     true
 }
 
-priv fn cli_cmd_ban(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_ban(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1472,7 +1472,7 @@ priv fn cli_cmd_ban(mut c: concord.client.Client, mut pool: nostr.transport.Pool
     true
 }
 
-priv fn cli_cmd_kick(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_kick(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1536,7 +1536,7 @@ priv fn cli_format_channel_names(ids: Vec<[u8; 32]>, s: concord.client.Session) 
     out
 }
 
-priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store } {
+priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, concord.store.Store, nostr.ReverseSigner } {
     let comm_hex: str = match cli_flag_value(g.rest.clone(), "--community".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1858,7 +1858,7 @@ priv fn cli_cmd_invite(mut c: concord.client.Client, mut pool: nostr.transport.P
     }
 }
 
-priv fn cli_cmd_join(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store } {
+priv fn cli_cmd_join(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store, nostr.ReverseSigner } {
     let link_flag: str = match cli_flag_value(g.rest.clone(), "--link".clone()) {
         .Some(v) => v,
         .None => "".clone(),
@@ -1943,7 +1943,7 @@ priv fn cli_cmd_join(mut c: concord.client.Client, mut pool: nostr.transport.Poo
     cli_join_accept(mut c, mut pool, g.clone(), me, author_key.clone(), now, bundle)
 }
 
-priv fn cli_join_accept(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis, bundle: concord.invite.Bundle) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store } {
+priv fn cli_join_accept(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis, bundle: concord.invite.Bundle) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store, nostr.ReverseSigner } {
     let signer = match cli_signer(author_key.clone()) {
         .Some(sg) => sg,
         .None => {
@@ -2118,7 +2118,7 @@ priv fn cli_cmd_discover(mut c: concord.client.Client, mut pool: nostr.transport
     true
 }
 
-priv fn cli_dispatch(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store } {
+priv fn cli_dispatch(mut c: concord.client.Client, mut pool: nostr.transport.Pool, g: GlobalArgs, me: nostr.PubKey, author_key: nostr.SecretKey, now: concord.wire.Millis) -> bool needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Fs, concord.store.Store, nostr.ReverseSigner } {
     let cmd = g.rest[0u64].clone()
     if cmd == "create" {
         return cli_cmd_create(mut c, mut pool, g.clone(), me, author_key.clone(), now)
@@ -2200,7 +2200,7 @@ priv fn cli_dispatch(mut c: concord.client.Client, mut pool: nostr.transport.Poo
     false
 }
 
-priv fn run_cli(args: Vec<str>) -> () needs { nostr.Shim, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { std.Malformed, sql.Error } {
+priv fn run_cli(args: Vec<str>) -> () needs { nostr.Shim, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, nostr.ReverseSigner } fails { std.Malformed, sql.Error } {
     let g = match cli_parse_globals(args.clone()) {
         .Some(g) => g,
         .None => {

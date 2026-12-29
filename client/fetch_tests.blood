@@ -86,7 +86,7 @@ test "reference fetches refuse hintless and malformed references" {
 // addressable and replaceable naddr fetches, exact nevent
 // fetch, and invite preview from link hints only.
 test "live reference fetches resolve from hints" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

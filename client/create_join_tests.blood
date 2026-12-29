@@ -126,7 +126,7 @@ test "bundle base and channel gap filling" {
 }
 
 test "join defers on missing anchor for fresh bundles" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = cj_key(1u8)
             let owner_pub = owner.public_key()
@@ -155,7 +155,7 @@ test "join defers on missing anchor for fresh bundles" {
 }
 
 test "join gap-fills a held community and folds the join" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = cj_key(1u8)
             let owner_pub = owner.public_key()
@@ -196,7 +196,7 @@ test "join gap-fills a held community and folds the join" {
 }
 
 test "join refuses a moved held base" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner_pub = cj_key(1u8).public_key()
             let joiner_pub = cj_key(4u8).public_key()
@@ -230,7 +230,7 @@ test "join refuses a moved held base" {
 // with a forged root cannot open the owner's genesis, while
 // link hints alone suffice to reach it.
 test "live join rejects forged root and accepts hints" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

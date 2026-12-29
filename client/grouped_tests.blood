@@ -170,7 +170,7 @@ test "members grouped includes granted authors without join" {
 }
 
 test "observed control author appears in memberlist" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = gm_key(1u8)
             let owner_pub = owner.public_key()

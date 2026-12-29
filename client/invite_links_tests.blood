@@ -85,7 +85,7 @@ test "invite list local plain and sealed round-trips" {
 }
 
 test "remember and forget invite entries" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let me = il_key(1u8)
             let me_pub = me.public_key()
@@ -118,7 +118,7 @@ test "remember and forget invite entries" {
 }
 
 test "create invite rolls back entry when publish fails" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = il_key(1u8)
             let owner_pub = owner.public_key()
@@ -147,7 +147,7 @@ test "create invite rolls back entry when publish fails" {
 }
 
 test "refresh invite refuses unknown signer" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = il_key(1u8)
             let owner_pub = owner.public_key()
@@ -165,7 +165,7 @@ test "refresh invite refuses unknown signer" {
 }
 
 test "prune expired invites tombstones locally and reports registry failure offline" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = il_key(1u8)
             let owner_pub = owner.public_key()
@@ -250,7 +250,7 @@ test "invite join counts tally present and ever attributions" {
 }
 
 test "invite list recovery without relays leaves local untouched" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let me_pub = il_key(1u8).public_key()
             let cid: [u8; 32] = [7u8; 32]
@@ -280,7 +280,7 @@ test "invite list recovery without relays leaves local untouched" {
 // blob, the 10-minute claim window gates re-fetches, and a
 // later recovery merges two divergent lists.
 test "live invite list recovery merges published copy" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

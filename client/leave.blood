@@ -155,7 +155,7 @@ pub fn Client.forget_community(mut c: Client, account: nostr.PubKey, community_i
 
 /// Publishes the local account's Guestbook Leave best-effort
 /// and folds it (Go: Session.SendLeave).
-pub fn Session.send_leave(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.send_leave(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let (set, rumor) = build_join_leave_rumor(s.access.clone(), s.account, "leave".clone(), .None, at)?
     let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneGuestbook)?
     let wrap = concord.stream.publish_signer(set, seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
@@ -170,7 +170,7 @@ pub fn Session.send_leave(mut s: Session, mut pool: nostr.transport.Pool, relays
 /// Guestbook Leave (best-effort), local records dropped, a
 /// local leave tombstone recorded, and the personal Community
 /// List republished with it (Go: LeaveCommunity).
-pub fn Client.leave_community(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, community_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+pub fn Client.leave_community(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, community_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     if !c.has_account(account) {
         fail .NoAccount
     }
@@ -213,7 +213,7 @@ pub fn Client.leave_community(mut c: Client, mut pool: nostr.transport.Pool, con
 /// ForgetAccount): local records drop first, then the
 /// tombstones publish best-effort so the key's other
 /// devices stop re-adopting them.
-pub fn Client.forget_account(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.store.Error } {
+pub fn Client.forget_account(mut c: Client, mut pool: nostr.transport.Pool, config: http.WsDialConfig, account: nostr.PubKey, signer: nostr.KeySigner, at: concord.wire.Millis, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.store.Error } {
     if !c.has_account(account) {
         fail .NoAccount
     }

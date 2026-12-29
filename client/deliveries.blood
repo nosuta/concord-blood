@@ -18,7 +18,7 @@ namespace concord.client
 /// Channel and hold VIEW_CHANNEL there; the key must derive
 /// the Chat Plane address its epoch names. A delivery for an
 /// older epoch than the held Channel key is a no-op.
-pub fn Session.apply_channel_delivery(mut s: Session, rumor: nostr.Event, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Session.apply_channel_delivery(mut s: Session, rumor: nostr.Event, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let header: Option<concord.community.DeliveryHeader> = try { let (h, _b) = concord.community.parse_delivery_rumor(rumor.clone())?; .Some(h) } catch {
         _ => .None,
@@ -100,7 +100,7 @@ pub fn Session.apply_channel_delivery(mut s: Session, rumor: nostr.Event, author
 /// Session.ApplyHistoryDelivery). The member must hold
 /// READ_MESSAGE_HISTORY; the delivery grants decryption of
 /// old wraps, never the secret to sign into the old plane.
-pub fn Session.apply_history_delivery(mut s: Session, rumor: nostr.Event, channel_id: [u8; 32], author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Session.apply_history_delivery(mut s: Session, rumor: nostr.Event, channel_id: [u8; 32], author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let known = false
     for ch in s.channels.clone() {
@@ -133,7 +133,7 @@ pub fn Session.apply_history_delivery(mut s: Session, rumor: nostr.Event, channe
 /// Session.ApplyWriterDelivery). The certificate is checked
 /// against the folded ledger's certifier before anything is
 /// stored.
-pub fn Session.apply_writer_delivery(mut s: Session, rumor: nostr.Event, channel_id: [u8; 32], author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Session.apply_writer_delivery(mut s: Session, rumor: nostr.Event, channel_id: [u8; 32], author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let emitted: Vec<ClientEvent> = []
     let opened: Option<(u64, [u8; 32], Vec<u8>)> = try { .Some(concord.community.open_writer_delivery(rumor.clone(), author_key.clone(), channel_id, s.community_id)?) } catch {
         _ => .None,
@@ -185,7 +185,7 @@ pub fn Session.apply_writer_delivery(mut s: Session, rumor: nostr.Event, channel
 /// Routes one opened access-plane wrap to its delivery form
 /// (Go: Session.applyAccessDeliveryOpened). An unparseable
 /// rumor drops silently; a form/scope mismatch drops too.
-pub fn Session.apply_access_delivery_opened(mut s: Session, channel_id: [u8; 32], opened: concord.stream.Opened, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } {
+pub fn Session.apply_access_delivery_opened(mut s: Session, channel_id: [u8; 32], opened: concord.stream.Opened, author_key: nostr.SecretKey) -> Vec<ClientEvent> needs { nostr.Shim, concord.store.Store, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } {
     let header: Option<concord.community.DeliveryHeader> = try { let (h, _b) = concord.community.parse_delivery_rumor(opened.rumor.clone())?; .Some(h) } catch {
         _ => .None,
     }

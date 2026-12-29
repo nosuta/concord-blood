@@ -29,7 +29,7 @@ priv fn wr_tag_value(rumor: nostr.Event, name: str) -> str {
 }
 
 test "build chat rumor under a writers ledger seals to the writer address" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         let owner = wr_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?
@@ -91,7 +91,7 @@ test "build chat rumor under a writers ledger seals to the writer address" {
 }
 
 test "writers read view and offline restrict/stop/open failures" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
         let owner = wr_key(1u8)
         let owner_pub = owner.public_key()
         let access = concord.community.new_access(owner_pub)?

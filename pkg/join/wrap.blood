@@ -34,7 +34,7 @@ priv fn randomized_past() -> nostr.Timestamp needs { std.sys.Random, std.sys.Clo
 /// Builds a NIP-59 gift wrap for a CORD-09 rumor addressed to the
 /// Join Inbox, with the outer k tag and an optional NIP-40
 /// expiration tag (Go: wrapRumor).
-pub fn wrap_rumor(rumor: nostr.Event, signer: nostr.KeySigner, inbox: nostr.PubKey, kind: nostr.Kind, expiration: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn wrap_rumor(rumor: nostr.Event, signer: nostr.KeySigner, inbox: nostr.PubKey, kind: nostr.Kind, expiration: nostr.Timestamp) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     if inbox == nostr.ZeroPK {
         fail .Wrap
     }

@@ -91,7 +91,7 @@ test "run scopes cover control guestbook and channels" {
 }
 
 test "run subscribe poll unsubscribe with no relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = run_key(1u8)
             let owner_pub = owner.public_key()
@@ -216,7 +216,7 @@ test "run resubscribe delay doubles and resets when healthy" {
 }
 
 test "run once resubscribes when the scope set changes" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = run_key(1u8)
             let owner_pub = owner.public_key()
@@ -254,7 +254,7 @@ test "run once resubscribes when the scope set changes" {
 }
 
 test "run once honors the resubscribe throttle gate" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = run_key(1u8)
             let owner_pub = owner.public_key()
@@ -275,7 +275,7 @@ test "run once honors the resubscribe throttle gate" {
 }
 
 test "run start stamps the rekey catch-up probe" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = run_key(1u8)
             let owner_pub = owner.public_key()

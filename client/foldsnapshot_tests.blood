@@ -18,7 +18,7 @@ priv fn fs_config() -> http.WsDialConfig {
     }
 }
 
-priv fn fs_seeded() -> (nostr.SecretKey, nostr.PubKey, concord.community.Access, Session) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+priv fn fs_seeded() -> (nostr.SecretKey, nostr.PubKey, concord.community.Access, Session) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.ephemeral.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.store.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
     let owner = fs_key(1u8)
     let owner_pub = owner.public_key()
     let access = concord.community.new_access(owner_pub)?
@@ -42,7 +42,7 @@ priv fn fs_seeded() -> (nostr.SecretKey, nostr.PubKey, concord.community.Access,
 }
 
 test "persist and restore fold snapshot round-trips" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let (_owner, owner_pub, access, s) = fs_seeded()?
             let comm = access.identity.id
@@ -75,7 +75,7 @@ test "persist and restore fold snapshot round-trips" {
 }
 
 test "load folds from store and persists for next open" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let (_owner, owner_pub, access, s) = fs_seeded()?
             // No snapshot persisted yet: Load folds the stored
@@ -103,7 +103,7 @@ test "load folds from store and persists for next open" {
 }
 
 test "fold snapshot rejects digest access and version mismatches" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let (owner, owner_pub, access, s) = fs_seeded()?
             let comm = access.identity.id
@@ -150,7 +150,7 @@ test "fold snapshot rejects digest access and version mismatches" {
 // because re-opening the corrupted wraps would skip them
 // (Go: TestFoldStoredUsesOpenedCache).
 test "fold stored uses opened rumor cache" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = fs_key(31u8)
             let owner_pub = owner.public_key()

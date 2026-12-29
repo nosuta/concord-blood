@@ -95,7 +95,7 @@ test "staff gating and grant vac citation" {
 }
 
 test "set metadata best effort folds and surfaces timer failures" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = mg_key(1u8)
             let owner_pub = owner.public_key()
@@ -139,7 +139,7 @@ test "set metadata best effort folds and surfaces timer failures" {
 }
 
 test "manage writes fail publish without relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = mg_key(1u8)
             let owner_pub = owner.public_key()

@@ -163,7 +163,7 @@ test "trim defaults to the retention tail" {
 }
 
 test "sync purges expired wraps during its pass" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = mt_key(1u8)
             let owner_pub = owner.public_key()

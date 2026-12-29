@@ -193,7 +193,7 @@ pub fn decision_rumor(dec: Decision, at: concord.wire.Millis) -> nostr.Event nee
 /// inbox with the reviewer's signer. expiration, when non-zero,
 /// adds the outer NIP-40 expiration tag (unix seconds)
 /// (Go: WrapDecision).
-pub fn wrap_decision(dec_in: Decision, signer: nostr.SecretKey, inbox: nostr.PubKey, expiration: nostr.Timestamp, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn wrap_decision(dec_in: Decision, signer: nostr.SecretKey, inbox: nostr.PubKey, expiration: nostr.Timestamp, at: concord.wire.Millis) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let actor_pub = signer.public_key()
     let dec = dec_in.clone()
     if dec.actor == nostr.ZeroPK {

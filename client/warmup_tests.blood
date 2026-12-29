@@ -39,7 +39,7 @@ test "sync chat tails without channels stores nothing" {
 }
 
 test "warmup gates unknown account and empty memberships" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = wu_key(1u8)
             let owner_pub = owner.public_key()
@@ -74,7 +74,7 @@ test "warmup gates unknown account and empty memberships" {
 
 // Live tails + warmup (opt-in via BLOOD_LIVE_RELAY).
 test "live sync chat tails stores newest wraps once" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {
@@ -140,7 +140,7 @@ test "live sync chat tails stores newest wraps once" {
 }
 
 test "live warmup sweeps state and pulls channels" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

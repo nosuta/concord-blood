@@ -84,7 +84,7 @@ test "ordered channels sort by rank key then name" {
 }
 
 test "move channel validates targets before publishing" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = ord_key(1u8)
             let owner_pub = owner.public_key()
@@ -169,7 +169,7 @@ test "ordered channels respect legacy armada positions" {
 }
 
 test "member cannot move channel" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = ord_key(1u8)
             let owner_pub = owner.public_key()
@@ -289,7 +289,7 @@ priv fn ord_def(name: str) -> concord.community.ChannelDefinition {
 // fail the reorder (Go: TestMoveChannelReorders +
 // TestMoveChannelSkipsUnfoldedHeldChannel).
 test "live move channel reorders" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {

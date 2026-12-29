@@ -88,7 +88,7 @@ pub struct CallOptions {
 /// Publishes one call presence announcement (Go:
 /// Session.announce): joined carries the call's identity and
 /// broker, left carries neither.
-pub fn Session.announce_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, verb: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn Session.announce_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, verb: str, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> (nostr.Event, Vec<ClientEvent>) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } fails { Error, concord.community.Error, concord.ckdf.Error, concord.voice.Error, concord.giftwrap.Error, concord.wire.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let identity = if verb == concord.voice.VerbJoined {
         opts.identity.clone()
     } else {
@@ -111,7 +111,7 @@ pub fn Session.announce_call(mut s: Session, mut pool: nostr.transport.Pool, rel
 /// on the VoiceHeartbeatMs cadence and leave_call at
 /// teardown from their scoped task, which is the same wire
 /// behavior without an engine-held timer.
-pub fn Session.start_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Session.start_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, opts: CallOptions, at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let announced: Option<(nostr.Event, Vec<ClientEvent>)> = try { .Some(s.announce_call(mut pool, relays.clone(), config.clone(), opts.clone(), concord.voice.VerbJoined.clone(), at, signer.clone(), timeout_ms)?) } catch {
         _ => .None,
     }
@@ -123,7 +123,7 @@ pub fn Session.start_call(mut s: Session, mut pool: nostr.transport.Pool, relays
 
 /// Announces that the local account left a call, best-effort
 /// (Go: Session.LeaveCall).
-pub fn Session.leave_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } {
+pub fn Session.leave_call(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, signer: nostr.KeySigner, timeout_ms: u64) -> Vec<ClientEvent> needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store, nostr.ReverseSigner } {
     let opts = CallOptions { channel: channel_id, broker: "".clone(), identity: "".clone() }
     let announced: Option<(nostr.Event, Vec<ClientEvent>)> = try { .Some(s.announce_call(mut pool, relays.clone(), config.clone(), opts.clone(), concord.voice.VerbLeft.clone(), at, signer.clone(), timeout_ms)?) } catch {
         _ => .None,

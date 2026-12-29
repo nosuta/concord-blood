@@ -511,7 +511,7 @@ priv fn b64_standard_decode(s: str) -> Option<Vec<u8>> {
 /// (CORD-06 §1 reference clients base64 the bytes before sealing),
 /// not the raw bytes as a string: a peer decodes base64 after
 /// opening (Go: wrapBlob; unexported there).
-pub fn wrap_blob(plain: [u8], rotator: nostr.KeySigner, recipient: nostr.PubKey) -> WrappedBlob needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn wrap_blob(plain: [u8], rotator: nostr.KeySigner, recipient: nostr.PubKey) -> WrappedBlob needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { concord.ckdf.Error, nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let rotator_pub = rotator.public_key()
     let loc = recipient_locator(rotator_pub, recipient, scope_of(plain), epoch_of_blob(plain))?
     let wrapped = rotator.encrypt(b64_standard_encode(plain), recipient)?
@@ -523,7 +523,7 @@ pub fn wrap_blob(plain: [u8], rotator: nostr.KeySigner, recipient: nostr.PubKey)
 /// before accepting (unspliceable, CORD-06 §1). A 136-byte base
 /// blob's control pair is derive-checked (Go: OpenBlob; the
 /// holder's NIP-44 runs through its signer).
-pub fn open_blob(rumor: nostr.Event, holder: nostr.KeySigner, rotator: nostr.PubKey, want_scope: [u8; 32], want_epoch: u64, community_id: [u8; 32]) -> Vec<u8> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+pub fn open_blob(rumor: nostr.Event, holder: nostr.KeySigner, rotator: nostr.PubKey, want_scope: [u8; 32], want_epoch: u64, community_id: [u8; 32]) -> Vec<u8> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.sys.Random, nostr.ReverseSigner } fails { Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
     let blobs = parse_wrapped_blobs(rumor.content)?
     let holder_pub = holder.public_key()
     let loc = recipient_locator(rumor.pubkey, holder_pub, want_scope, want_epoch)?

@@ -147,7 +147,7 @@ test "frame seal across sessions" {
 }
 
 test "start and leave call are best effort without relays" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let owner = pv_key(1u8)
             let owner_pub = owner.public_key()
@@ -188,7 +188,7 @@ test "start and leave call are best effort without relays" {
 // A announces joined/left; session B observes the
 // participant appear and vanish through its Run pump.
 test "live call presence through run poll" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         provide { concord.store.MemStore } {
             let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
             if relay.len() == 0u64 {
