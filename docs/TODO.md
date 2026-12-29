@@ -152,7 +152,12 @@ are this repo's gate (see AGENTS.md).
       driver boundary for the web store.
 - [ ] Web persistence (later, with blooder): OPFS-backed store via JS
       host shim (export/import image), mirroring go-wasmsqlite usage in
-      the Go stack.
+      the Go stack. Update 2026-12-29: the blooder host FS shim
+      has landed (in-memory store + OPFS image in worker.js);
+      opening the sqlite store on web is now blocked only by
+      Blood 0.0.25 wasm Fs/sqlite defects (writes never reach
+      the host; Open fails after create+stat) — retest on
+      toolchain upgrade.
 
 ## Phase 5 — Community fold + client facade
 
@@ -523,5 +528,12 @@ under option (B).
 ## Open questions
 
 - `fracdex`: port the algorithm or find a Blood-native equivalent?
-- Web store: OPFS shimming ownership (here vs blooder web host)?
+- Web store: OPFS shimming ownership — decided 2026-12-29:
+  the blooder web host owns the FS surface (`web/worker.js`
+  satisfies the wasi-libc FS imports from an in-memory store
+  persisted as one OPFS image); concord-blood needs no shim.
+  Remaining blocker is toolchain-side: Blood 0.0.25's wasm Fs
+  writes never reach the host and sql.sqlite Open fails on
+  wasm (spike-verified from the blooder side), so web Init
+  still fails closed until a toolchain fix lands.
 - Which Go client test subsets are must-pass v1 vs follow-up?
