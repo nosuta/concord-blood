@@ -194,3 +194,39 @@ test "send with options validates subject before publish" {
         pool.close("test")
     }
 }
+
+/// Mirrors Go's TestDisappearingMessagesTimer at the rumor
+/// layer: the folded CORD-08 timer reads back, and a rumor
+/// built with the computed expiry carries exactly that
+/// expiration (the wrap side is send_chat_rumor's wrap_tags,
+/// covered by the live-send path).
+test "disappearing timer stamps expiration on built rumors" {
+    provide { nostr.Shim, concord.store.MemStore, std.sys.Host, http.DnsLookup } {
+        let owner = snd_key(3u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let s = snd_session(access.clone(), owner_pub, cid)?
+        assert s.message_expiration() == 0u64
+        let meta = concord.community.Metadata.new()
+        meta.message_expiration = 3600u64
+        s.state.meta = .Some(meta.clone())
+        assert s.message_expiration() == 3600u64
+        let at = concord.wire.Millis { v: 1700000000000i64 }
+        let timer = s.message_expiration()
+        let expires_at = concord.ephemeral.expiry(nostr.Timestamp { secs: at.v / 1000i64 }, timer.to_i64() * 1000000000i64)?
+        assert expires_at.secs == 1700003600i64
+        let (_set, rumor) = s.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "hello".clone(), at, expires_at, [])?
+        match concord.ephemeral.expiration(rumor.clone())? {
+            .Some(ts) => assert ts.secs == 1700003600i64,
+            .None => assert false,
+        }
+        // Timer off: no expiration tag.
+        let bare = snd_session(access.clone(), owner_pub, cid)?
+        let (_set2, rumor2) = bare.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "hello".clone(), at, nostr.Timestamp { secs: 0i64 }, [])?
+        match concord.ephemeral.expiration(rumor2.clone())? {
+            .Some(_) => assert false,
+            .None => {}
+        }
+    }
+}

@@ -487,6 +487,17 @@ under option (B).
       spans both epochs (chatPast); Go metadata timer → Blood send
       applies expiration → history expiry filtering. Full Go
       test-suite parity remains tracked at the unit level.
+      Update 2026-12-29: `pkg/community/rekey_read_tests.blood`
+      ports Go's TestRollAccessAndRekeyHelpers + TestSeverTag
+      verbatim, and `client/send_tests.blood` gained the
+      disappearing-timer rumor-layer assertions from Go's
+      TestDisappearingMessagesTimer. Remaining gap: Go's
+      fake-pool integration scenarios (SyncChannel/SyncState/
+      Run adopting missed refounds, refound-derived member
+      retention) — Blood has no fake transport pool, so those
+      stay covered only compositionally (adopt_*_opened units
+      + catch-up throttle + sync/run drivers) and by the live
+      cross-impl legs above.
       Parity audit (2026-12-28): pkg/* is at/above Go test counts
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests

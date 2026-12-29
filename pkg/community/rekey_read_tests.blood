@@ -1,0 +1,118 @@
+// Ported from ../concord-go/pkg/community/rekey_read_test.go
+// (TestRollAccessAndRekeyHelpers, TestSeverTag). Blood splits
+// the Go community package's rekey helpers into
+// concord.rekey; the assertions are the Go ones verbatim.
+namespace concord.community
+
+priv fn rr_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+test "roll access and rekey helpers" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = rr_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = new_access(owner_pub)?
+        let rolled = roll_access(access.clone())?
+        assert rolled.identity == access.identity
+        assert rolled.root_epoch == access.root_epoch + 1u64
+        assert rolled.community_root != access.community_root
+        let rolled_cr: [u8; 32] = match rolled.control_root.clone() {
+            .Some(cr) => {
+                assert access.control_root.is_some()
+                assert cr != (access.control_root ?? [0u8; 32])
+                cr
+            },
+            .None => {
+                assert false
+                [0u8; 32]
+            },
+        }
+        let key = derive_group_key(LabelControlSigner, rolled_cr, rolled.identity.id, .Some(rolled.root_epoch))?
+        assert key.public_key == rolled.control_pk
+        let member_rolled: bool = try { roll_access(access.member_view())?; false } catch {
+            _ => true
+        }
+        assert member_rolled
+
+        let base_addr = concord.rekey.base_rekey_address(access.community_root, access.identity.id, access.root_epoch)?
+        let base_keys = concord.rekey.base_rekey_read_view(access.community_root, access.identity.id, access.root_epoch + 1u64)?
+        assert base_keys.public_key == base_addr
+        let ch_addr = concord.rekey.channel_rekey_address(access.community_root, [7u8; 32], 2u64)?
+        let ch_keys = concord.rekey.channel_rekey_read_view(access.community_root, [7u8; 32], 3u64)?
+        assert ch_keys.public_key == ch_addr
+
+        let rumors = concord.rekey.RekeyRumor {
+            rotator: owner_pub,
+            scope_id: concord.rekey.BaseScopeID,
+            new_epoch: access.root_epoch + 1u64,
+            prev_epoch: access.root_epoch,
+            prev_key: access.community_root,
+            blobs: [concord.rekey.WrappedBlob { locator: [9u8; 32], wrapped: "abc".clone() }],
+            chunk_size: 0i64,
+            vac: .None,
+            sever: false,
+        }.build(nostr.Timestamp { secs: 100i64 })?
+        assert rumors.len() == 1u64
+        let (header, blobs) = concord.rekey.parse_rekey_rumor(rumors[0u64].clone())?
+        assert header.scope_id == concord.rekey.BaseScopeID
+        assert header.new_epoch == access.root_epoch + 1u64
+        assert header.prev_epoch == access.root_epoch
+        assert header.prev_commit == concord.rekey.epoch_key_commitment(access.root_epoch, access.community_root)
+        assert blobs.len() == 1u64
+        assert blobs[0u64].locator == [9u8; 32]
+
+        let channel_blob = concord.rekey.ChannelBlob { scope_id: [1u8; 32], epoch: 5u64, new_key: [2u8; 32] }
+        let got_channel = concord.rekey.parse_channel_blob(channel_blob.encode())?
+        assert got_channel.scope_id == [1u8; 32]
+        assert got_channel.epoch == 5u64
+        assert got_channel.new_key == [2u8; 32]
+
+        let member_blob = concord.rekey.BaseMemberBlob { scope_id: concord.rekey.BaseScopeID, epoch: 6u64, new_root: [3u8; 32], new_control_pk: rr_key(2u8).public_key() }
+        let got_member = concord.rekey.parse_base_member_blob(member_blob.encode())?
+        assert got_member.scope_id == concord.rekey.BaseScopeID
+        assert got_member.epoch == 6u64
+        assert got_member.new_root == [3u8; 32]
+        assert got_member.new_control_pk == rr_key(2u8).public_key()
+
+        let staff_blob = concord.rekey.BaseStaffBlob { scope_id: concord.rekey.BaseScopeID, epoch: 6u64, new_root: [3u8; 32], new_control_pk: rr_key(2u8).public_key(), new_control_root: [4u8; 32] }
+        let got_staff = concord.rekey.parse_base_staff_blob(staff_blob.encode())?
+        assert got_staff.scope_id == concord.rekey.BaseScopeID
+        assert got_staff.epoch == 6u64
+        assert got_staff.new_root == [3u8; 32]
+        assert got_staff.new_control_pk == rr_key(2u8).public_key()
+        assert got_staff.new_control_root == [4u8; 32]
+    }
+}
+
+test "sever tag strictness" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let owner = rr_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = new_access(owner_pub)?
+        let rumors = concord.rekey.RekeyRumor {
+            rotator: owner_pub,
+            scope_id: concord.rekey.BaseScopeID,
+            new_epoch: access.root_epoch + 1u64,
+            prev_epoch: access.root_epoch,
+            prev_key: access.community_root,
+            blobs: [concord.rekey.WrappedBlob { locator: [9u8; 32], wrapped: "abc".clone() }],
+            chunk_size: 0i64,
+            vac: .None,
+            sever: true,
+        }.build(nostr.Timestamp { secs: 100i64 })?
+        let (header, _blobs) = concord.rekey.parse_rekey_rumor(rumors[0u64].clone())?
+        assert header.sever == true
+        // Any value other than "1" is malformed and the rotation
+        // is refused (Go: TestSeverTag's tampered second tag).
+        let tampered = rumors[0u64].clone()
+        tampered.tags.items.push(nostr.Tag { items: ["sever".clone(), "2".clone()] })
+        tampered.id = tampered.get_id()
+        let rejected: bool = try { concord.rekey.parse_rekey_rumor(tampered.clone())?; false } catch {
+            _ => true
+        }
+        assert rejected
+    }
+}
