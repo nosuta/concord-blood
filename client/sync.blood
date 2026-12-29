@@ -321,6 +321,7 @@ pub fn Session.sync_channel(mut s: Session, mut pool: nostr.transport.Pool, rela
     for w in writer_scopes(s.clone(), channel_id, primary) {
         scopes.push(w.clone())
     }
+    let scopes = past_chat_scopes(s.clone(), channel_id, scopes.clone())
     // One unbounded request per scope (page_size 0), as before;
     // Go's SyncChannel caps its single request at 200 in its
     // separate path, which the unified Blood path does not.

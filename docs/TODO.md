@@ -491,13 +491,23 @@ under option (B).
       ports Go's TestRollAccessAndRekeyHelpers + TestSeverTag
       verbatim, and `client/send_tests.blood` gained the
       disappearing-timer rumor-layer assertions from Go's
-      TestDisappearingMessagesTimer. Remaining gap: Go's
-      fake-pool integration scenarios (SyncChannel/SyncState/
-      Run adopting missed refounds, refound-derived member
-      retention) — Blood has no fake transport pool, so those
-      stay covered only compositionally (adopt_*_opened units
-      + catch-up throttle + sync/run drivers) and by the live
-      cross-impl legs above.
+      TestDisappearingMessagesTimer. The offline-refound
+      adoption scenario now has a live env-gated port
+      (`client/rekey_tests.blood`: member closed across two
+      refoundings adopts both via catch-up and history spans
+      the epochs) — porting it surfaced and fixed three
+      Blood divergences: refound stage wraps are now
+      persisted like Go's PublishControl (a second refounding
+      previously found no control heads), adopt_access
+      carries guestbook+roster across the fold reset (a
+      second refounding previously delivered blobs to the
+      owner only), and sync scopes include retained
+      past-epoch chat scopes (pre-refound history now
+      fetches). Remaining gap: Go's other fake-pool
+      scenarios (SyncState/Run adoption variants,
+      refound-derived member retention) still want a fake
+      transport harness; compositionally covered by the
+      adopt_*_opened units + catch-up throttle + drivers.
       Parity audit (2026-12-28): pkg/* is at/above Go test counts
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests

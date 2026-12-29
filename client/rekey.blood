@@ -167,6 +167,13 @@ pub fn Session.adopt_access(mut s: Session, to: concord.community.Access, channe
             public_until: 0i64,
         })
     }
+    // Carry the guestbook and roster across the reset: Go
+    // refolds them from the refounding's compaction editions,
+    // which is the same net state — and without it a second
+    // refounding loses every member but the owner (their
+    // base blobs would not be delivered).
+    state.guest = s.state.guest.clone()
+    state.roster = s.state.roster.clone()
     if to.root_epoch > old_access.root_epoch {
         s.prior_access = .Some(old_access.clone())
     }
@@ -858,6 +865,19 @@ pub fn Session.refound(mut s: Session, mut c: Client, mut pool: nostr.transport.
                     break
                 }
                 fail .PublishFailed
+            }
+            // Persist like Go's PublishControl does for editions:
+            // the next refounding's control_heads re-reads these
+            // wraps from the store (under the new epoch's keys
+            // the compaction wraps open again; pre-roll wraps at
+            // the old address are simply not queried). Wrap-only
+            // put: no rumor cache entry to poison.
+            let store_scope = concord.store.Scope { community: s.community_id, address: ev.pubkey }
+            let _stored: bool = try {
+                concord.store.Store.put([concord.store.Event { scope: store_scope.clone(), event: ev.clone() }])?
+                true
+            } catch {
+                _ => false
             }
         }
         if snapshot_failed {

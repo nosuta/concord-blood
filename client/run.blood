@@ -124,6 +124,41 @@ priv fn writer_addresses(s: Session, channel_id: [u8; 32]) -> Vec<nostr.PubKey> 
     out
 }
 
+/// Retained past-epoch chat scopes for a channel (Go:
+/// chatScopesFor's retained scopes): the conv keys remembered
+/// at adoption/send time let sync fetch pre-refound history
+/// into the store, as Go's Sync/SyncChannel do. Scopes whose
+/// address is already present (primary/writer) are skipped.
+priv fn past_chat_scopes(s: Session, channel_id: [u8; 32], existing: Vec<PlaneScope>) -> Vec<PlaneScope> {
+    let out = existing.clone()
+    for past in s.chat_past.clone() {
+        if past.channel_id != channel_id {
+            continue
+        }
+        let dup = false
+        for sc in out.clone() {
+            if sc.address == past.address {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(PlaneScope {
+                plane: concord.community.PlaneChat,
+                channel_id: channel_id,
+                has_channel: true,
+                address: past.address,
+                keys: concord.stream.KeySet {
+                    public_key: past.address,
+                    secret_key: nostr.SecretKey.zero(),
+                    conv_key: past.conv_key,
+                },
+                alt_keys: [],
+            })
+        }
+    }
+    out
+}
+
 priv fn writer_scopes(s: Session, channel_id: [u8; 32], primary: PlaneScope) -> Vec<PlaneScope> needs { nostr.Shim } {
     // A writer epoch can outlive a root rekey, so writer wraps
     // may be encrypted to any retained or published-history
@@ -230,6 +265,7 @@ pub fn Session.scopes(s: Session) -> Vec<PlaneScope> needs { nostr.Shim } fails 
                 for w in writer_scopes(s.clone(), ch.id, sc) {
                     out.push(w.clone())
                 }
+                out = past_chat_scopes(s.clone(), ch.id, out.clone())
             }
             .None => {}
         }

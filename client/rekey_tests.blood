@@ -564,3 +564,109 @@ test "apply dissolved verifies stores and seals once" {
         }
     }
 }
+
+/// Live variant of Go's rekey_catchup_test.go offline-refound
+/// fixture (there: fake pool; here: env-gated local relay,
+/// the pattern the live send test uses): a member device
+/// closed across two refoundings adopts both missed epochs
+/// on catch-up, and its history spans the epochs
+/// (chatPast). The member runs on a separate MemStore, as a
+/// second device would.
+test "live: member adopts missed refounds and history spans epochs" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let url = std.sys.Env.var("NOSTR_BLOOD_LOCAL_RELAY") ?? ""
+        if url == "" {
+            return
+        }
+        let relays: Vec<str> = []
+        relays.push(url.clone())
+        let cfg = rk_config()
+        let t1 = concord.wire.Millis { v: 1700000000000i64 }
+        let t2 = concord.wire.Millis { v: 1700000001000i64 }
+        let t3 = concord.wire.Millis { v: 1700000002000i64 }
+        let t4 = concord.wire.Millis { v: 1700000003000i64 }
+        let ch_id: [u8; 32] = [7u8; 32]
+        let ch = concord.community.Channel { id: ch_id, private: false, key: .None, epoch: 0u64 }
+        // Owner device (its own store): community + channel,
+        // a pre-refound post, two refoundings, a post under the
+        // newest epoch.
+        let stale_access: concord.community.Access = {
+            provide { concord.store.MemStore } {
+                let oc = new_client(default_config())?
+                let owner = oc.add_account(move rk_key(3u8))?
+                let chans: Vec<concord.community.Channel> = []
+                chans.push(ch.clone())
+                let created: bool = oc.create_community(owner, CommunityOptions { relays: relays.clone(), channels: chans }, t1)?
+                assert created
+                let sess = oc.sessions()[0u64].clone()
+                let pool = nostr.transport.Pool.new()
+                defer pool.close("test")
+                let gen: Option<(concord.community.Channel, Vec<ClientEvent>)> = try { .Some(sess.publish_genesis(mut pool, relays.clone(), cfg.clone(), "smoke".clone(), t1, rk_key(3u8), 20000u64)?) } catch {
+                    _ => .None
+                }
+                match gen.clone() {
+                    .Some(_) => {}
+                    .None => assert false,
+                }
+                let signer = nostr.KeySigner.new(rk_key(3u8))
+                let _sent1 = sess.send_message_rumor(mut pool, relays.clone(), cfg.clone(), ch_id, "before".clone(), t1, signer, 20000u64)?
+                // The member joins (guestbook) so the refoundings
+                // deliver base blobs to them, as in Go's fixture.
+                let join_evt = {
+                    let e = nostr.Event.new()
+                    e.kind = concord.community.KindJoinLeave
+                    e.pubkey = rk_key(4u8).public_key()
+                    e.created_at = nostr.Timestamp { secs: t1.v / 1000i64 }
+                    e.content = "join".clone()
+                    e.tags = nostr.Tags { items: [concord.wire.ms(t1)] }
+                    e.id = e.get_id()
+                    e.sign(rk_key(4u8))?
+                    e
+                }
+                let _joined = sess.apply_guestbook_rumor(join_evt.clone())
+                let stale = sess.access.member_view()
+                let opts1 = RefoundOptions { removed: [], members: .None, staff: .None, at: t2, chunk_size: 0i64, sever: false }
+                let ref1: Option<(concord.community.Access, Vec<ClientEvent>)> = try { .Some(sess.refound(mut oc, mut pool, relays.clone(), cfg.clone(), opts1, rk_key(3u8), 20000u64)?) } catch {
+                    _ => .None
+                }
+                let empty_evs: Vec<ClientEvent> = []
+                let (access1, _evs1) = match ref1.clone() {
+                    .Some(v) => v,
+                    .None => {
+                        assert false
+                        (sess.access.clone(), empty_evs.clone())
+                    },
+                }
+                sess.access = access1.clone()
+                let heads_after1 = sess.control_heads()?
+                assert heads_after1.len() > 0u64
+                let opts2 = RefoundOptions { removed: [], members: .None, staff: .None, at: t3, chunk_size: 0i64, sever: false }
+                let (access2, _evs2) = sess.refound(mut oc, mut pool, relays.clone(), cfg.clone(), opts2, rk_key(3u8), 20000u64)?
+                sess.access = access2.clone()
+                let signer2 = nostr.KeySigner.new(rk_key(3u8))
+                let _sent2 = sess.send_message_rumor(mut pool, relays.clone(), cfg.clone(), ch_id, "after".clone(), t4, signer2, 20000u64)?
+                stale
+            }
+        }
+        let stale_epoch = stale_access.root_epoch
+        // Member device (separate store): restores the stale
+        // member view, catches up both missed epochs from the
+        // relay, syncs the channel, and reads across epochs.
+        provide { concord.store.MemStore } {
+            let mc = new_client(default_config())?
+            let member = mc.add_account(move rk_key(4u8))?
+            let msess = new_session(member, stale_access.clone(), relays.clone(), [], [], t4)?
+            msess.add_channel(ch.clone())?
+            let pool2 = nostr.transport.Pool.new()
+            defer pool2.close("test")
+            let (advanced, _evs) = msess.catch_up_rekeys(mut mc, mut pool2, cfg.clone(), rk_key(4u8), 20000u64, t4)
+            assert advanced == 2u64
+            assert msess.access.root_epoch == stale_epoch + 2u64
+            let _sr = msess.sync(mut pool2, relays.clone(), cfg.clone(), 20000u64, t4)?
+            let hist = msess.history(ch_id, 0u64, t4)?
+            assert hist.len() >= 2u64
+            assert hist[0u64].content == "before"
+            assert hist[hist.len() - 1u64].content == "after"
+        }
+    }
+}
