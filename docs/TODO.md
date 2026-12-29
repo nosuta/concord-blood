@@ -508,6 +508,24 @@ under option (B).
       refound-derived member retention) still want a fake
       transport harness; compositionally covered by the
       adopt_*_opened units + catch-up throttle + drivers.
+      Update 2026-12-29 (later): the offline-refound scenario
+      itself is now ported as an env-gated live test
+      (`client/rekey_tests.blood`: member closed across two
+      refoundings adopts both via catch-up, second walk is a
+      no-op, history spans epochs; separate MemStores per
+      device against a local relay). Porting it exposed and
+      fixed three Blood divergences from Go: refound stage
+      wraps are persisted to the store like Go's
+      PublishControl (a second refounding previously found
+      no control heads), adopt_access carries guestbook+
+      roster across the fold reset (a second refounding
+      previously delivered base blobs to the owner only),
+      and sync/`sync_channel` scopes include retained
+      past-epoch chat scopes (pre-refound history was never
+      fetched). Offline rotate-gate assertions (unknown/
+      public/non-staff) also landed in rekey_tests. Remaining
+      fake-pool-only scenarios: SyncState/Run adoption
+      variants and refound-derived member retention.
       Parity audit (2026-12-28): pkg/* is at/above Go test counts
       (community 128 vs 131, voice 29=29, store 14 vs 16 the only
       shortfalls); the client gap concentrates in Go's 308 tests

@@ -667,6 +667,77 @@ test "live: member adopts missed refounds and history spans epochs" {
             assert hist.len() >= 2u64
             assert hist[0u64].content == "before"
             assert hist[hist.len() - 1u64].content == "after"
+            // A second walk past the catch-up interval has
+            // nothing left to follow (Go:
+            // AdoptPendingRekeysLeavesUpToDateSessionAlone's
+            // second-walk half).
+            let later = concord.wire.Millis { v: t4.v + 30001i64 }
+            let (advanced2, _evs2) = msess.catch_up_rekeys(mut mc, mut pool2, cfg.clone(), rk_key(4u8), 20000u64, later)
+            assert advanced2 == 0u64
         }
+    }
+}
+
+/// Seeds folded channel metadata for the private/public pair
+/// by applying their v1 channel editions (the bf_overwrite
+/// pattern from backfill_tests).
+priv fn rk_seed_channel_meta(mut s: Session, owner_pub: nostr.PubKey, priv_id: [u8; 32], pub_id: [u8; 32]) -> bool needs { nostr.Shim, concord.store.Store } fails { Error, concord.community.Error } {
+    let priv_def = concord.community.ChannelDefinition {
+        name: "secret".clone(),
+        private: true,
+        deleted: false,
+        custom: Map.new(),
+        extra: Map.new(),
+    }
+    let priv_rumor = concord.community.channel_rumor(owner_pub, priv_id, 1u64, .None, priv_def, .None, nostr.Timestamp { secs: 1700000000i64 })?
+    let _e1 = s.apply_edition_buffered(priv_rumor, true)?
+    let pub_def = concord.community.ChannelDefinition {
+        name: "general".clone(),
+        private: false,
+        deleted: false,
+        custom: Map.new(),
+        extra: Map.new(),
+    }
+    let pub_rumor = concord.community.channel_rumor(owner_pub, pub_id, 1u64, .None, pub_def, .None, nostr.Timestamp { secs: 1700000000i64 })?
+    let _e2 = s.apply_edition_buffered(pub_rumor, true)?
+    true
+}
+
+/// Offline gates for the standalone channel rotation (Go:
+/// TestRotateChannelKeyFollowsViewPermission's gate halves):
+/// unknown channel, public channel, and non-staff rotation
+/// are refused before any publish; the owner's private
+/// rotation proceeds to publish (and fails offline).
+test "rotate channel key gates: unknown, public, non-staff" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+        let owner = rk_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let priv_id: [u8; 32] = [9u8; 32]
+        let pub_id: [u8; 32] = [7u8; 32]
+        let at = concord.wire.Millis { v: 1700000000000i64 }
+        let mut_sess = rk_session(owner_pub, access.clone())?
+        mut_sess.add_channel(concord.community.Channel { id: priv_id, private: true, key: .Some([3u8; 32]), epoch: 1u64 })?
+        mut_sess.add_channel(concord.community.Channel { id: pub_id, private: false, key: .None, epoch: 0u64 })?
+        let _seeded = rk_seed_channel_meta(mut mut_sess, owner_pub, priv_id, pub_id)?
+        let pool = nostr.transport.Pool.new()
+        defer pool.close("test")
+        let cfg = rk_config()
+        // Unknown channel.
+        let unknown: bool = try { mut_sess.rotate_channel_key(mut pool, [], cfg.clone(), [8u8; 32], at, owner.clone(), 100u64)?; false } catch { Error.UnknownChannel => true, _ => false }
+        assert unknown
+        // Public channel has no key to rotate.
+        let public_rejected: bool = try { mut_sess.rotate_channel_key(mut pool, [], cfg.clone(), pub_id, at, owner.clone(), 100u64)?; false } catch { Error.InvalidChannel => true, _ => false }
+        assert public_rejected
+        // Owner rotation of the private channel passes the
+        // gates and fails only at publish (no relays).
+        let publish_failed: bool = try { mut_sess.rotate_channel_key(mut pool, [], cfg.clone(), priv_id, at, owner.clone(), 100u64)?; false } catch { Error.PublishFailed => true, _ => false }
+        assert publish_failed
+        // Non-staff member rotation is refused before publish.
+        let member_sess = rk_session(rk_key(4u8).public_key(), access.member_view())?
+        member_sess.add_channel(concord.community.Channel { id: priv_id, private: true, key: .Some([3u8; 32]), epoch: 1u64 })?
+        let _seeded2 = rk_seed_channel_meta(mut member_sess, owner_pub, priv_id, pub_id)?
+        let not_staff: bool = try { member_sess.rotate_channel_key(mut pool, [], cfg.clone(), priv_id, at, rk_key(4u8), 100u64)?; false } catch { Error.NotStaff => true, _ => false }
+        assert not_staff
     }
 }
