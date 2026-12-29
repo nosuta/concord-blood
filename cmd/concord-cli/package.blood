@@ -2,7 +2,7 @@ Package {
     name: "concord.cli"
     entry: "concord.cli.main"
     deps: [
-        Dep { name: "nostr", source: .Git { url: "https://github.com/nosuta/nostr-blood", tag: "v0.1.2" }, allow_ffi: true, allow_callbacks: ["nb_close_relay", "nb_complete_fetch", "nb_connect", "nb_deliver_close", "nb_deliver_open", "nb_deliver_pong", "nb_deliver_text", "nb_fail_fetch", "nb_fetch", "nb_fetch_text", "nb_init", "nb_poll", "nb_publish", "nb_pump", "nb_set_auth_key", "nb_subscribe", "nb_unsubscribe", "spike_check"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "nostr", source: .Git { url: "https://github.com/nosuta/nostr-blood", tag: "v0.1.3" }, allow_ffi: true, allow_callbacks: ["nb_close_relay", "nb_complete_fetch", "nb_connect", "nb_deliver_close", "nb_deliver_open", "nb_deliver_pong", "nb_deliver_text", "nb_fail_fetch", "nb_fetch", "nb_fetch_text", "nb_init", "nb_poll", "nb_publish", "nb_pump", "nb_set_auth_key", "nb_subscribe", "nb_unsubscribe", "spike_check"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.client", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
         Dep { name: "concord.community", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "concord.store", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
