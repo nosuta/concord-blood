@@ -378,7 +378,15 @@ are this repo's gate (see AGENTS.md).
       channel/history/writer deliveries live; sync skips the
       rotation watches and never folds access deliveries.
       Writer keys are held in memory for the writers-send
-      slice). run_poll/run_once now take the client and the
+      slice). The writers-send slice has landed
+      (`client/writers.blood`: RestrictChannel mint+ledger
+      edition+owner delivery with certifier retention,
+      StopWriter/OpenChannelWriters appends, Writers read;
+      `send.blood` build_chat_rumor seals under the writer
+      address with wepoch/wcert tags when the folded ledger
+      is active and the secret is held). Remaining: writer
+      fan-out deliveries inside backfill (restrict delivers
+      to the owner only, as in Go). run_poll/run_once now take the client and the
       account signer explicitly.
       History frontier/backfill landed too (`client/historyfrontier.blood`:
       persisted per-channel frontier proofs with covers()

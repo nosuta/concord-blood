@@ -5,9 +5,11 @@
 // Blood adaptation: the pool and signer are explicit parameters
 // (Go reaches them through the Client back-reference); the
 // caller obtains the signer from Client.account_signer. The
-// restricted-channel writer-secret path rides the writers-send
-// slice (no writer secret store yet); quote/subject/media/
-// emoji/role-mention options ride the next send slice.
+// restricted-channel writer path (writers.blood) seals posts
+// under the writer address when the folded ledger has an
+// active writer window and this session holds its secret;
+// quote/subject/media/emoji/role-mention options ride the
+// next send slice.
 namespace concord.client
 
 /// Assembles a chat rumor and resolves its channel key set:
@@ -35,6 +37,40 @@ pub fn Session.build_chat_rumor(s: Session, channel_id: [u8; 32], kind: nostr.Ki
         nostr.Tag { items: ["epoch".clone(), concord.wire.tag_number(epoch)] },
         concord.wire.ms(at),
     ]
+    // CORD-03 §1: in a restricted Channel posts go to the
+    // writer address, signed with the writer secret but still
+    // encrypted under the Channel's read key. The rumor
+    // carries its writer epoch and certificate (Go:
+    // buildChatRumor's writer branch).
+    let writer_entry: Option<(u64, [u8; 32], Vec<u8>)> = {
+        let found: Option<(u64, [u8; 32], Vec<u8>)> = .None
+        for entry in s.state.writers.clone() {
+            if entry.channel == channel_id {
+                match entry.ledger.active_writer(at.v) {
+                    .Some(active) => {
+                        for wk in s.writer_keys.clone() {
+                            if wk.channel == channel_id && wk.epoch == active.epoch {
+                                found = .Some((active.epoch, wk.secret, wk.cert.clone()))
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        }
+        found
+    }
+    match writer_entry.clone() {
+        .Some((writer_epoch, writer_secret, cert)) => {
+            let writer_keys = concord.community.channel_writer_keys(writer_secret, ch.clone(), writer_epoch)?
+            let writer_set = writer_keys.key_set()?
+            set = writer_set
+            set.conv_key = keys.conv_key
+            tags.push(nostr.Tag { items: ["wepoch".clone(), concord.wire.tag_number(writer_epoch)] })
+            tags.push(nostr.Tag { items: ["wcert".clone(), std.enc.hex_str(cert.clone())] })
+        },
+        .None => {}
+    }
     if expires_at.secs != 0i64 {
         tags.push(concord.ephemeral.tag(expires_at))
     }

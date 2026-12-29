@@ -1,0 +1,130 @@
+// Writers-ledger session tests (CORD-03 §1): the restricted
+// send branch in build_chat_rumor, the read view, and the
+// offline failure shapes of restrict/stop/open (publish to
+// no relays fails before anything folds, as in Go).
+namespace concord.client
+
+priv fn wr_key(first: u8) -> nostr.SecretKey {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0u64] = first
+    nostr.SecretKey.from_slice(bytes) ?? nostr.SecretKey.zero()
+}
+
+priv fn wr_session(access: concord.community.Access, owner_pub: nostr.PubKey, cid: [u8; 32]) -> Session needs { nostr.Shim } fails { Error, concord.community.Error, concord.ckdf.Error, nostr.nip44.Nip44Error } {
+    let s = new_session(owner_pub, access.clone(), [], [], [], concord.wire.Millis { v: 1000000i64 })?
+    s.add_channel(concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 })?
+    s
+}
+
+priv fn wr_tag_value(rumor: nostr.Event, name: str) -> str {
+    match rumor.tags.find(name.clone()) {
+        .Some(tag) => {
+            if tag.items.len() >= 2u64 {
+                return tag.items[1u64].clone()
+            }
+            "".clone()
+        },
+        .None => "".clone(),
+    }
+}
+
+test "build chat rumor under a writers ledger seals to the writer address" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+        let owner = wr_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let certifier = wr_key(5u8)
+        let secret: [u8; 32] = [9u8; 32]
+        let ch = concord.community.Channel { id: cid, private: false, key: .None, epoch: 0u64 }
+        let writer_keys = concord.community.channel_writer_keys(secret, ch.clone(), 1u64)?
+        let entry = concord.community.writer_entry_at(1000i64, 1u64, writer_keys.address, owner_pub, certifier.clone())
+        let mut_s = wr_session(access.clone(), owner_pub, cid)?
+        mut_s.state.writers.push(concord.community.WritersEntry {
+            channel: cid,
+            ledger: concord.community.WritersLedger {
+                channel: cid,
+                ledger: [entry.clone()],
+                retired: [],
+            },
+        })
+        mut_s.writer_keys.push(WriterKeyEntry {
+            channel: cid,
+            epoch: 1u64,
+            secret: secret,
+            cert: [1u8, 2u8, 3u8].clone(),
+            certifier: [0u8; 32],
+        })
+        let at = concord.wire.Millis { v: 2000000i64 }
+        let (set, rumor) = mut_s.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "hi".clone(), at, nostr.Timestamp { secs: 0i64 }, [])?
+        assert set.public_key == writer_keys.address
+        assert wr_tag_value(rumor.clone(), "wepoch") == "1"
+        assert wr_tag_value(rumor.clone(), "wcert") == "010203"
+        let read_keys = concord.community.chat_keys(access.clone(), ch.clone())?
+        assert set.conv_key == read_keys.conv_key
+        // A member opens the wrap under the writer scope's
+        // read view: writer address, channel conv key (the
+        // same override the send side applies, and the shape
+        // chatScopes builds for writer addresses).
+        let signer = nostr.KeySigner.new(move owner)
+        let seal_kind = concord.community.plane_seal_kind(concord.community.PlaneChat)?
+        let wrap = concord.stream.publish_signer(set.clone(), seal_kind, rumor.clone(), signer, nostr.Tags { items: [] })?
+        let writer_read = writer_keys.key_set()?
+        writer_read.conv_key = read_keys.conv_key
+        let opened = concord.stream.open_event(wrap, writer_read, concord.stream.Counters.new())?
+        assert opened.rumor.id == rumor.id
+        // Without the writer secret held, the post falls back
+        // to the channel address (Go: hasWriter stays false).
+        let bare = wr_session(access.clone(), owner_pub, cid)?
+        bare.state.writers.push(concord.community.WritersEntry {
+            channel: cid,
+            ledger: concord.community.WritersLedger {
+                channel: cid,
+                ledger: [entry.clone()],
+                retired: [],
+            },
+        })
+        let (plain_set, plain_rumor) = bare.build_chat_rumor(cid, nostr.KindSimpleGroupChatMessage, "hi".clone(), at, nostr.Timestamp { secs: 0i64 }, [])?
+        assert plain_set.public_key == read_keys.address
+        assert wr_tag_value(plain_rumor.clone(), "wepoch") == ""
+    }
+}
+
+test "writers read view and offline restrict/stop/open failures" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup, concord.store.MemStore } {
+        let owner = wr_key(1u8)
+        let owner_pub = owner.public_key()
+        let access = concord.community.new_access(owner_pub)?
+        let cid: [u8; 32] = [7u8; 32]
+        let mut_s = wr_session(access.clone(), owner_pub, cid)?
+        match mut_s.writers(cid) {
+            .Some(_) => assert false,
+            .None => {}
+        }
+        let pool = nostr.transport.Pool.new()
+        let cfg = http.WsDialConfig {
+            allow_insecure: true,
+            allow_private_ips: true,
+            connect_timeout_ms: 100u64,
+            client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+        }
+        let at = concord.wire.Millis { v: 2000000i64 }
+        // Restrict with no relays: publish fails and nothing folds.
+        let restricted: bool = try { mut_s.restrict_channel(mut pool, [], cfg.clone(), cid, at, owner.clone(), 100u64)?; false } catch { _ => true }
+        assert restricted
+        match mut_s.writers(cid) {
+            .Some(_) => assert false,
+            .None => {}
+        }
+        assert mut_s.writer_keys.len() == 0u64
+        // Stop/open without a ledger fail (ErrWritersLedger, Go).
+        let stopped: bool = try { mut_s.stop_writer(mut pool, [], cfg.clone(), cid, owner_pub, at, at, owner.clone(), 100u64)?; false } catch { _ => true }
+        assert stopped
+        let opened: bool = try { mut_s.open_channel_writers(mut pool, [], cfg.clone(), cid, at, owner.clone(), 100u64)?; false } catch { _ => true }
+        assert opened
+        // Unknown channel restrict fails too.
+        let unknown: bool = try { mut_s.restrict_channel(mut pool, [], cfg.clone(), [8u8; 32], at, owner.clone(), 100u64)?; false } catch { _ => true }
+        assert unknown
+        pool.close("test")
+    }
+}

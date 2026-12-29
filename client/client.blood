@@ -207,6 +207,13 @@ pub struct WriterKeyEntry {
     pub epoch: u64,
     pub secret: [u8; 32],
     pub cert: Vec<u8>,
+    /// The epoch certifier's secret seed bytes (Go:
+    /// writerCertifiers): held only by the session that
+    /// minted the epoch (RestrictChannel), zero for adopted
+    /// deliveries — only the restrictor can mint certificates
+    /// for other members. Stored as bytes (SecretKey has no
+    /// Eq, and Session derives Eq).
+    pub certifier: [u8; 32],
 }
 
 /// Creates a session over fresh folded state (Go: newSession;

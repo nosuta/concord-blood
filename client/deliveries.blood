@@ -176,6 +176,7 @@ pub fn Session.apply_writer_delivery(mut s: Session, rumor: nostr.Event, channel
             epoch: epoch,
             secret: secret,
             cert: sig.clone(),
+            certifier: [0u8; 32],
         })
     }
     emitted

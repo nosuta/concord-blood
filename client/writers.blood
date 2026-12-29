@@ -1,0 +1,193 @@
+// Writers-ledger session operations (CORD-03 §1), ported
+// from ../concord-go/client/session.go (RestrictChannel,
+// StopWriter, OpenChannelWriters, appendLedgerEntry) and
+// writers.go (Writers). The ledger primitives (mint, certs,
+// encode/decode, fold) live in pkg/community; posting under
+// a writer epoch lives in send.blood's build_chat_rumor.
+//
+// Blood adaptation: pool/relays/config/author key are
+// explicit parameters like the other session ops. Fan-out
+// of writer secrets to every entitled member stays the
+// backfill's job (backfill.blood leaves writer-certificate
+// delivery deferred); RestrictChannel delivers to the
+// owner only, as in Go.
+namespace concord.client
+
+/// The folded Writers ledger for a channel, if restricted
+/// (Go: Session.Writers).
+pub fn Session.writers(s: Session, channel_id: [u8; 32]) -> Option<concord.community.WritersLedger> {
+    for entry in s.state.writers.clone() {
+        if entry.channel == channel_id {
+            return .Some(entry.ledger.clone())
+        }
+    }
+    .None
+}
+
+/// The next writer epoch for a channel: one past the highest
+/// writer entry in the folded ledger (Go: RestrictChannel's
+/// epoch scan).
+priv fn next_writer_epoch(ledger: Option<concord.community.WritersLedger>) -> u64 {
+    let epoch = 1u64
+    match ledger.clone() {
+        .Some(l) => {
+            for e in l.ledger.clone() {
+                if e.kind == "writer" && e.epoch >= epoch {
+                    epoch = e.epoch + 1u64
+                }
+            }
+        },
+        .None => {}
+    }
+    epoch
+}
+
+/// Appends one entry to the channel's Writers ledger and
+/// publishes the next vsk 18 edition with the existing
+/// ledger carried over verbatim (Go: appendLedgerEntry):
+/// each edition appends exactly one entry. Fails with the
+/// community WritersLedger error when no ledger exists yet.
+priv fn append_ledger_entry(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], entry: concord.community.LedgerEntry, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+    let ts = manage_timestamp(at)?
+    let cid = s.community_id
+    let ledger: concord.community.WritersLedger = {
+        let found: Option<concord.community.WritersLedger> = .None
+        for e in s.state.writers.clone() {
+            if e.channel == channel_id {
+                found = .Some(e.ledger.clone())
+            }
+        }
+        match found {
+            .Some(l) => l,
+            .None => fail concord.community.Error.WritersLedger,
+        }
+    }
+    let eid = concord.community.writers_locator(cid, channel_id)
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(eid)
+    let vac = control_vac(s.clone())
+    if s.account != s.access.identity.owner && vac.is_none() {
+        fail .NotStaff
+    }
+    let mut_ledger = ledger.clone()
+    mut_ledger.ledger.push(entry.clone())
+    let content = mut_ledger.encode()
+    let content_bytes: Vec<u8> = []
+    content_bytes.push_bytes(content.clone())
+    let (version, prev): (u64, Option<[u8; 32]>) = match head_opt.clone() {
+        .Some((head, hash)) => (head.version + 1u64, .Some(hash)),
+        .None => (1u64, .None),
+    }
+    let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskWriters, eid, version, prev, content_bytes.clone(), vac.clone(), concord.community.edition_binding(cid), ts)?
+    let (_wrap, _events) = s.publish_control(mut pool, relays, config, rumor, author_key, timeout_ms, false)?
+}
+
+/// Mints the next writer epoch, publishes the vsk 18 ledger
+/// that moves posting to the writer address, and delivers
+/// the writer secret and this account's certificate to the
+/// owner (Go: RestrictChannel). The delivered secret and
+/// certifier are stored for posting and later fan-out.
+pub fn Session.restrict_channel(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+    let ts = manage_timestamp(at)?
+    let known = false
+    for cand in s.channels.clone() {
+        if cand.id == channel_id {
+            known = true
+        }
+    }
+    if !known {
+        fail .UnknownChannel
+    }
+    let cid = s.community_id
+    let epoch = next_writer_epoch(s.writers(channel_id))
+    let (secret, certifier, address) = concord.community.mint_writer(channel_id, epoch)?
+    let sig = concord.community.writer_cert_signature(certifier.clone(), cid, channel_id, epoch, s.account)?
+    let entry = concord.community.writer_entry_at(at.v, epoch, address, s.account, certifier.clone())
+    let ledger = concord.community.WritersLedger {
+        channel: channel_id,
+        ledger: [entry.clone()],
+        retired: [],
+    }
+    let eid = concord.community.writers_locator(cid, channel_id)
+    let head_opt: Option<(concord.community.Edition, [u8; 32])> = s.state.fold.head(eid)
+    let vac = control_vac(s.clone())
+    if s.account != s.access.identity.owner && vac.is_none() {
+        fail .NotStaff
+    }
+    let (version, prev): (u64, Option<[u8; 32]>) = match head_opt.clone() {
+        .Some((head, hash)) => (head.version + 1u64, .Some(hash)),
+        .None => (1u64, .None),
+    }
+    let content = ledger.encode()
+    let content_bytes: Vec<u8> = []
+    content_bytes.push_bytes(content.clone())
+    let rumor = concord.community.edition_rumor_marked(s.account, concord.community.VskWriters, eid, version, prev, content_bytes.clone(), vac.clone(), concord.community.edition_binding(cid), ts)?
+    let (_wrap, _events) = s.publish_control(mut pool, relays.clone(), config.clone(), rumor, author_key.clone(), timeout_ms, false)?
+    let delivery = concord.community.writer_delivery_rumor(author_key.clone(), channel_id, epoch, secret, s.account, sig.clone(), ts)?
+    let ch: concord.community.Channel = {
+        let found: Option<concord.community.Channel> = .None
+        for cand in s.channels.clone() {
+            if cand.id == channel_id {
+                found = .Some(cand.clone())
+            }
+        }
+        match found {
+            .Some(c) => c,
+            .None => fail .UnknownChannel,
+        }
+    }
+    let keys = concord.community.chat_keys(s.access.clone(), ch.clone())?
+    let set = keys.key_set()?
+    let signer = nostr.KeySigner.new(author_key.clone())
+    let expires_at = nostr.Timestamp { secs: at.v / 1000i64 + concord.voice.StaleAfter / 1000000000i64 }
+    let _delivery_wrap = publish_ephemeral(mut pool, relays.clone(), config.clone(), move set, signer, delivery, expires_at, timeout_ms)?
+    let replaced = false
+    for wk in s.writer_keys.clone() {
+        if wk.channel == channel_id && wk.epoch == epoch {
+            replaced = true
+        }
+    }
+    if !replaced {
+        s.writer_keys.push(WriterKeyEntry {
+            channel: channel_id,
+            epoch: epoch,
+            secret: secret,
+            cert: sig.clone(),
+            certifier: certifier.bytes(),
+        })
+    }
+}
+
+/// Appends a stop to the channel's Writers ledger: from its
+/// time (or `from` when supplied), the named writer's
+/// certificate vouches for nothing (Go: StopWriter).
+pub fn Session.stop_writer(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], member: nostr.PubKey, from: concord.wire.Millis, at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+    let entry = concord.community.LedgerEntry {
+        kind: "stop".clone(),
+        at: at.v,
+        epoch: 0u64,
+        writer: [0u8; 32],
+        by: [0u8; 32],
+        certifier: .None,
+        stop: member.bytes,
+        from: from.v,
+        raw: "".clone(),
+    }
+    append_ledger_entry(mut s, mut pool, relays, config, channel_id, entry, at, author_key, timeout_ms)?
+}
+
+/// Appends an open entry: posts return to the channel's
+/// read address from that time (Go: OpenChannelWriters).
+pub fn Session.open_channel_writers(mut s: Session, mut pool: nostr.transport.Pool, relays: Vec<str>, config: http.WsDialConfig, channel_id: [u8; 32], at: concord.wire.Millis, author_key: nostr.SecretKey, timeout_ms: u64) -> () needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, concord.store.Store } fails { Error, concord.community.Error, concord.ckdf.Error, concord.stream.Error, concord.giftwrap.Error, concord.wire.Error, concord.rekey.Error, nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+    let entry = concord.community.LedgerEntry {
+        kind: "open".clone(),
+        at: at.v,
+        epoch: 0u64,
+        writer: [0u8; 32],
+        by: [0u8; 32],
+        certifier: .None,
+        stop: [0u8; 32],
+        from: 0i64,
+        raw: "".clone(),
+    }
+    append_ledger_entry(mut s, mut pool, relays, config, channel_id, entry, at, author_key, timeout_ms)?
+}
